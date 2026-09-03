@@ -1,0 +1,74 @@
+"""策略接口与无牌技基线策略（M1 连通性验证 / 基准对手）。
+
+Action 约定（与 POST /api/games/{id}/action 一致）：
+  {"action": "discard"|"chi"|"peng"|"gang"|"hu"|"pass", "tile": "...", ...}
+"""
+from __future__ import annotations
+
+import random
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # 仅类型提示，避免循环导入
+    from hzbot.net.state import Board
+
+
+class Policy:
+    """一张桌/一个令牌的策略。decide 须快（出牌窗口 3s，目标 <300ms）。"""
+
+    name = "base"
+    # 摸牌后若本地引擎判胡：True=主动提交 hu；False=不胡（基准用，验证用）
+    hu_on_win = True
+    # 他人出牌时是否主动吃/碰/明杠
+    claims = False
+
+    def decide(self, board: "Board") -> dict | None:
+        """给定权威快照，返回要提交的动作；无动作权 / 已处理过则 None。"""
+        raise NotImplementedError
+
+    # 可选回调（由 game_loop 调用）
+    def on_game_start(self, gid: str, cfg) -> None:  # pragma: no cover
+        pass
+
+    def on_game_end(self, gid: str, info: dict | None) -> None:  # pragma: no cover
+        pass
+
+
+class BaselinePolicy(Policy):
+    """复制最小 Bot 的无策略行为：出牌打手牌第一张（抓打圈打刚摸的），窗口一律过。
+
+    已知可胡也不会主动胡（依赖服务端出牌超时自动胡兜底）——仅供链路验证/基准。
+    """
+
+    name = "baseline"
+    hu_on_win = False
+
+    def decide(self, board: "Board") -> dict | None:
+        if board.is_my_turn():
+            if board.catch_play and board.drawn_tile:
+                return {"action": "discard", "tile": board.drawn_tile}
+            hand = board.my_hand
+            if hand:
+                return {"action": "discard", "tile": hand[0]}
+            return None  # 无手牌异常态：等超时兜底
+        if board.in_window():
+            return {"action": "pass", "tile": ""}
+        return None
+
+
+class RandomPolicy(Policy):
+    """基准：出牌随机挑一张（catch_play 只能打刚摸的），窗口过。"""
+
+    name = "random"
+    hu_on_win = False
+
+    def decide(self, board: "Board") -> dict | None:
+        if board.is_my_turn():
+            if board.catch_play and board.drawn_tile:
+                return {"action": "discard", "tile": board.drawn_tile}
+            hand = board.my_hand
+            if hand:
+                return {"action": "discard", "tile": random.choice(hand)}
+            return None
+        if board.in_window():
+            return {"action": "pass", "tile": ""}
+        return None

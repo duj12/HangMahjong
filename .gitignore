@@ -1,0 +1,14 @@
+# 敏感：令牌与日志不入库
+token.txt
+STOP
+logs/
+*.log
+ai/tokens.json
+ai/tokens_m10.json
+ai/tokens_comp.json
+
+# 系统/缓存
+.DS_Store
+__pycache__/
+*.pyc
+.venv/

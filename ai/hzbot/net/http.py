@@ -1,0 +1,94 @@
+"""异步 HTTP(S) JSON 客户端：Bearer 认证 + 自签证书 + 429 退避。
+
+服务端为 caddy 自签证书，需 verify=False；429 按 2s 退避重试（上限数次），
+其余非 2xx 抛 ApiError（body 里通常是 {"error": CODE, "message": 中文}）。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+
+import httpx
+
+log = logging.getLogger("hzbot.http")
+
+# 每令牌 state 轮询上限 8/s（指南 §2.3）；留余量节流在 ~5/s。
+PACE_SECONDS = 0.20
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, body):
+        self.status = status
+        self.body = body
+        self.code = ""
+        if isinstance(body, dict):
+            self.code = body.get("error") or body.get("code") or ""
+        super().__init__(f"HTTP {status} {self.code} {body}")
+
+
+class Client:
+    def __init__(
+        self,
+        server: str,
+        token: str,
+        *,
+        timeout: float = 45.0,
+        max_429_retries: int = 2,
+    ):
+        self.server = server.rstrip("/")
+        self.token = token
+        self.timeout = timeout
+        self.max_429_retries = max_429_retries
+        self._client = httpx.AsyncClient(
+            base_url=self.server,
+            verify=False,  # 自签证书
+            timeout=httpx.Timeout(timeout, connect=10.0),
+            headers={"Authorization": f"Bearer {token}"},
+            follow_redirects=False,
+        )
+        self._pace_lock = asyncio.Lock()
+        self._next_slot = 0.0  # 令牌桶：均匀节流 ≤ 1/PACE_SECONDS
+
+    async def close(self):
+        await self._client.aclose()
+
+    async def _pace(self):
+        """把本客户端的请求起始均匀错开，避免 M 桌同时追赶触发 429。"""
+        async with self._pace_lock:
+            now = time.monotonic()
+            wait = self._next_slot - now
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._next_slot = max(now, self._next_slot) + PACE_SECONDS
+
+    async def request(self, method: str, path: str, *, body=None, timeout: float | None = None):
+        url = self._client.base_url.join(path)
+        for attempt in range(self.max_429_retries + 1):
+            await self._pace()
+            try:
+                r = await self._client.request(
+                    method, str(url), json=body if body is not None else None, timeout=timeout
+                )
+            except httpx.HTTPError as e:
+                raise ApiError(0, {"error": "NETWORK", "message": str(e)}) from e
+            if r.status_code == 429:
+                retry_after = float(r.headers.get("retry-after", 1))
+                log.warning("429 RATE_LIMITED on %s %s (attempt %d); backoff %.1fs",
+                            method, path, attempt + 1, retry_after)
+                await asyncio.sleep(min(retry_after, 1.5))
+                continue
+            try:
+                payload = r.json()
+            except Exception:
+                payload = r.text
+            if r.status_code >= 400:
+                raise ApiError(r.status_code, payload)
+            return payload
+        raise ApiError(429, {"error": "RATE_LIMITED", "message": "exhausted retries"})
+
+    async def get(self, path: str, *, timeout: float | None = None):
+        return await self.request("GET", path, timeout=timeout)
+
+    async def post(self, path: str, body=None):
+        return await self.request("POST", path, body=body)

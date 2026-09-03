@@ -1,0 +1,5 @@
+tokens.json
+*.log
+__pycache__/
+*.pyc
+.venv/
