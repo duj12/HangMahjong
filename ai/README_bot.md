@@ -15,7 +15,8 @@ conda create -n hzbot python=3.12 && conda install -n hzbot -c conda-forge httpx
 ```bash
 cd ai
 # ① 正式锦标赛参赛（单令牌，跑到底）：
-./run_comp.sh                 # 守护：崩溃自动重启；读 ../token.txt
+printf '<正式赛令牌>' > comp_token.txt   # 一次
+./run_comp.sh                            # 守护：崩溃自动重启；读 comp_token.txt
 #   crontab 已设 18:45 自启：crontab -l 查看
 
 # ② 测试房对练（tokens.json 里 4 个令牌，M 越小越好；finished 后自动开下一轮）：
