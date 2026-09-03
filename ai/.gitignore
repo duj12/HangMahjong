@@ -3,4 +3,4 @@ tokens.json
 __pycache__/
 *.pyc
 .venv/
-ai/comp_token.txt
+comp_token.txt
