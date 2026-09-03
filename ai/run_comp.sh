@@ -20,7 +20,8 @@ while true; do
   if [ -f ../STOP ]; then echo "$(date '+%F %T') STOP 标记存在，退出" | tee -a "$LOG"; exit 0; fi
   TOKEN=$(tr -d ' \n' < "$TOKEN_PATH")
   echo "$(date '+%F %T') --- 启动 bot ---" >> "$LOG"
-  "$PY" -m hzbot.main tournament --token "$TOKEN" --role 杭麻AI --policy hz >> "$LOG" 2>&1
+  # caffeinate：运行期间阻止系统空闲睡眠（-i 空闲 -s 系统），避免赛中断线
+  /usr/bin/caffeinate -is "$PY" -m hzbot.main tournament --token "$TOKEN" --role 杭麻AI --policy hz >> "$LOG" 2>&1
   code=$?
   echo "$(date '+%F %T') --- bot 退出 code=$code ---" >> "$LOG"
   if [ "$code" -eq 0 ]; then
