@@ -15,7 +15,8 @@ from hzbot.strategy.discard import pick_discard
 
 class HzPolicy(Policy):
     name = "hz"
-    claims = True  # 他人出牌吃/碰/明杠
+    claims = True   # 他人出牌吃/碰/明杠
+    gangs = True    # 自家回合暗杠/补杠（加速+杠上花链）
 
     def decide(self, board):
         if board.is_my_turn():

@@ -247,8 +247,8 @@ class GamePlayer:
             log.info("[%s] %s claim %s", self.cfg.role, self.gid, action)
 
     # ---- 决策 ----
-    async def _decide(self, turn: _Turn, _retried: bool = False):
-        action = self._plan_action(turn)
+    async def _decide(self, turn: _Turn, _retried: bool = False, _force_discard: bool = False):
+        action = self._plan_action(turn, _force_discard)
         if action is None:
             return
         if await self._submit(action):
@@ -263,13 +263,41 @@ class GamePlayer:
             return
         if b.phase == "draw" and b.turn == self.seat and self.seat >= 0:
             catch = bool((b.god or {}).get("catch_play"))
-            await self._decide(_Turn(list(b.my_hand), b.drawn_tile, catch, b.my_melds or []), _retried=True)
+            # hu/gang 被 409（口径/墙尾禁杠等）→ 回退为直接出牌，避免重复提交
+            force = action["action"] in ("hu", "gang")
+            await self._decide(_Turn(list(b.my_hand), b.drawn_tile, catch, b.my_melds or []),
+                               _retried=True, _force_discard=force)
 
-    def _plan_action(self, turn: _Turn) -> dict | None:
+    def _find_gang(self, turn: _Turn) -> str | None:
+        """自家回合可杠的牌（暗杠>补杠）；抓打圈内只许暗杠。"""
+        if not getattr(self.policy, "gangs", False):
+            return None
+        from collections import Counter
+
+        c = Counter(turn.my_hand)
+        # 暗杠：手里 4 张（财神不能杠）
+        for tile, n in c.items():
+            if tile != _BAI_CODE and n >= 4:
+                return tile
+        if not turn.catch_play:
+            # 补杠：已有 碰 X 且刚摸/持有第 4 张 X
+            for md in turn.melds:
+                if md.get("kind") == "peng":
+                    x = (md.get("tiles") or [None])[0]
+                    if x and x != _BAI_CODE and c.get(x, 0) >= 1:
+                        return x
+        return None
+
+    def _plan_action(self, turn: _Turn, _force_discard: bool = False) -> dict | None:
         hand_ids = parse(turn.my_hand)
-        if turn.drawn_tile is not None and getattr(self.policy, "hu_on_win", True):
-            if win_from_state(hand_ids, turn.melds):
-                return {"action": "hu", "tile": turn.drawn_tile}
+        if not _force_discard:
+            if turn.drawn_tile is not None and getattr(self.policy, "hu_on_win", True):
+                if win_from_state(hand_ids, turn.melds):
+                    return {"action": "hu", "tile": turn.drawn_tile}
+            if turn.drawn_tile is not None:
+                g = self._find_gang(turn)
+                if g:
+                    return {"action": "gang", "tile": g}
         if turn.catch_play and turn.drawn_tile:
             return {"action": "discard", "tile": turn.drawn_tile}
         if not hand_ids:

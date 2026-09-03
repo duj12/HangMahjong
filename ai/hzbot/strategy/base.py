@@ -20,6 +20,8 @@ class Policy:
     hu_on_win = True
     # 他人出牌时是否主动吃/碰/明杠
     claims = False
+    # 自家回合摸到可杠（暗杠/补杠）是否执行
+    gangs = False
 
     def decide(self, board: "Board") -> dict | None:
         """给定权威快照，返回要提交的动作；无动作权 / 已处理过则 None。"""

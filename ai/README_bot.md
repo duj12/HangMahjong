@@ -1,41 +1,68 @@
 # 杭麻 AI（hzbot）
 
 杭州麻将对战平台（`https://10.240.169.190:18080`，接入指南 v10）的参赛 AI。
-- 协议：REST 长轮询 `/api/games/{id}/state?seq=N` + `POST /action`；只自摸胡、白板=财神、爆头/飘/杠链计番。
-- 引擎：带财神的胡/爆头/七对判定、向听/进张、动作合法性（口径与对局/官方 fan-calc 对齐，用 `tools/parity.py` 对拍）。
-- 策略：MVP = 最小向听 + 加权进张启发式（出牌目标 <300ms）。
+纯 HTTP 长轮询对局；只自摸胡、白板=财神、爆头/吃碰杠/杠上花链计番。
+
+**一句话**：令牌 → 报名/到位 → 多阶段锦标赛（海选→…→决赛/加赛）自动打到终态。
 
 ## 运行
 
+环境（conda）：
 ```bash
 conda create -n hzbot python=3.12 && conda install -n hzbot -c conda-forge httpx
-conda activate hzbot
-cd ai
-
-# 单令牌跑完整（多阶段）锦标赛，直到 finished/closed/void
-python -m hzbot.main tournament --token <TOKEN> --role 青龙 --policy hz
-
-# 测试房对练：tokens.json 里 4 个令牌各打 N 局（finished 后自动再 ready 开下一轮）
-python -m hzbot.main selfplay --roles 青龙 白虎 朱雀 玄武 \
-    --policies 青龙=hz 白虎=baseline 朱雀=baseline 玄武=random --rounds 5
 ```
 
-令牌：`tokens.json`（`{角色: token}`）或 `--token`，**不进 git**。服务器改 `HZ_SERVER` 环境变量。
-策略选项：`baseline`（打第一张/窗口过）、`random`、`hz`（规则引擎 MVP）。
+```bash
+cd ai
+# ① 正式锦标赛参赛（单令牌，跑到底）：
+./run_comp.sh                 # 守护：崩溃自动重启；读 ../token.txt
+#   crontab 已设 18:45 自启：crontab -l 查看
 
-## 目录
+# ② 测试房对练（tokens.json 里 4 个令牌，M 越小越好；finished 后自动开下一轮）：
+python -m hzbot.main selfplay --roles 青龙 白虎 朱雀 玄武 \
+    --policies 青龙=hz 白虎=baseline 朱雀=baseline 玄武=baseline --rounds 3
+```
+
+令牌：`tokens.json`（`{角色: token}`）或 `../token.txt`（参赛令牌），**均不入 git**。
+服务器改 `HZ_SERVER` 环境变量。
+
+## 策略选项（`--policy`）
+
+- `hz`：判胡即胡 + 保财神启发式出牌 + 他人出牌吃/碰/明杠 + 自家回合暗杠/补杠
+- `baseline`：打手牌第一张、永不胡（基准）
+- `random`：随机出牌（基准）
+
+## 模块
 
 ```
 hzbot/
-  net/       协议：http 客户端、快照 Board、单场长轮询、锦标赛生命周期
-  engine/    规则引擎：hu(白百搭)/爆头/七对/向听/番型/合法动作
-  strategy/  出牌/吃碰杠/胡 决策
-tools/       parity 对拍、复盘统计、selfplay 编排
-tests/       单元测试
+  net/       http(节流/Bearer/自签/429退避) · state(Board) ·
+             game_loop v3(事件即回+本地记手牌/副露/抓打圈+吃碰明杠) · lifecycle(多阶段)
+  engine/    胡(白百搭)/爆头/七对/听牌集/番型  —— 与官方 fan-calc 对拍一致
+  strategy/  hz 主策略 · discard 启发式 · baseline/random
+tests/       单测（引擎判胡/出牌/本地记账/抓打圈/杠）
+run_comp.sh  参赛守护（caffeinate 防休眠；../STOP 可停）
 ```
 
-## 口径与验证
+## 关键机制与口径
 
-- 胡/番型权威来源：官方 `POST /portal/api/tools/fan-calc`（免认证、10/s/IP，仅离线用）。
-- `tools/parity.py`：拉测试房已完局事件流，把每个胡局结算态喂本地引擎 vs fan-calc，0 差异才算对。
-- 指南版本自检：启动 GET `/portal/api/guide/version`，服务器 > 本 bot 已知 v10 且有 BREAKING 会告警。
+- **配额**：每令牌 state 轮询 ≤8/s、并发挂起 ≤32；单进程可并行 M≤10+ 桌。
+  game_loop 事件即回 + Client 全局节流(~6.7/s)，窗口吃碰杠可实时响应。
+- **自研动作判定**：快照无 allowed_actions；客户端本地判胡/可杠/吃碰窗口，
+  409(竞态/墙尾禁杠/口径差) → 快照重同步并回退为出牌。
+- **胡/爆头口径**：白板百搭、普通胡=4面子+将、七对仅门清；多 case + 90 手
+  随机对拍与 `POST /portal/api/tools/fan-calc` 完全一致。
+- **抓打圈**：打出财神后直到该家再次出牌，其余玩家只能打刚摸的牌/暗杠/自摸胡。
+
+## 正式赛运维清单（2026-09-04，20:00 开赛 / 12:00 报名截止）
+
+1. `crontab -l` 应有：`45 18 4 9 * ...run_comp.sh...`（18:45 自启）。
+2. 确保本机 18:45–赛程结束 开机联网、别进休眠（脚本已 caffeinate）。
+3. 开赛前查看 `ai/logs/comp_run.log`：应见 `status=running` 与“进入比赛”。
+4. 异常会自动重启；`finished/closed/void/淘汰` 正常退出守护。
+5. 手动停：`touch ../STOP`。
+
+## TODO（后续迭代）
+
+- 轮次完成瞬间拉取复盘事件，离线校验本地引擎 fan/detail + 指标聚合
+- 出牌向听/进张加权、爆头/财飘/杠 EV 赌博、尾盘防守等进阶策略

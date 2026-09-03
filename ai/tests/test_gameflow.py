@@ -33,6 +33,31 @@ def mk_player(hand_codes, melds=None):
     return p
 
 
+class GangPlanTest(unittest.TestCase):
+    def test_plan_an_gang_when_four_of_kind(self):
+        hand = ["1w", "1w", "1w", "1w", "2w", "3w", "4w", "5w", "6w",
+                "7w", "8w", "9w", "1b", "中"]
+        p = mk_player(hand)
+        t = _Turn(hand, "中", False, [])
+        self.assertEqual(p._plan_action(t), {"action": "gang", "tile": "1w"})
+
+    def test_plan_bu_gang_after_peng(self):
+        melds = [{"kind": "peng", "tiles": ["5b", "5b", "5b"]}]
+        hand = ["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
+                "5b", "1t", "2t", "3t", "东"]
+        p = mk_player(hand, melds)
+        t = _Turn(hand, "东", False, melds)
+        self.assertEqual(p._plan_action(t), {"action": "gang", "tile": "5b"})
+
+    def test_catch_only_an_gang(self):
+        melds = [{"kind": "peng", "tiles": ["5b", "5b", "5b"]}]
+        hand = ["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
+                "5b", "1t", "2t", "3t", "东"]
+        p = mk_player(hand, melds)
+        t = _Turn(hand, "东", True, melds)   # 抓打圈：不许补杠
+        self.assertNotEqual(p._plan_action(t), {"action": "gang", "tile": "5b"})
+
+
 class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_peng_claim_then_discard(self):
         # 暗牌里有 1w 对 + 其它；他人打出 1w → 我们 claim peng
