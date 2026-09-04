@@ -3,7 +3,36 @@
 > 更新：2026-09-05。目标：先补基础牌效 → 蒙特卡罗 → 多 AI 对战 RL（开发计划见
 > `/Users/mac/.claude/plans/immutable-snuggling-seahorse.md`）。
 
-## 已完成里程碑（均有单测，`hzbot` conda 环境全绿）
+## 已完成里程碑（均有单测，`hzbot` conda 环境全绿；当前 98 项）
+
+### P3b 吃碰杠统一决策 + 杠时机 + 启 chi
+- 新增 `strategy/claim.py`（纯决策层：ClaimCtx/GangCtx + 纪律谓词 + legacy 旧口径 +
+  value_claim/value_gang/protected_tiles）；`base.Policy` 增 `decide_claim/decide_gang`
+  （默认=旧口径 → hz/baseline/random 行为逐字节不变）。
+- sim/game.py 副露窗口改 gather+优先级（碰/杠 > 吃，座序最近先；chi 只上家 ≤2 摊）；
+  自家杠链走 `decide_gang`；`_apply_chi` 落地。
+- SmartPolicy 覆盖（用户口径）：**明杠→先碰**（对手打第 4 张、手有 3 张时碰成明刻、
+  留第 4 张捏手待补杠，永不明杠）；**暗杠分情况**（承诺七对/远态捏，已听或 1 向听死刻才杠）；
+  **补杠等窗口**（已听才补杠博杠上花，弃牌侧 protected_tiles 保证不打第 4 张）；
+  chi 保守（只上家、≤2 摊、明确推进）。`SmartPolicyControl` = smart 弃牌 + 旧口径（A/B 对照）。
+- net/game_loop.py `_try_claim/_find_gang` 委托（保留纪律门控 + 409 重同步）；SmartPolicy
+  net-safe（`visible_counts`/`pub_counts` 兼容）。服务端 chi 载荷无 log 佐证 → 镜像事件结构
+  实现，P5 真服对拍校准。
+- 验收：91 单测绿；A/B n=2000 `smart +0.84(CI 0.25~1.42)` vs `smartctl +0.03` vs `hz -0.43`
+  → 新副露/杠时机显著优于旧口径与旧 hz。
+
+### P4 前置：模拟器中途续跑
+- sim/game.py 回合推进方法化（`_draw_and_check/_finish_turn/_resolve_discard/_one_iteration`），
+  `Wall.from_tiles` 支持固定墙序；新增 `GameSnapshot/SeatSnap` + `_Game.snapshot/from_snapshot/
+  play_full/play_after(seat, post_draw=True)`。整局直跑 vs 中途快照续跑逐字节一致
+  （tests/test_resume.py，含 MC 用的 post_draw 形态）。
+
+### P4 蒙特卡罗决策层（scoped）
+- 新增 `strategy/mc.py`：离线 lab 用；从本座可见态采样他家暗牌+墙（只用到 4-visible-own），
+  `play_after(post_draw=True)` rollout 到局终，统计各候选弃张 E(净得点)。
+  `MCPolicy` = 触发态（已听/将听 + 墙浅 ≤60 + sim BoardView）包装 SmartPolicy，候选=同最优
+  向听集；非触发/无 sim 信息回退解析。默认**未启用**（引擎较重，rollout 慢；作 P4 后续
+  调参与消融的骨架）。tests/test_mc.py 覆盖候选自洽 + 安全回退。
 
 ### P0 本地模拟器 + 离线评测 lab
 - 新增 `ai/hzbot/sim/{wall,game,board_view,runner}.py`、`ai/hzbot/eval/bench.py`。
@@ -34,10 +63,10 @@
   （CI −0.15~2.11）vs hz −0.98（CI −1.59~−0.36），区间不重叠，弃牌升级显著有效。
 
 ## 待办
-- **P3b** 吃碰杠统一决策 + 杠时机(杠爆/延迟补杠) + 启 chi → 需改引擎决策 hook（用户要点"先碰、
-  第4张捏手等爆头窗口再杠爆"落地点）。
-- **P4** 蒙特卡罗决策层：前置 = 模拟器"中途态续跑/采样"（`sim/_Game` stepwise + from_state）。
-- **P5** 真服验收（需局域网服务器/令牌，本地无法跑）。
+- **P4 续**：MC rollout 提速 + 触发态调参 + duplicate 消融（`mc` vs `smart`）；引擎提速
+  （ukeire 缓存/降级向听）后加大 N。
+- **P5** 真服验收（需局域网服务器/令牌，本地无法跑）：`selfplay`/测试房用 `tokens_test.json`
+  核对 smart 的 chi/先碰/杠时机与 fan detail；校准服务端 chi 载荷格式与 杠上花 fan。
 - **P6** MC教师→BC→对手池（需 GPU/torch；依赖 P4 产数据）。
 
 ## 跑法速查（在 `ai/` 下，conda env `hzbot`）

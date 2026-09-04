@@ -19,6 +19,17 @@ class Wall:
         self._tiles = [i for i in range(34) for _ in range(4)]
         rng.shuffle(self._tiles)
 
+    @classmethod
+    def from_tiles(cls, tiles) -> "Wall":
+        """按给定剩余墙序构造（续跑/采样用；list 末端先摸）。"""
+        w = cls.__new__(cls)
+        w._tiles = list(tiles)
+        return w
+
+    def tiles(self) -> list[int]:
+        """当前剩余墙序（list 末端先摸）。"""
+        return list(self._tiles)
+
     def remaining(self) -> int:
         return len(self._tiles)
 

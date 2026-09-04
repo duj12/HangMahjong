@@ -17,6 +17,8 @@ Policy 仅做鸭子类型访问（claims/gangs/hu_on_win/decide）。
 from __future__ import annotations
 
 import logging
+import random
+from dataclasses import dataclass
 
 from hzbot.engine.hu import is_baotou, is_chiitoi_ids
 from hzbot.engine.tiles import BAI, counts, ids2codes, parse
@@ -53,6 +55,30 @@ class RoundResult:
         self.winner_detail = winner_detail or {}
         self.wall_left = wall_left
         self.moves = moves
+
+
+@dataclass(frozen=True)
+class SeatSnap:
+    """单个座的中途态（快照用）。"""
+    conc: tuple                     # 牌码 str
+    melds: tuple                    # dict {kind,tiles}
+    discards: tuple                 # 牌码 str
+    pending_baotou: bool
+
+
+@dataclass(frozen=True)
+class GameSnapshot:
+    """整局中途态（快照用；墙序原样保存 → 同快照续跑逐字节一致）。"""
+    dealer: int
+    round_no: int
+    tail: int
+    moves: int
+    wall_tiles: tuple               # 剩余墙序 ids（list 末端先摸）
+    catch_discarder: int
+    last_discard: str | None
+    last_discarder: int
+    pub: tuple                      # 34 int
+    seats: tuple                    # 4 × SeatSnap
 
 
 class _Seat:
@@ -294,117 +320,188 @@ class _Game:
             return None
         return r[0]
 
+    # ---- 回合推进（方法化，供整局 play_full 与中途续跑 play_after 复用）----
 
-def play_round(rng, policies, dealer: int = 0, round_no: int = 0,
-               tail: int = TAIL_TILES) -> RoundResult:
-    """打一整局：13 张发牌 → 庄家先摸 → 至自摸胡或流局。policies = 4 个 Policy。"""
-    g = _Game(rng, policies, dealer, round_no, tail)
-    winner = None
-
-    def step_draw(seat_idx: int):
-        """摸牌→判胡→（可）杠链→弃牌。返回 None 或 (win_idx,)。"""
-        seat = g.seats[seat_idx]
-        if g.wall.remaining() <= g.tail:
+    def _draw_and_check(self, seat_idx: int):
+        """摸牌 → 爆头预筛 → 判胡。返回 "draw_end" | ("win", seat) | "action"。"""
+        seat = self.seats[seat_idx]
+        if self.wall.remaining() <= self.tail:
             return "draw_end"
         pre = list(seat.conc)
-        seat.conc.append(g._draw_code())
+        seat.conc.append(self._draw_code())
         # 爆头判定极贵（34 次判听）；无财神必不可能"任意摸即胡"，先按财神预筛
         seat.pending_baotou = (len(pre) == 13 and BAI_CODE in pre
                                and is_baotou(parse(pre)))
         if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
             return ("win", seat_idx)
-        # 杠：自家杠链走 policy.decide_gang（默认=旧口径 暗杠>补杠；补杠限非抓打圈）
-        while getattr(seat.policy, "gangs", False) and g.wall.remaining() > g.tail:
-            cands = g._gang_candidates(seat_idx)
+        return "action"
+
+    def _finish_turn(self, seat_idx: int):
+        """摸后未胡：杠链 → 弃牌。返回 None 或 ("win", seat)。"""
+        seat = self.seats[seat_idx]
+        while getattr(seat.policy, "gangs", False) and self.wall.remaining() > self.tail:
+            cands = self._gang_candidates(seat_idx)
             if not cands:
                 break
-            act = g._gang_decision(seat_idx, cands)
+            act = self._gang_decision(seat_idx, cands)
             if not act:
                 break
             kind = act.get("kind")
             code = act.get("tile")
             if (kind, code) not in cands:
                 break                       # 策略返回非法 → 兜底不杠
-            g._do_gang(seat_idx, code, kind, 4 if kind == "gang_an" else 1)
-            seat.conc.append(g._draw_code())
+            self._do_gang(seat_idx, code, kind, 4 if kind == "gang_an" else 1)
+            seat.conc.append(self._draw_code())
             seat.pending_baotou = False
             if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
                 return ("win", seat_idx)
         # 出牌：抓打圈内只能打刚摸的
-        d = seat.conc[-1] if g.catch_active else g._choose_discard(seat_idx)
-        g._discard(seat_idx, d)
+        d = seat.conc[-1] if self.catch_active else self._choose_discard(seat_idx)
+        self._discard(seat_idx, d)
         return None
 
-    def resolve_discard(seat_idx: int):
-        """处理刚被打出的牌：抓打圈/副露(碰/明杠/chi)窗口。返回下家或 (win,) 。"""
+    def _resolve_discard(self, seat_idx: int):
+        """处理刚被打出的牌：抓打圈/副露(碰/明杠/chi)窗口。返回下家或 ("win", seat)。"""
         # _discard 已更新 pub / catch / last_discarder
-        code = g.last_discard
-        claims_allowed = code != BAI_CODE and not g.catch_active
+        code = self.last_discard
+        claims_allowed = code != BAI_CODE and not self.catch_active
         if not claims_allowed:
             return (seat_idx + 1) % 4
-        r = g._resolve_claims()
+        r = self._resolve_claims()
         if r is None:
             return (seat_idx + 1) % 4
         claimer, act = r
-        seat = g.seats[claimer]
+        seat = self.seats[claimer]
         a = act["action"]
         if a == "gang_ming":
             # 明杠：取 3 张，杠后补摸（进入此动作说明墙尚有余量）
-            g._do_gang(claimer, code, "gang_ming", 3)
-            seat.conc.append(g._draw_code())
+            self._do_gang(claimer, code, "gang_ming", 3)
+            seat.conc.append(self._draw_code())
             seat.pending_baotou = False
             if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
                 return ("win", claimer)
         elif a == "peng":
-            g._apply_peng(claimer)
+            self._apply_peng(claimer)
         elif a == "chi":
             consumes = act.get("consumes") or []
             if any(c not in seat.conc for c in consumes):
                 return (seat_idx + 1) % 4    # 付张不齐 → 视为过（防策略损坏状态）
-            g._apply_chi(claimer, consumes)
+            self._apply_chi(claimer, consumes)
         else:
             return (seat_idx + 1) % 4         # 未知动作兜底：当无人 claim
-        c_code = seat.conc[-1] if g.catch_active else g._choose_discard(claimer)
-        g._discard(claimer, c_code)
+        c_code = seat.conc[-1] if self.catch_active else self._choose_discard(claimer)
+        self._discard(claimer, c_code)
         # claimer 的出牌继续开窗口（可被再碰/明杠/吃，形成链）
-        nxt = resolve_discard(claimer)
+        nxt = self._resolve_discard(claimer)
         if isinstance(nxt, tuple):
             return nxt
         return nxt
 
-    seat = dealer
-    while winner is None and g.moves < 1000:
-        g.moves += 1
-        out = step_draw(seat)
-        if isinstance(out, tuple):
-            winner = out[1]
-            break
-        if out == "draw_end":
-            break
-        nxt = resolve_discard(seat)
-        if isinstance(nxt, tuple):
-            winner = nxt[1]
-            break
-        seat = nxt
-        if g.wall.remaining() <= g.tail:
-            break  # 无墙可摸 → 流局
+    def _one_iteration(self, seat: int, post: bool) -> object:
+        """推进一轮（自摸→杠链→弃牌→副露窗口）。返回 int 下家 | ("win",seat) | "draw_end"。
 
-    delta = [0, 0, 0, 0]
-    wdetail = {}
-    if winner is not None:
-        wseat = g.seats[winner]
-        seven = not wseat.melds and is_chiitoi_ids(parse(wseat.conc))
-        baotou = wseat.pending_baotou
-        tally = _sc.compute_fan_tally(parse(wseat.conc), wseat.melds,
-                                      seat_baotou=baotou,
-                                      seat_is_dealer=(winner == dealer))
-        delta = _sc.score_round(winner, dealer, base=1,
-                                fan_factors=_sc.FanFactors(), tally=tally)
-        wdetail = {"seven": seven, "baotou": baotou, "gangs": tally.gangs,
-                   "four_white": tally.four_white, "fan": tally.fan,
-                   "breakdown": tally.breakdown}
-    next_dealer = winner if winner is not None else dealer
-    return RoundResult(winner=winner, dealer=dealer, next_dealer=next_dealer,
-                       reason="tsumo" if winner is not None else "draw",
-                       delta=delta, winner_detail=wdetail,
-                       wall_left=g.wall.remaining(), moves=g.moves)
+        post=True 表示 seat 已摸完（14-3M 含刚摸、胡已判过），本轮回只做 杠链/弃牌。
+        供整局 play_full / 续跑 play_after / 前缀推进（快照测试与 MC）共用同一语义。
+        """
+        self.moves += 1
+        if post:
+            out = self._finish_turn(seat)
+            post = False
+        else:
+            out = self._draw_and_check(seat)
+            if isinstance(out, tuple):
+                return out
+            if out == "draw_end":
+                return "draw_end"
+            out = self._finish_turn(seat)
+        if isinstance(out, tuple):
+            return out
+        nxt = self._resolve_discard(seat)
+        if isinstance(nxt, tuple):
+            return nxt
+        return nxt
+
+    def play_full(self) -> RoundResult:
+        """从发牌态打整局。"""
+        return self._run(dealer=self.dealer, start_seat=None)
+
+    def play_after(self, seat: int, post_draw: bool = False) -> RoundResult:
+        """从中途态续打到底（P4 MC rollout 入口）。
+
+        seat = 接下来行动的座；post_draw=True 表示该座已摸完（14-3M 含刚摸、
+        胡已判过），从此直接进 杠链/弃牌。policies/墙序由 from_snapshot 预先注入。
+        """
+        return self._run(dealer=self.dealer, start_seat=seat, post_draw=post_draw)
+
+    def _run(self, dealer: int, start_seat: int | None, post_draw: bool = False) -> RoundResult:
+        seat = dealer if start_seat is None else start_seat
+        winner = None
+        while winner is None and self.moves < 1000:
+            r = self._one_iteration(seat, post_draw)
+            post_draw = False
+            if isinstance(r, tuple):
+                winner = r[1]
+                break
+            if r == "draw_end":
+                break
+            seat = r
+            if self.wall.remaining() <= self.tail:
+                break  # 无墙可摸 → 流局
+
+        delta = [0, 0, 0, 0]
+        wdetail = {}
+        if winner is not None:
+            wseat = self.seats[winner]
+            seven = not wseat.melds and is_chiitoi_ids(parse(wseat.conc))
+            baotou = wseat.pending_baotou
+            tally = _sc.compute_fan_tally(parse(wseat.conc), wseat.melds,
+                                          seat_baotou=baotou,
+                                          seat_is_dealer=(winner == dealer))
+            delta = _sc.score_round(winner, dealer, base=1,
+                                    fan_factors=_sc.FanFactors(), tally=tally)
+            wdetail = {"seven": seven, "baotou": baotou, "gangs": tally.gangs,
+                       "four_white": tally.four_white, "fan": tally.fan,
+                       "breakdown": tally.breakdown}
+        next_dealer = winner if winner is not None else dealer
+        return RoundResult(winner=winner, dealer=dealer, next_dealer=next_dealer,
+                           reason="tsumo" if winner is not None else "draw",
+                           delta=delta, winner_detail=wdetail,
+                           wall_left=self.wall.remaining(), moves=self.moves)
+
+    # ---- 快照 / 续跑（P4 MC 用）----
+
+    def snapshot(self) -> GameSnapshot:
+        """冻结当前整局状态（墙序原样保存，保证同快照续跑逐字节一致）。"""
+        return GameSnapshot(
+            dealer=self.dealer, round_no=self.round_no, tail=self.tail,
+            moves=self.moves, wall_tiles=tuple(self.wall.tiles()),
+            catch_discarder=self.catch_discarder, last_discard=self.last_discard,
+            last_discarder=self.last_discarder, pub=tuple(self.pub),
+            seats=tuple(
+                SeatSnap(conc=tuple(s.conc), melds=tuple(dict(m) for m in s.melds),
+                         discards=tuple(s.discards), pending_baotou=s.pending_baotou)
+                for s in self.seats))
+
+    @classmethod
+    def from_snapshot(cls, snap: GameSnapshot, policies) -> "_Game":
+        """按快照重建 _Game（policies = 4 个新策略对象；墙序取快照原样）。"""
+        g = cls(random.Random(0), policies, snap.dealer, snap.round_no, snap.tail)
+        g.wall = Wall.from_tiles(list(snap.wall_tiles))
+        g.moves = snap.moves
+        g.catch_discarder = snap.catch_discarder
+        g.last_discard = snap.last_discard
+        g.last_discarder = snap.last_discarder
+        g.pub = list(snap.pub)
+        for i, (seat, ss) in enumerate(zip(g.seats, snap.seats)):
+            seat.policy = policies[i]
+            seat.conc = list(ss.conc)
+            seat.melds = [dict(m) for m in ss.melds]
+            seat.discards = list(ss.discards)
+            seat.pending_baotou = ss.pending_baotou
+        return g
+
+
+def play_round(rng, policies, dealer: int = 0, round_no: int = 0,
+               tail: int = TAIL_TILES) -> RoundResult:
+    """打一整局：13 张发牌 → 庄家先摸 → 至自摸胡或流局。policies = 4 个 Policy。"""
+    return _Game(rng, policies, dealer, round_no, tail).play_full()
