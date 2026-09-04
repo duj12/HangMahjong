@@ -173,7 +173,18 @@ class GamePlayer:
                     self.end_scores = (ev.get("data") or {}).get("scores")
                     raise GameOverSignal()
                 continue
-            if etype == "tile_drawn":
+            if etype == "round_ended":
+                data = ev.get("data") or {}
+                if data.get("draw") is False and data.get("winner") == self.seat:
+                    det = [str(x) for x in (data.get("detail") or [])]
+                    st = self.policy.stats
+                    st["hu"] += 1
+                    if any("七对" in x for x in det):
+                        st["seven"] += 1
+                    if any("爆头" in x for x in det):
+                        st["baotou"] += 1
+                    log.info("[%s] %s 我胡 detail=%s", self.cfg.role, self.gid, det)
+            elif etype == "tile_drawn":
                 if seat == self.seat and tile:
                     self.hand.append(tile)
                     self.last_drawn = tile

@@ -22,6 +22,8 @@ class Policy:
     claims = False
     # 自家回合摸到可杠（暗杠/补杠）是否执行
     gangs = False
+    # 胡牌统计（按服务端 round_ended detail 记；多桌共享同一 policy 实例累计）
+    stats = {"hu": 0, "seven": 0, "baotou": 0, "rounds_played": 0}
 
     def decide(self, board: "Board") -> dict | None:
         """给定权威快照，返回要提交的动作；无动作权 / 已处理过则 None。"""

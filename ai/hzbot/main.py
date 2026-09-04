@@ -132,6 +132,7 @@ async def _run_one(cfg: PlayerConfig, policy: Policy, stop_after_rounds: int | N
         await bot.run()
     finally:
         await client.close()
+    log.info("[%s] 战绩 stats=%s", cfg.role, policy.stats)
     return cfg.role, bot.rounds_done
 
 
