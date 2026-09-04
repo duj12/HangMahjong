@@ -20,9 +20,10 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 
 from hzbot.engine.hu import win_from_state
-from hzbot.engine.tiles import parse
+from hzbot.engine.tiles import BAI, parse
 from hzbot.net.state import Board
 
 log = logging.getLogger("hzbot.game")
@@ -80,6 +81,7 @@ class GamePlayer:
         self._need_discard = False
         self._pending_draw = False
         self._needs_resync = False   # 碰/动作被 409 → 下一轮前快照重同步本地手牌
+        self._pub: Counter = Counter()   # 已亮出的牌（各家打出+副露），用于“绝张”判断
         self.end_scores: list[int] | None = None
 
     # ---- 基础 ----
@@ -143,6 +145,7 @@ class GamePlayer:
         if new_round:
             self.catch_discarder = -1
             self._claimed.clear()
+            self._pub.clear()
             log.debug("[%s] %s 第 %s 局，暗 %d 副露 %d",
                       self.cfg.role, self.gid, board.round_no, len(self.hand), len(self.melds))
         return new_round
@@ -176,6 +179,8 @@ class GamePlayer:
                     self.last_drawn = tile
                     self._pending_draw = True
             elif etype == "tile_discarded":
+                if tile:
+                    self._pub[tile] += 1  # 这张已亮出
                 if tile == _BAI_CODE:
                     self.catch_discarder = seat
                 elif self.catch_discarder == seat:
@@ -188,8 +193,10 @@ class GamePlayer:
                 else:
                     # 他人出牌：考虑吃/碰/明杠
                     await self._try_claim(ev)
-            elif etype in ("chi", "peng", "gang") and seat == self.seat:
-                self._book_meld(ev)
+            elif etype in ("chi", "peng", "gang"):
+                self._reveal_meld(ev)   # 各家副露都会亮牌（影响绝张判断）
+                if seat == self.seat:
+                    self._book_meld(ev)
         # 结算本批的行动义务
         if self._need_discard:
             self._need_discard = False
@@ -197,6 +204,75 @@ class GamePlayer:
         elif self._pending_draw and self.last_drawn:
             self._pending_draw = False
             await self._decide(_Turn(self.hand, self.last_drawn, self.catch_discarder >= 0, self.melds))
+
+    def _reveal_meld(self, ev):
+        """各家副露都会亮牌：更新已亮出计数（供“绝张/还有剩余”判断）。"""
+        etype, tile = ev.get("type"), ev.get("tile")
+        data = ev.get("data") or {}
+        if etype == "peng" and tile:
+            self._pub[tile] += 2          # 河牌已计，这里补手里亮出的 2 张
+        elif etype == "chi":
+            for x in data.get("tiles") or []:
+                if x != tile:
+                    self._pub[x] += 1
+        elif etype == "gang":
+            kind = data.get("kind", "ming")
+            add = {"an": 4, "ming": 3, "bu": 1}.get(kind, 3)
+            if tile:
+                self._pub[tile] += add
+
+    # ---- 护七对 / 绝张 判定（碰决策用）----
+    def _left_unseen(self, tile: str) -> int:
+        """该牌尚不可见的张数（墙内+他家手里）；<=0 = 绝张。"""
+        return 4 - self._pub[tile] - self.hand.count(tile)
+
+    def _hand_counts(self) -> Counter:
+        return Counter(parse(self.hand))
+
+    def _has_good_shape(self, c: Counter) -> bool:
+        """余牌是否存在“好型”：已成型顺子或两面搭子（能靠普通胡推进）。"""
+        for lo, hi in ((0, 8), (9, 17), (18, 26)):
+            # 已成型顺子：三个连续都有
+            for i in range(lo, hi - 1):
+                if c[i] and c[i + 1] and c[i + 2]:
+                    return True
+            # 两面搭子：两个连续（23~78；两端各有延伸空间才算两面）
+            for i in range(lo + 1, hi - 1):
+                if c[i] and c[i + 1]:
+                    return True
+        return False
+
+    def _seven_protect(self) -> bool:
+        """护七对：门清且处于好七对形态（用户口径）。"""
+        if self.melds:
+            return False  # 已副露 → 不可能七对
+        c = self._hand_counts()
+        white = c.get(BAI, 0)
+        pairs = sum(1 for v in c.values() if v == 2)
+        # 5 对子
+        if pairs >= 5:
+            return True
+        # 4 对 + 财神
+        if pairs >= 4 and white >= 1:
+            return True
+        # 直线七对 = 3 对 + 财神，且余牌没有好型
+        if pairs >= 3 and white >= 1 and not self._has_good_shape(c):
+            return True
+        return False
+
+    def _trip_no_white(self) -> bool:
+        c = self._hand_counts()
+        trips = any(v >= 3 for k, v in c.items() if k != BAI)
+        return trips and c.get(BAI, 0) == 0
+
+    def _peng_allowed(self, tile: str) -> bool:
+        """护七对规则下的碰许可。"""
+        if self._left_unseen(tile) <= 0:
+            return False  # 绝张不碰（留补杠/四归一可能）
+        if self._seven_protect():
+            # 好七对形态默认不碰；例外：有刻子且无白板 → 转普通胡才碰
+            return self._trip_no_white()
+        return True
 
     def _book_meld(self, ev):
         """本地记账自己的副露事件（权威）。"""
@@ -243,10 +319,13 @@ class GamePlayer:
         if key in self._claimed:
             return
         n = self.hand.count(tile)
-        if n >= 3 and len(self.melds) < 4:
-            action = {"action": "gang", "tile": tile}
-        elif n >= 2 and len(self.melds) < 4:
-            action = {"action": "peng", "tile": tile}
+        if n >= 2 and len(self.melds) < 4:
+            if n >= 3:
+                action = {"action": "gang", "tile": tile}      # 明杠不受“碰”约束
+            elif self._peng_allowed(tile):
+                action = {"action": "peng", "tile": tile}      # 碰要走护七对/绝张门槛
+            else:
+                return
         else:
             return
         self._claimed.add(key)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from collections import Counter
 from types import SimpleNamespace
 
 from hzbot.net.game_loop import GamePlayer, _Turn
@@ -56,6 +57,63 @@ class GangPlanTest(unittest.TestCase):
         p = mk_player(hand, melds)
         t = _Turn(hand, "东", True, melds)   # 抓打圈：不许补杠
         self.assertNotEqual(p._plan_action(t), {"action": "gang", "tile": "5b"})
+
+
+class SevenProtectTest(unittest.TestCase):
+    """护七对/绝张 判定（用户口径）。"""
+
+    def mk(self, codes, melds=None):
+        p = mk_player(codes, melds)
+        p.seat, p.round_no = 0, 1
+        return p
+
+    def test_protect_on_five_pairs(self):
+        p = self.mk(["1w", "1w", "2b", "2b", "3t", "3t", "中", "中", "发", "发",
+                     "9w", "1t", "北"])
+        self.assertTrue(p._seven_protect())
+
+    def test_protect_on_four_pairs_plus_joker(self):
+        p = self.mk(["1w", "1w", "2b", "2b", "3t", "3t", "北", "北", "白",
+                     "9w", "1b", "6t", "7t"])
+        self.assertTrue(p._seven_protect())
+
+    def test_straight_three_pairs_joker_no_good_shape(self):
+        # 3 对 + 白，余张全孤张（无成型/两面）→ 直线七对 → 护
+        p = self.mk(["1w", "1w", "9w", "9w", "北", "北", "白",
+                     "2b", "7b", "1t", "9t", "中", "发"])
+        self.assertTrue(p._seven_protect())
+
+    def test_not_protect_when_three_pairs_joker_with_good_shape(self):
+        # 3 对 + 白，但余张有两面 4t5t → 普通胡有前途 → 不护
+        p = self.mk(["1w", "1w", "9w", "9w", "北", "北", "白",
+                     "4t", "5t", "7b", "9b", "中", "发"])
+        self.assertFalse(p._seven_protect())
+
+    def test_not_protect_when_only_two_pairs(self):
+        p = self.mk(["1w", "1w", "2b", "2b", "3t", "4t", "5t", "7w", "8w",
+                     "9w", "白", "中", "发"])
+        self.assertFalse(p._seven_protect())
+
+    def test_peng_skipped_while_protecting(self):
+        # 护七对中、无例外 → 不碰（即便非绝张）
+        p = self.mk(["1w", "1w", "9w", "9w", "北", "北", "白",
+                     "2b", "7b", "1t", "9t", "中", "发"])
+        p._pub = Counter({"1w": 0})
+        self.assertFalse(p._peng_allowed("1w"))
+
+    def test_peng_allowed_on_trip_without_white_exception(self):
+        # 5 对 + 一个刻（发发发）且无白 → 例外可碰
+        p = self.mk(["1w", "1w", "2w", "2w", "3t", "3t", "5b", "5b", "7b", "7b",
+                     "发", "发", "发"])
+        p._pub = Counter({"1w": 0})
+        self.assertTrue(p._peng_allowed("1w"))
+
+    def test_peng_forbidden_on_last_copy(self):
+        # 2 对（非护七对）+ 1w 已亮 2 张 → 绝张不碰
+        p = self.mk(["1w", "1w", "2b", "2b", "3t", "4t", "5t", "7w", "8w",
+                     "9w", "中", "发", "北"])
+        p._pub = Counter({"1w": 2})
+        self.assertFalse(p._peng_allowed("1w"))
 
 
 class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
