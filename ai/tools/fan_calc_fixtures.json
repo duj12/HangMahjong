@@ -1,0 +1,400 @@
+{
+  "meta": {
+    "endpoint": "/portal/api/tools/fan-calc",
+    "server": "平台 10.240.169.190:18080",
+    "default_factors": {
+      "seven_coef": 2,
+      "gang_coef": 2,
+      "four_white_coef": 2,
+      "baotou_coef": 2,
+      "dealer_loser_mult": 8,
+      "normal_loser_mult": 1
+    },
+    "note": "uncalibrated=true 表示官方返回缺位（离线占位或服务器不可达），待真服 fan-calc 校准后回填 official 并把 uncalibrated 置 false。"
+  },
+  "samples": [
+    {
+      "name": "pinghu",
+      "note": "平胡×1（无副露无七对无爆头无4白）",
+      "request": {
+        "hand": "1w2w3w4w5w6w7w8w9w1b2b3b1t1t",
+        "conc": [
+          "1w",
+          "2w",
+          "3w",
+          "4w",
+          "5w",
+          "6w",
+          "7w",
+          "8w",
+          "9w",
+          "1b",
+          "2b",
+          "3b",
+          "1t",
+          "1t"
+        ],
+        "melds": [],
+        "baotou": false,
+        "four_white": false
+      },
+      "local": {
+        "fan": 1,
+        "breakdown": [
+          "底1"
+        ],
+        "seven": false,
+        "gangs": 0,
+        "four_white": false,
+        "baotou": false
+      },
+      "official": null,
+      "uncalibrated": true
+    },
+    {
+      "name": "seven_pairs",
+      "note": "门清七对 → 分支 ×2（待校准：×1 还是 ×2）",
+      "request": {
+        "hand": "1w1w2w2w3w3w4w4w5w5w6w6w7w7w",
+        "conc": [
+          "1w",
+          "1w",
+          "2w",
+          "2w",
+          "3w",
+          "3w",
+          "4w",
+          "4w",
+          "5w",
+          "5w",
+          "6w",
+          "6w",
+          "7w",
+          "7w"
+        ],
+        "melds": [],
+        "baotou": false,
+        "four_white": false
+      },
+      "local": {
+        "fan": 2,
+        "breakdown": [
+          "底1",
+          "七对×2"
+        ],
+        "seven": true,
+        "gangs": 0,
+        "four_white": false,
+        "baotou": false
+      },
+      "official": null,
+      "uncalibrated": true
+    },
+    {
+      "name": "baotou",
+      "note": "爆头自摸 → ×2（指南默认例）",
+      "request": {
+        "hand": "1w2w3w4w5w6w7w8w9w1b2b3b白1w",
+        "conc": [
+          "1w",
+          "2w",
+          "3w",
+          "4w",
+          "5w",
+          "6w",
+          "7w",
+          "8w",
+          "9w",
+          "1b",
+          "2b",
+          "3b",
+          "白",
+          "1w"
+        ],
+        "melds": [],
+        "baotou": true,
+        "four_white": false
+      },
+      "local": {
+        "fan": 2,
+        "breakdown": [
+          "底1",
+          "爆头×2"
+        ],
+        "seven": false,
+        "gangs": 0,
+        "four_white": false,
+        "baotou": true
+      },
+      "official": null,
+      "uncalibrated": true
+    },
+    {
+      "name": "four_white",
+      "note": "恰好 4 张财神 → ×2；4白不算爆头（baotou 保持 False）",
+      "request": {
+        "hand": "白白白白1w2w3w4w5w6w7w8w9w1t",
+        "conc": [
+          "白",
+          "白",
+          "白",
+          "白",
+          "1w",
+          "2w",
+          "3w",
+          "4w",
+          "5w",
+          "6w",
+          "7w",
+          "8w",
+          "9w",
+          "1t"
+        ],
+        "melds": [],
+        "baotou": false,
+        "four_white": true
+      },
+      "local": {
+        "fan": 2,
+        "breakdown": [
+          "底1",
+          "4白×2"
+        ],
+        "seven": false,
+        "gangs": 0,
+        "four_white": true,
+        "baotou": false
+      },
+      "official": null,
+      "uncalibrated": true
+    },
+    {
+      "name": "seven_baotou",
+      "note": "七对 + 爆头 连乘 2×2=4",
+      "request": {
+        "hand": "1w1w2w2w3w3w4w4w5w5w6w6w白白",
+        "conc": [
+          "1w",
+          "1w",
+          "2w",
+          "2w",
+          "3w",
+          "3w",
+          "4w",
+          "4w",
+          "5w",
+          "5w",
+          "6w",
+          "6w",
+          "白",
+          "白"
+        ],
+        "melds": [],
+        "baotou": true,
+        "four_white": false
+      },
+      "local": {
+        "fan": 4,
+        "breakdown": [
+          "底1",
+          "七对×2",
+          "爆头×2"
+        ],
+        "seven": true,
+        "gangs": 0,
+        "four_white": false,
+        "baotou": true
+      },
+      "official": null,
+      "uncalibrated": true
+    },
+    {
+      "name": "gang_an_meld",
+      "note": "暗杠 1 个动作 → ×2（暗/明/补是否各计待校准）",
+      "request": {
+        "hand": "2w3w4w5t6t7t2b3b4b东东1w1w1w",
+        "conc": [
+          "2w",
+          "3w",
+          "4w",
+          "5t",
+          "6t",
+          "7t",
+          "2b",
+          "3b",
+          "4b",
+          "东",
+          "东"
+        ],
+        "melds": [
+          {
+            "kind": "gang_an",
+            "tiles": [
+              "1w",
+              "1w",
+              "1w",
+              "1w"
+            ]
+          }
+        ],
+        "baotou": false,
+        "four_white": false
+      },
+      "local": {
+        "fan": 2,
+        "breakdown": [
+          "底1",
+          "杠1×2"
+        ],
+        "seven": false,
+        "gangs": 1,
+        "four_white": false,
+        "baotou": false
+      },
+      "official": null,
+      "uncalibrated": true
+    },
+    {
+      "name": "gang_bu_meld",
+      "note": "补杠也记一个杠动作 → ×2",
+      "request": {
+        "hand": "2w3w4w5t6t7t2b3b4b东东5b5b5b",
+        "conc": [
+          "2w",
+          "3w",
+          "4w",
+          "5t",
+          "6t",
+          "7t",
+          "2b",
+          "3b",
+          "4b",
+          "东",
+          "东"
+        ],
+        "melds": [
+          {
+            "kind": "gang_bu",
+            "tiles": [
+              "5b",
+              "5b",
+              "5b",
+              "5b"
+            ]
+          }
+        ],
+        "baotou": false,
+        "four_white": false
+      },
+      "local": {
+        "fan": 2,
+        "breakdown": [
+          "底1",
+          "杠1×2"
+        ],
+        "seven": false,
+        "gangs": 1,
+        "four_white": false,
+        "baotou": false
+      },
+      "official": null,
+      "uncalibrated": true
+    },
+    {
+      "name": "peng_meld",
+      "note": "碰（非杠动作）不乘番 → 平胡×1",
+      "request": {
+        "hand": "1w2w3w4w5w6w7t8t9t发发中中中",
+        "conc": [
+          "1w",
+          "2w",
+          "3w",
+          "4w",
+          "5w",
+          "6w",
+          "7t",
+          "8t",
+          "9t",
+          "发",
+          "发"
+        ],
+        "melds": [
+          {
+            "kind": "peng",
+            "tiles": [
+              "中",
+              "中",
+              "中"
+            ]
+          }
+        ],
+        "baotou": false,
+        "four_white": false
+      },
+      "local": {
+        "fan": 1,
+        "breakdown": [
+          "底1"
+        ],
+        "seven": false,
+        "gangs": 0,
+        "four_white": false,
+        "baotou": false
+      },
+      "official": null,
+      "uncalibrated": true
+    },
+    {
+      "name": "two_gangs",
+      "note": "两杠 → 2^2=4",
+      "request": {
+        "hand": "2w3w4w6b7b8b东东1w1w1w5b5b5b",
+        "conc": [
+          "2w",
+          "3w",
+          "4w",
+          "6b",
+          "7b",
+          "8b",
+          "东",
+          "东"
+        ],
+        "melds": [
+          {
+            "kind": "gang_an",
+            "tiles": [
+              "1w",
+              "1w",
+              "1w",
+              "1w"
+            ]
+          },
+          {
+            "kind": "gang_ming",
+            "tiles": [
+              "5b",
+              "5b",
+              "5b",
+              "5b"
+            ]
+          }
+        ],
+        "baotou": false,
+        "four_white": false
+      },
+      "local": {
+        "fan": 4,
+        "breakdown": [
+          "底1",
+          "杠2×2"
+        ],
+        "seven": false,
+        "gangs": 2,
+        "four_white": false,
+        "baotou": false
+      },
+      "official": null,
+      "uncalibrated": true
+    }
+  ]
+}

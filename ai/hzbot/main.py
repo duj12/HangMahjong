@@ -19,11 +19,13 @@ from hzbot.net.http import Client
 from hzbot.net.lifecycle import TERMINAL, TournamentBot
 from hzbot.strategy.base import BaselinePolicy, Policy, RandomPolicy
 from hzbot.strategy.hz import HzPolicy
+from hzbot.strategy.smart import SmartPolicy
 
 POLICIES: dict[str, type[Policy]] = {
     "baseline": BaselinePolicy,
     "random": RandomPolicy,
     "hz": HzPolicy,
+    "smart": SmartPolicy,
 }
 
 log = logging.getLogger("hzbot.main")
