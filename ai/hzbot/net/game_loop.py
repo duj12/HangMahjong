@@ -23,12 +23,13 @@ import logging
 from collections import Counter
 
 from hzbot.engine.hu import win_from_state
-from hzbot.engine.tiles import BAI, parse
+from hzbot.engine.tiles import BAI, ids2codes, parse
 from hzbot.net.state import Board
 
 log = logging.getLogger("hzbot.game")
 
 _BAI_CODE = "白"
+_ALL_CODES = ids2codes(range(34))   # 34 种牌的码表（visible 数组化用）
 
 
 class GameOverSignal(Exception):
@@ -314,6 +315,33 @@ class GamePlayer:
             log.warning("[%s] %s 未识别副露事件 %s", self.cfg.role, self.gid, ev)
 
     # ---- 吃碰杠决策（他人出牌）----
+    def _visible34(self) -> list[int]:
+        """把 code 键的 _pub 计数转成 34 维（claim/gang 决策 ctx 用）。"""
+        return [self._pub[c] for c in _ALL_CODES]
+
+    def _claim_ctx(self, ev, tile_code):
+        """副露窗口决策 ctx（口径=sim/game，策略统一 consume）。"""
+        from hzbot.strategy.claim import ClaimCtx
+
+        return ClaimCtx(
+            conc=tuple(self.hand), melds=tuple(self.melds),
+            tile=parse([tile_code])[0], visible=tuple(self._visible34()),
+            wall_remaining=1, tail=0,            # net 不细算墙深：禁杠交给服务端 409
+            catch_play=self.catch_discarder >= 0,
+            up_player=((ev.get("seat", -1) + 1) % 4 == self.seat),
+            chi_count=sum(1 for md in self.melds if md.get("kind") == "chi"),
+        )
+
+    def _gang_ctx(self, turn: _Turn, cands):
+        from hzbot.strategy.claim import GangCtx
+
+        return GangCtx(
+            conc=tuple(turn.my_hand), melds=tuple(turn.melds),
+            visible=tuple(self._visible34()),
+            wall_remaining=1, tail=0,
+            catch_play=turn.catch_play, candidates=tuple(cands),
+        )
+
     async def _try_claim(self, ev):
         if not getattr(self.policy, "claims", False):
             return
@@ -328,16 +356,25 @@ class GamePlayer:
         key = (self.round_no, ev.get("seq", 0))
         if key in self._claimed:
             return
-        n = self.hand.count(tile)
-        if n >= 2 and len(self.melds) < 4:
-            if n >= 3:
-                action = {"action": "gang", "tile": tile}      # 明杠不受“碰”约束
-            elif self._peng_allowed(tile):
-                action = {"action": "peng", "tile": tile}      # 碰要走护七对/绝张门槛
-            else:
-                return
-        else:
+        if len(self.melds) >= 4:
             return
+        ctx = self._claim_ctx(ev, tile)
+        act = self.policy.decide_claim(ctx)     # 决策委托策略（默认=旧口径 碰/明杠）
+        if not act:
+            return
+        a = act["action"]
+        if a == "chi":
+            if not ctx.up_player:
+                return                          # 只有上家弃牌可吃（服务端同样强制）
+            run = sorted([tile] + list(act.get("consumes") or []),
+                         key=lambda c: parse([c])[0])
+            # NOTE: 服务端 chi 载荷格式无 log 佐证，镜像事件结构 {"tile":河牌,"data.tiles":顺子}；
+            # P5 真服对拍时校准。
+            action = {"action": "chi", "tile": tile, "data": {"tiles": run}}
+        elif a == "gang_ming":
+            action = {"action": "gang", "tile": tile}
+        else:  # peng
+            action = {"action": "peng", "tile": tile}
         self._claimed.add(key)
         ok = await self._submit(action)
         if ok:
@@ -347,6 +384,8 @@ class GamePlayer:
 
     # ---- 决策 ----
     async def _decide(self, turn: _Turn, _retried: bool = False, _force_discard: bool = False):
+        if not hasattr(turn, "pub_counts"):
+            turn.pub_counts = list(self._pub)   # 供 smart 等策略读公开计数
         action = self._plan_action(turn, _force_discard)
         if action is None:
             return
@@ -368,24 +407,29 @@ class GamePlayer:
                                _retried=True, _force_discard=force)
 
     def _find_gang(self, turn: _Turn) -> str | None:
-        """自家回合可杠的牌（暗杠>补杠）；抓打圈内只许暗杠。"""
+        """自家回合可杠的牌（暗杠>补杠）；抓打圈内只许暗杠。
+
+        决策委托 policy.decide_gang（默认=旧口径取候选首项；Smart=杠时机）。
+        """
         if not getattr(self.policy, "gangs", False):
             return None
-        from collections import Counter
-
         c = Counter(turn.my_hand)
-        # 暗杠：手里 4 张（财神不能杠）
-        for tile, n in c.items():
+        cands: list[tuple[str, str]] = []
+        for tile, n in c.items():                 # 暗杠：手里 4 张（财神不能杠）
             if tile != _BAI_CODE and n >= 4:
-                return tile
-        if not turn.catch_play:
-            # 补杠：已有 碰 X 且刚摸/持有第 4 张 X
+                cands.append(("gang_an", tile))
+        if not turn.catch_play:                   # 补杠：已有 碰 X 且持第 4 张 X
             for md in turn.melds:
                 if md.get("kind") == "peng":
                     x = (md.get("tiles") or [None])[0]
                     if x and x != _BAI_CODE and c.get(x, 0) >= 1:
-                        return x
-        return None
+                        cands.append(("gang_bu", x))
+        if not cands:
+            return None
+        act = self.policy.decide_gang(self._gang_ctx(turn, cands))
+        if not act or (act.get("kind"), act.get("tile")) not in cands:
+            return None
+        return act["tile"]
 
     def _plan_action(self, turn: _Turn, _force_discard: bool = False) -> dict | None:
         hand_ids = parse(turn.my_hand)

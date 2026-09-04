@@ -1,28 +1,48 @@
-"""smart —— 基于 eval_hand 的统一弃牌策略（P3a）。
+"""smart —— 基于 eval_hand 的统一策略（P3a 弃牌 + P3b 副露/杠时机）。
 
-相对旧 hz 的升级：
-- 弃牌逐候选比较「弃后 13-张态」的向听（普通胡 / 七对取 min，自动含七对 vs 普通胡权衡，
-  取代 seven.py 硬承诺阈值）；
-- 向听相同 → 听牌态比「加权听牌张数 + 爆头/任意胡」，非听牌态用轻量结构分（进张细化留后续）；
-- 硬约束：永不出财神；抓打圈只打刚摸（由引擎强制，这里兜底）。
+弃牌（P3a）：逐候选比较「弃后 13-张态」的向听（普通胡/七对取 min，自动含七对权衡），
+向听相同 → 听牌态比加权听牌张 + 爆头/任意胡，非听牌态用轻量结构分。
 
-接入：模拟器/真服都经 Policy.decide 出牌；claims/gangs 沿用引擎的旧口径驱动
-（先隔离验证弃牌本身的收益，P3b 再上吃碰杠与杠时机）。
+副露/杠（P3b，用户口径，见 strategy/claim.py）：
+- 明杠 → 先碰：对手打出第 4 张而手有 3 张时不立刻明杠，碰成明刻、手里留第 4 张捏着，
+  待窗口补杠去博杠上花/×2（明杠永不在 claim 窗口主动发起）；
+- 暗杠分情况：承诺七对不杠、远死刻变现、近听非死刻捏着；
+- 补杠等窗口：已听才补杠，其余捏第 4 张（由 discard 侧 protected_tiles 保证不打）；
+- chi 保守：只上家、≤2 摊、明确推进才吃。
+
+接入：sim 与 net 引擎都经 decide/decide_claim/decide_gang 驱动。
 """
 from __future__ import annotations
 
 from hzbot.engine.eval_hand import shanten, tenpai_waits, win_any_draw
 from hzbot.engine.tiles import BAI, counts, ids2codes, is_honor, parse, suit_of
 from hzbot.strategy.base import Policy
+from hzbot.strategy.claim import protected_tiles, value_claim, value_gang
 
 _SUIT_EDGE = ((0, 8), (9, 17), (18, 26))
+
+
+def _pub_counts(board):
+    """统一取公开计数：本地模拟器 BoardView 走 visible_counts()；真服 _Turn 走 pub_counts。"""
+    f = getattr(board, "visible_counts", None)
+    if callable(f):
+        try:
+            v = f()
+            if isinstance(v, list) and len(v) == 34:
+                return v
+        except Exception:  # noqa: BLE001
+            pass
+    p = getattr(board, "pub_counts", None)
+    return p if isinstance(p, list) and len(p) == 34 else [0] * 34
 
 
 class SmartPolicy(Policy):
     name = "smart"
     hu_on_win = True
-    claims = True     # P3a 沿用引擎旧口径的碰/明杠（公平对照弃牌收益）
-    gangs = True      # 自家回合杠沿用引擎旧口径自动杠
+    claims = True
+    gangs = True
+    # P3b：自家回合杠时机 / 副露走 value_claim / value_gang；discard 侧保护“捏着的杠张”
+    hold_quad = True
 
     def decide(self, board):
         if not board.is_my_turn():
@@ -34,11 +54,41 @@ class SmartPolicy(Policy):
             return None
         ids = parse(hand)
         melds = list(board.my_melds)
-        pub = board.visible_counts()
-        t = _pick_discard(ids, melds, pub)
+        pub = _pub_counts(board)
+        hold = protected_tiles(hand, melds) if getattr(self, "hold_quad", True) else set()
+        t = _pick_discard(ids, melds, pub, hold)
         if t is None:
             return {"action": "discard", "tile": hand[-1]}
         return {"action": "discard", "tile": ids2codes([t])[0]}
+
+    def decide_claim(self, ctx):
+        """P3b 副露决策：value_claim（永不明杠 → 先碰；保守 chi）。"""
+        return value_claim(ctx)
+
+    def decide_gang(self, ctx):
+        """P3b 杠时机：value_gang（暗杠分情况 / 补杠等窗口）。"""
+        return value_gang(ctx)
+
+
+class SmartPolicyControl(SmartPolicy):
+    """P3b A/B 对照臂：smart 弃牌 + 旧口径 碰/明杠/杠（无吃、明杠遇即杠）。
+
+    弃牌与 SmartPolicy 完全一致，仅 claim/gang 走旧口径——bench 里用它隔离
+    「副露决策 + 杠时机」本身的收益（compare 同弃牌的 SmartPolicy）。
+    """
+
+    name = "smartctl"
+    hold_quad = False              # 旧口径即时杠，无需弃牌侧保护杠张
+
+    def decide_claim(self, ctx):
+        from hzbot.strategy.claim import legacy_claim
+
+        return legacy_claim(ctx)
+
+    def decide_gang(self, ctx):
+        from hzbot.strategy.claim import legacy_gang
+
+        return legacy_gang(ctx)
 
 
 def _wait_quality(after_ids, melds, pub) -> int:
@@ -72,10 +122,16 @@ def _struct_score(ids) -> int:
     return sc
 
 
-def _pick_discard(ids, melds, pub):
-    """返回要打出的牌 id（含刚摸的 14-3M 张手牌）。永不出财神。"""
+def _pick_discard(ids, melds, pub, hold=None):
+    """返回要打出的牌 id（含刚摸的 14-3M 张手牌）。永不出财神。
+
+    hold：本轮不可打的牌 id 集（如“捏第 4 张等补杠/暗杠”）；若无其它可打再解禁。
+    """
     m = len(melds)
-    cands = [t for t in sorted(set(ids)) if t != BAI]
+    held = set(hold or ())
+    cands = [t for t in sorted(set(ids)) if t != BAI and t not in held]
+    if not cands:                       # 只剩保护张/财神 → 解除保护兜底
+        cands = [t for t in sorted(set(ids)) if t != BAI]
     if not cands:
         return ids[-1] if ids else None
     best = 1 << 30

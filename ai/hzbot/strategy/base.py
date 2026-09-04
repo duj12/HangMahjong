@@ -29,6 +29,24 @@ class Policy:
         """给定权威快照，返回要提交的动作；无动作权 / 已处理过则 None。"""
         raise NotImplementedError
 
+    def decide_claim(self, ctx) -> dict | None:
+        """他人出牌窗口（可 碰/明杠/吃/过）：返回 claim 动作或 None。
+
+        由引擎在副露窗口调用；默认 = 旧口径（碰/明杠，不吃），hz/baseline/random 沿用。
+        """
+        from hzbot.strategy.claim import legacy_claim
+
+        return legacy_claim(ctx)
+
+    def decide_gang(self, ctx) -> dict | None:
+        """自家回合（摸后）杠决策：返回 {"kind": gang_an|gang_bu, "tile": code} 或 None。
+
+        由引擎在自家杠链调用；默认 = 旧口径（暗杠>补杠，取引擎序首候选）。
+        """
+        from hzbot.strategy.claim import legacy_gang
+
+        return legacy_gang(ctx)
+
     # 可选回调（由 game_loop 调用）
     def on_game_start(self, gid: str, cfg) -> None:  # pragma: no cover
         pass

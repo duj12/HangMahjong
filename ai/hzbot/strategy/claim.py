@@ -1,0 +1,367 @@
+"""吃/碰/明杠 与自家杠(暗杠/补杠) 的统一决策层（P3b）。
+
+职责：
+- 定义 claim/gang 决策的统一上下文（ClaimCtx / GangCtx）。sim 与 net 引擎都在副露窗口 /
+  自家回合询问 ``Policy.decide_claim / decide_gang``；base 默认 = 旧口径（行为与 P3a 前
+  逐字节一致），SmartPolicy 覆盖 = 带牌效评估的 P3b 口径。
+- 纯函数集中共用纪律谓词（绝张 / 护七对 / 碰例外刻+无白）、旧口径决策
+  （legacy_claim / legacy_gang）与 Smart 牌效决策（value_claim / value_gang）。
+
+本模块只 import engine.* 与 strategy.seven（纯函数），不 import net/sim，避免环。
+行动返回约定：
+  claim 动作: {"action":"peng"|"gang_ming"|"chi", "tile": code,
+               "consumes": [付张code, 付张code]}   # chi 才带付张
+  gang 动作:  {"kind":"gang_an"|"gang_bu", "tile": code}
+  无动作统一返回 None。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from hzbot.engine.eval_hand import shanten, tenpai_waits, win_any_draw
+from hzbot.engine.tiles import BAI, counts, ids2codes, parse, suit_of
+from hzbot.strategy.seven import seven_committed
+
+_SUITS = ((0, 8), (9, 17), (18, 26))
+
+
+@dataclass(frozen=True)
+class ClaimCtx:
+    """他人出牌窗口本座的一次可碰/吃/杠评估。conc = 13-3M 暗牌（不含被提出张）。"""
+    conc: tuple                     # 牌码 str
+    melds: tuple                    # {kind, tiles:[codes]}
+    tile: int                       # 被提出张 id
+    visible: tuple                  # 34 已亮出计数（不含自己暗牌）
+    wall_remaining: int
+    tail: int
+    catch_play: bool
+    up_player: bool                 # 出牌者为本座上一家（只有它可吃）
+    chi_count: int                  # 已有 chi 摊数
+
+
+@dataclass(frozen=True)
+class GangCtx:
+    """自家回合（摸后 14-3M）的一次杠评估。candidates = 引擎按旧优先级排好的合法杠。"""
+    conc: tuple                     # 牌码 str，14-3M（含刚摸）
+    melds: tuple
+    visible: tuple                  # 34 已亮出
+    wall_remaining: int
+    tail: int
+    catch_play: bool
+    candidates: tuple               # ((kind, code), ...) kind ∈ gang_an/gang_bu
+
+
+# ---- 基础工具 ----
+
+def _ids(codes) -> list[int]:
+    return parse(list(codes))
+
+
+def _code(i: int) -> str:
+    return ids2codes([i])[0]
+
+
+def chi_consumes(discard_code: str, conc_codes) -> list[tuple[str, str]]:
+    """他人打出 discard_code 时，手牌能与之凑成顺子的“另两张”付张候选（可吃组合）。
+
+    字牌/白不可吃；顺子仅在万/筒/条内。只返回从手牌付出的两张。
+    """
+    t = parse([discard_code])[0]
+    if suit_of(t) is None:
+        return []
+    lo, hi = _SUITS[suit_of(t)]
+    c = counts(parse(list(conc_codes)))
+    out = []
+    for low in range(max(lo, t - 2), min(t, hi - 2) + 1):
+        run = [low, low + 1, low + 2]
+        if t not in run:
+            continue
+        others = [x for x in run if x != t]
+        if all(c[x] >= 1 for x in others):
+            out.append(tuple(ids2codes(others)))
+    return out
+
+
+# ---- 共用纪律谓词（net 与 sim 同一套口径）----
+
+def left_unseen(conc_codes, visible: tuple, tile: int) -> int:
+    """该张还剩几张未亮/未握：4 - 已亮出 - 自手。绝张=0。"""
+    return 4 - visible[tile] - _ids(conc_codes).count(tile)
+
+
+def trip_no_white(conc_codes) -> bool:
+    """手中是否有自然刻（≥3 同非白）且无白板——护七对时的“可碰例外”判据。"""
+    c = counts(parse(list(conc_codes)))
+    return any(n >= 3 for i, n in enumerate(c) if i != BAI) and c[BAI] == 0
+
+
+def peng_allowed(conc_codes, melds, visible: tuple, tile: int) -> bool:
+    """绝张不碰 + 护七对门槛（口径 = sim/game 与 net/game_loop 的 _peng_allowed）。"""
+    if left_unseen(conc_codes, visible, tile) <= 0:
+        return False
+    if melds:
+        return True
+    if seven_committed(_ids(conc_codes)):
+        return trip_no_white(conc_codes)
+    return True
+
+
+# ---- 旧口径（base Policy 默认 / 无 decide_* 鸭子策略的引擎兜底）----
+
+def legacy_claim(ctx: ClaimCtx) -> dict | None:
+    """旧口径：仅 碰/明杠，无吃。= sim/game._scan_claim 与 net/game_loop._try_claim。"""
+    n = _ids(ctx.conc).count(ctx.tile)
+    if n < 2 or len(ctx.melds) >= 4:
+        return None
+    if n >= 3:
+        # 明杠受“牌底禁杠”约束；net 旧行为不查墙深 → 引擎以极大墙深传入即可复现。
+        if ctx.wall_remaining > ctx.tail:
+            return {"action": "gang_ming", "tile": _code(ctx.tile)}
+        return None
+    if peng_allowed(ctx.conc, ctx.melds, ctx.visible, ctx.tile):
+        return {"action": "peng", "tile": _code(ctx.tile)}
+    return None
+
+
+def legacy_gang(ctx: GangCtx) -> dict | None:
+    """旧口径：暗杠>补杠，取引擎序首候选。"""
+    if not ctx.candidates:
+        return None
+    kind, code = ctx.candidates[0]
+    return {"kind": kind, "tile": code}
+
+
+# ---- 牌效小工具 ----
+
+def _remove(hand_ids: list[int], tile: int, k: int) -> list[int]:
+    out = list(hand_ids)
+    for _ in range(k):
+        if tile in out:
+            out.remove(tile)
+    return out
+
+
+def _best_after_discard(hand_ids: list[int], melds) -> tuple[int, int | None]:
+    """14-3M 手 → 弃一张（不弃财神）的最佳向听 (best, 该弃张 id)。"""
+    best = 8
+    pick = None
+    want = 13 - 3 * len(melds)
+    for d in sorted(set(hand_ids)):
+        if d == BAI:
+            continue
+        h = list(hand_ids)
+        h.remove(d)
+        if len(h) != want:
+            continue
+        s = shanten(h, melds).best
+        if s < best:
+            best, pick = s, d
+    return best, pick
+
+
+def _best_after_meld(conc_ids: list[int], melds2) -> tuple[int, list[int] | None]:
+    """评估“已成新面子、手牌已扣付张、还需弃一张”后的最优 13-3(M+1) 手。
+
+    conc_ids = 13-3M 扣掉付张后的手（11-3M），melds2 = 含新面子的完整 melds。
+    返回 (best_shanten, 对应的 13-3(M+1) ids)。
+    """
+    best = 8
+    best_h = None
+    for d in sorted(set(conc_ids)):
+        if d == BAI:
+            continue
+        h = list(conc_ids)
+        h.remove(d)
+        if len(h) != 13 - 3 * len(melds2):
+            continue
+        s = shanten(h, melds2).best
+        if s < best:
+            best, best_h = s, h
+    return best, best_h
+
+
+def _wait_value(conc_ids: list[int], melds, visible: tuple) -> int:
+    """13-3M 听牌态的听牌质量（听张剩余之和）；非听态 = 0。"""
+    if shanten(conc_ids, melds).best != 0:
+        return 0
+    own = counts(conc_ids)
+    return sum(max(0, 4 - visible[w] - own[w])
+               for w in tenpai_waits(conc_ids, melds))
+
+
+def _open_hand(conc_ids: list[int], melds, paid: list[int],
+               meld: dict) -> tuple[int, list[int] | None]:
+    """在 13-3M 手 open paid 付张成 meld，返回 _best_after_meld 结果。"""
+    base = list(conc_ids)
+    for p in paid:
+        if p in base:
+            base.remove(p)
+        else:
+            return 8, None
+    return _best_after_meld(base, melds + [meld])
+
+
+# ---- Smart 决策（P3b 口径）----
+
+def value_claim(ctx: ClaimCtx) -> dict | None:
+    """Smart 副露决策：永不明杠（碰并捏第 4 张留待补杠），保守吃。
+
+    纪律先行：财神不可碰吃 / 抓打圈不 claim / 吃只上家且 ≤2 摊 / n==2 绝张不碰 /
+    承诺七对不 open。牌效：碰/吃后爆头必胡(win_any_draw) 或明确推进(向听-1、浅听)才收；
+    已听态只收不破听且质量不降（换听/转爆头）的动作。
+    """
+    conc_ids = _ids(ctx.conc)
+    melds = list(ctx.melds)
+    tile = ctx.tile
+    n = conc_ids.count(tile)
+
+    if tile == BAI or ctx.catch_play or len(melds) >= 4:
+        return None
+    if n < 2 and not (ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None):
+        return None                      # 无碰/吃可能 → 过
+    # 承诺七对（门清）：任何 open 都杀七对 → 过
+    if not melds and seven_committed(conc_ids):
+        return None
+
+    # 碰（先碰：手里留第 4 张待补杠）。n==2 才受绝张约束；n>=3 留 1 不受。
+    if n >= 2:
+        if n == 2 and left_unseen(ctx.conc, ctx.visible, tile) <= 0:
+            return None                  # 绝张不碰
+        s_a, h_a = _open_hand(
+            conc_ids, melds, [tile, tile],
+            {"kind": "peng", "tiles": [_code(tile)] * 3})
+        if h_a is not None and _accept_open(conc_ids, melds, ctx.visible,
+                                            s_a, h_a, len(melds) + 1):
+            return {"action": "peng", "tile": _code(tile)}
+
+    # chi（保守，明确推进才吃）
+    if ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None:
+        for paid in chi_consumes(_code(tile), ctx.conc):
+            pay_ids = [parse([c])[0] for c in paid]
+            tiles3 = sorted([tile] + pay_ids)
+            s_a, h_a = _open_hand(
+                conc_ids, melds, pay_ids,
+                {"kind": "chi", "tiles": [_code(i) for i in tiles3]})
+            if h_a is not None and _accept_open(conc_ids, melds, ctx.visible,
+                                                s_a, h_a, len(melds) + 1):
+                return {"action": "chi", "tile": _code(tile),
+                        "consumes": [c for c in paid]}
+    return None
+
+
+def _accept_open(conc_ids: list[int], melds, visible: tuple,
+                 s_a: int, h_a: list[int], m2: int) -> bool:
+    """开副露的接受判据（与“过”相比）：
+    - 开后任意摸即胡(win_any_draw 爆头必胡) → 收（含 已听转爆头）。
+    - 已听(S0==0)：只收“仍是听态 且 质量不降/成爆头”的换听，绝不退听。
+    - 未听：只收向听严格下降 且 从浅态(≤2向听)开（远态不吃碰）。
+    """
+    if win_any_draw(h_a, melds + [{"kind": "_eval", "tiles": []}]):
+        return True
+    s0 = shanten(conc_ids, melds).best
+    if s0 == 0:
+        if s_a != 0:
+            return False
+        return (_wait_value(h_a, melds + [{"kind": "_eval", "tiles": []}], visible)
+                >= _wait_value(conc_ids, melds, visible))
+    if s_a >= s0:
+        return False
+    return s0 <= 2
+
+
+def value_gang(ctx: GangCtx) -> dict | None:
+    """Smart 自家回合杠时机。
+
+    先降到“不杠、最佳弃张”的 13-3M 手再评估（eval_hand 只收 13-3M）。
+
+    暗杠（分情况，用户口径“远捏/近听才杠”）：
+      - 承诺七对（门清 seven 路径不劣于 normal）→ 捏（4 张可当两对，杠杀七对）；
+      - 不杠的最优 13-手已“任意摸即胡”(爆头听) → 捏（弃张进爆头，不杠）；
+      - 已听(S_keep==0) → 杠（杠后补摸可直胡，×2 滚）；
+      - 1 向听且刻为“死重”（去掉第 4 张成 3 张刻不比捏 4 张差）→ 杠；
+      - 其余（≥2 向听或刻仍有用）→ 捏。
+    补杠（等窗口）：仅已听(S_keep==0)才补杠去博杠上花；其余捏第 4 张，
+    由弃牌侧 protected_tiles 保证不打。
+    """
+    if not ctx.candidates:
+        return None
+    kind, code = ctx.candidates[0]
+    tile = parse([code])[0]
+    conc_ids = _ids(ctx.conc)
+    melds = list(ctx.melds)
+
+    if kind == "gang_an":
+        # 捏着 quad、弃一张非 quad 的最优 13-手（评估七对/爆头用）
+        _, h_keep = _best_discard_avoid(conc_ids, melds, tile)
+        if h_keep is not None:
+            shk = shanten(h_keep, melds)
+            if shk.seven is not None and shk.seven <= shk.normal:
+                return None                     # 正走七对 → 捏
+            if win_any_draw(h_keep, melds):
+                return None                     # 弃张即可爆头听 → 捏（走弃牌）
+        s_keep, _ = _best_after_discard(conc_ids, melds)
+        if s_keep is None:
+            return None
+        if s_keep == 0:
+            return {"kind": "gang_an", "tile": code}          # 已听 → 杠
+        if s_keep == 1:
+            # 死重判据：弃 quad 第 4 张成 3 张刻 不比 捏 4 张 差
+            s_brk = shanten(_remove(conc_ids, tile, 1), melds).best
+            if s_brk <= s_keep:
+                return {"kind": "gang_an", "tile": code}
+            return None
+        return None                                           # ≥2 向听 → 远捏
+
+    # gang_bu：等窗口（已听才补杠博杠上花）
+    if ctx.catch_play or ctx.wall_remaining <= ctx.tail:
+        return None
+    s_keep, _ = _best_after_discard(conc_ids, melds)
+    if s_keep == 0:
+        return {"kind": "gang_bu", "tile": code}
+    return None
+
+
+def _best_discard_avoid(hand_ids: list[int], melds, avoid: int) -> tuple[int, list[int] | None]:
+    """14-3M 手 → 弃一张【非 avoid、非财神】的最佳 13-3M 手 (向听, ids)。"""
+    best = 8
+    best_h = None
+    for d in sorted(set(hand_ids)):
+        if d == BAI or d == avoid:
+            continue
+        h = list(hand_ids)
+        h.remove(d)
+        if len(h) != 13 - 3 * len(melds):
+            continue
+        s = shanten(h, melds).best
+        if s < best:
+            best, best_h = s, h
+    return best, best_h
+
+
+def protected_tiles(conc_codes, melds) -> set[int]:
+    """Smart 出牌侧保护集：本轮不该打的“捏着等杠/等窗口”的牌 id。
+
+    仅在浅态（最佳向听 ≤1）保护：
+    - 补杠第 4 张（peng 刻已握 1 张同牌）等窗口补杠；
+    - 决定捏着的暗杠刻（拆了更差，见 value_gang 分支）。
+    深态(≥2向听)不保护——死张照打，不长期占槽。
+    """
+    conc_ids = _ids(conc_codes)
+    melds = list(melds)
+    s_keep, best_pick = _best_after_discard(conc_ids, melds)
+    if s_keep is None or s_keep >= 2:
+        return set()
+    prot: set[int] = set()
+    for md in melds:
+        if md.get("kind") == "peng":
+            xc = (md.get("tiles") or [""])[0]
+            xi = parse([xc])[0] if xc else BAI
+            if xi != BAI and xi in conc_ids:
+                prot.add(xi)
+    c = counts(parse(list(conc_codes)))
+    for i, cnt in enumerate(c):
+        if i != BAI and cnt >= 4:
+            # 暗杠但决定捏（1~2 向听且拆了更差）→ 保护不拆
+            if best_pick != i:
+                prot.add(i)
+    return prot

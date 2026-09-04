@@ -19,11 +19,17 @@ from __future__ import annotations
 import logging
 
 from hzbot.engine.hu import is_baotou, is_chiitoi_ids
-from hzbot.engine.tiles import BAI, counts, ids2codes, parse, suit_of
+from hzbot.engine.tiles import BAI, counts, ids2codes, parse
 from hzbot.sim.board_view import BoardView
 from hzbot.sim.wall import TAIL_TILES, Wall
-from hzbot.strategy.seven import seven_committed
 from hzbot.engine import scoring as _sc
+from hzbot.strategy.claim import (
+    chi_consumes,   # noqa: F401  从本模块 re-export（tests/test_sim 直接导入）
+    legacy_claim,
+    legacy_gang,
+)
+from hzbot.strategy.claim import ClaimCtx, GangCtx  # noqa: F401（类型标注/构造 ctx）
+
 
 log = logging.getLogger("hzbot.sim.game")
 
@@ -87,28 +93,6 @@ def _can_win(conc_codes: list[str], melds: list[dict]) -> bool:
     return partition_ids(parse(conc_codes), 4 - m, True)
 
 
-def chi_consumes(discard_code: str, conc_codes: list[str]) -> list[tuple[str, str]]:
-    """他人打出 discard_code 时，本座手牌能与之凑成顺子的"另两张"候选（可吃组合）。
-
-    只返回需要从手牌付出的两张；吃牌上限(≤2 摊)/抓打圈/不可吃白等纪律由调用方处理。
-    字牌/白不可吃；顺子仅在万/筒/条内。
-    """
-    t = parse([discard_code])[0]
-    if suit_of(t) is None:
-        return []
-    lo, hi = ((0, 8), (9, 17), (18, 26))[suit_of(t)]
-    c = counts(parse(conc_codes))
-    out = []
-    for low in range(max(lo, t - 2), min(t, hi - 2) + 1):
-        run = [low, low + 1, low + 2]
-        if t not in run:
-            continue
-        others = [x for x in run if x != t]
-        if all(c[x] >= 1 for x in others):
-            out.append(tuple(ids2codes(others)))
-    return out
-
-
 class _Game:
     def __init__(self, rng, policies, dealer: int, round_no: int, tail: int):
         self.rng = rng
@@ -131,21 +115,64 @@ class _Game:
     def catch_active(self) -> bool:
         return self.catch_discarder >= 0
 
-    def _trip_no_white(self, seat: _Seat) -> bool:
-        c = counts(parse(seat.conc))
-        return any(n >= 3 for i, n in enumerate(c) if i != BAI) and c[BAI] == 0
-
-    def _peng_allowed(self, seat_idx: int, tile_code: str) -> bool:
-        """绝张不碰 + 护七对门槛（镜像 game_loop._peng_allowed）。"""
+    def _claim_ctx(self, seat_idx: int) -> ClaimCtx:
+        """构造他人出牌窗口的决策上下文（口径与 net/game_loop 一致）。"""
         seat = self.seats[seat_idx]
-        t = parse([tile_code])[0]
-        if 4 - self.pub[t] - seat.conc.count(tile_code) <= 0:
-            return False
-        if seat.melds:
-            return True
-        if seven_committed(parse(seat.conc)):
-            return self._trip_no_white(seat)
-        return True
+        return ClaimCtx(
+            conc=tuple(seat.conc),
+            melds=tuple(dict(m) for m in seat.melds),
+            tile=parse([self.last_discard])[0],
+            visible=tuple(self.pub),
+            wall_remaining=self.wall.remaining(),
+            tail=self.tail,
+            catch_play=self.catch_active,
+            up_player=((self.last_discarder + 1) % 4 == seat_idx),
+            chi_count=sum(1 for m in seat.melds if m.get("kind") == "chi"),
+        )
+
+    def _gang_candidates(self, seat_idx: int) -> list[tuple[str, str]]:
+        """合法杠候选（旧优先级：暗杠 id 升序 → 补杠首个命中），不含禁项。"""
+        seat = self.seats[seat_idx]
+        c = counts(parse(seat.conc))
+        out: list[tuple[str, str]] = []
+        for i, n in enumerate(c):
+            if i != BAI and n >= 4:
+                out.append(("gang_an", ids2codes([i])[0]))
+        if not self.catch_active:
+            for md in seat.melds:
+                if md.get("kind") == "peng":
+                    x = (md.get("tiles") or [None])[0]
+                    if x and x != BAI_CODE and seat.conc.count(x) >= 1:
+                        out.append(("gang_bu", x))
+        return out
+
+    def _gang_ctx(self, seat_idx: int, cands) -> GangCtx:
+        seat = self.seats[seat_idx]
+        return GangCtx(
+            conc=tuple(seat.conc),
+            melds=tuple(dict(m) for m in seat.melds),
+            visible=tuple(self.pub),
+            wall_remaining=self.wall.remaining(),
+            tail=self.tail,
+            catch_play=self.catch_active,
+            candidates=tuple(cands),
+        )
+
+    def _claim_decision(self, seat_idx: int) -> dict | None:
+        """询问该座是否要吃/碰/明杠；无 decide_claim 的鸭子策略走旧口径兜底。"""
+        pol = self.seats[seat_idx].policy
+        fn = getattr(pol, "decide_claim", None)
+        if fn is None:
+            return legacy_claim(self._claim_ctx(seat_idx))
+        return fn(self._claim_ctx(seat_idx))
+
+    def _gang_decision(self, seat_idx: int, cands) -> dict | None:
+        """询问该座是否暗/补杠；无 decide_gang 的鸭子策略走旧口径兜底（=候选首项）。"""
+        pol = self.seats[seat_idx].policy
+        fn = getattr(pol, "decide_gang", None)
+        if fn is None:
+            return legacy_gang(self._gang_ctx(seat_idx, cands))
+        return fn(self._gang_ctx(seat_idx, cands))
 
     def _visible_view(self) -> list[int]:
         return list(self.pub)
@@ -209,6 +236,17 @@ class _Game:
             seat.conc.remove(code)
         self.pub[parse([code])[0]] += 2   # 河牌已 +1，这里补 2
 
+    def _apply_chi(self, seat_idx: int, consumes: list[str]):
+        """他人打出 last_discard、本座吃 consumes（付张 2 张）：入副露 + 亮付张。"""
+        seat = self.seats[seat_idx]
+        code = self.last_discard
+        run = sorted([code] + list(consumes), key=lambda c: parse([c])[0])
+        seat.melds.append({"kind": "chi", "tiles": run})
+        for c in consumes:
+            seat.conc.remove(c)
+        for c in consumes:                      # 河牌已 +1，付张各补 1
+            self.pub[parse([c])[0]] += 1
+
     def _choose_discard(self, seat_idx: int) -> str:
         """出牌态：policy.decide 挑弃张（镜像 game_loop._plan_action 出牌段）。"""
         seat = self.seats[seat_idx]
@@ -217,20 +255,44 @@ class _Game:
             return act["tile"]
         return seat.conc[-1]
 
-    def _scan_claim(self) -> int | None:
-        """从 last_discarder 下家起找第一个想碰/明杠的座；无则 None。"""
-        d = self.last_discarder
+    def _resolve_claims(self) -> tuple[int, dict] | None:
+        """收集本轮所有想 claim 的座并裁决（P3b）。
+
+        从 last_discarder 下家起依次询问 decide_claim；碰/杠(强) 优先于 吃(chi)，
+        强档内取座序最前者；无吃 或 全部过 → None。只上家可吃、chi≤2 由 ctx/策略把守。
+        返回 (claimer, act) 或 None。
+        """
         code = self.last_discard
-        order = [(d + k) % 4 for k in (1, 2, 3)]
-        for seat_idx in order:
-            seat = self.seats[seat_idx]
-            n = seat.conc.count(code)
-            if n >= 2 and len(seat.melds) < 4:
-                if n >= 3 and self.wall.remaining() > self.tail:
-                    return seat_idx
-                if n == 2 and self._peng_allowed(seat_idx, code):
-                    return seat_idx
+        if code == BAI_CODE or self.catch_active:
+            return None
+        d = self.last_discarder
+        strong: list[tuple[int, dict]] = []
+        chi: list[tuple[int, dict]] = []
+        for k in (1, 2, 3):
+            s = (d + k) % 4
+            if len(self.seats[s].melds) >= 4:
+                continue
+            if any(not isinstance(c, str) for c in self.seats[s].conc):
+                continue               # 含非法牌的桩手（定向测试注入）不可 claim
+            act = self._claim_decision(s)
+            if not act:
+                continue
+            if act.get("action") == "chi":
+                chi.append((s, act))
+            else:
+                strong.append((s, act))
+        if strong:
+            return strong[0]
+        if chi:
+            return chi[0]
         return None
+
+    def _scan_claim(self) -> int | None:
+        """兼容测试的薄壳：返回强档（碰/明杠）首座的座号，无则 None。"""
+        r = self._resolve_claims()
+        if r is None or r[1].get("action") == "chi":
+            return None
+        return r[0]
 
 
 def play_round(rng, policies, dealer: int = 0, round_no: int = 0,
@@ -251,24 +313,19 @@ def play_round(rng, policies, dealer: int = 0, round_no: int = 0,
                                and is_baotou(parse(pre)))
         if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
             return ("win", seat_idx)
-        # 杠：暗杠>补杠；抓打圈内只许暗杠；杠后补摸可连锁
+        # 杠：自家杠链走 policy.decide_gang（默认=旧口径 暗杠>补杠；补杠限非抓打圈）
         while getattr(seat.policy, "gangs", False) and g.wall.remaining() > g.tail:
-            c = counts(parse(seat.conc))
-            an = [ids2codes([i])[0] for i, n in enumerate(c) if i != BAI and n >= 4]
-            bu = None
-            if not g.catch_active:
-                for md in seat.melds:
-                    if md.get("kind") == "peng":
-                        x = (md.get("tiles") or [None])[0]
-                        if x and x != BAI_CODE and seat.conc.count(x) >= 1:
-                            bu = x
-                            break
-            if an:
-                g._do_gang(seat_idx, an[0], "gang_an", 4)
-            elif bu:
-                g._do_gang(seat_idx, bu, "gang_bu", 1)
-            else:
+            cands = g._gang_candidates(seat_idx)
+            if not cands:
                 break
+            act = g._gang_decision(seat_idx, cands)
+            if not act:
+                break
+            kind = act.get("kind")
+            code = act.get("tile")
+            if (kind, code) not in cands:
+                break                       # 策略返回非法 → 兜底不杠
+            g._do_gang(seat_idx, code, kind, 4 if kind == "gang_an" else 1)
             seat.conc.append(g._draw_code())
             seat.pending_baotou = False
             if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
@@ -279,30 +336,37 @@ def play_round(rng, policies, dealer: int = 0, round_no: int = 0,
         return None
 
     def resolve_discard(seat_idx: int):
-        """处理刚被打出的牌：抓打圈/吃碰杠窗口。返回下家或 (win,) 或 None(=流局/已完成)。"""
+        """处理刚被打出的牌：抓打圈/副露(碰/明杠/chi)窗口。返回下家或 (win,) 。"""
         # _discard 已更新 pub / catch / last_discarder
         code = g.last_discard
         claims_allowed = code != BAI_CODE and not g.catch_active
         if not claims_allowed:
             return (seat_idx + 1) % 4
-        claimer = g._scan_claim()
-        if claimer is None:
+        r = g._resolve_claims()
+        if r is None:
             return (seat_idx + 1) % 4
+        claimer, act = r
         seat = g.seats[claimer]
-        n = seat.conc.count(code)
-        if n >= 3 and g.wall.remaining() > g.tail:
-            # 明杠：取 3 张，杠后补摸（能进此分支说明墙尚有余量）
+        a = act["action"]
+        if a == "gang_ming":
+            # 明杠：取 3 张，杠后补摸（进入此动作说明墙尚有余量）
             g._do_gang(claimer, code, "gang_ming", 3)
             seat.conc.append(g._draw_code())
             seat.pending_baotou = False
             if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
                 return ("win", claimer)
-        else:
-            # 碰：取 2 张，碰后须出牌（不补摸）
+        elif a == "peng":
             g._apply_peng(claimer)
+        elif a == "chi":
+            consumes = act.get("consumes") or []
+            if any(c not in seat.conc for c in consumes):
+                return (seat_idx + 1) % 4    # 付张不齐 → 视为过（防策略损坏状态）
+            g._apply_chi(claimer, consumes)
+        else:
+            return (seat_idx + 1) % 4         # 未知动作兜底：当无人 claim
         c_code = seat.conc[-1] if g.catch_active else g._choose_discard(claimer)
         g._discard(claimer, c_code)
-        # claimer 的出牌继续开窗口（可被再碰/明杠，形成链）
+        # claimer 的出牌继续开窗口（可被再碰/明杠/吃，形成链）
         nxt = resolve_discard(claimer)
         if isinstance(nxt, tuple):
             return nxt

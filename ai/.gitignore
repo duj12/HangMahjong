@@ -1,6 +1,11 @@
 tokens.json
+tokens_test.json
+tokens_*.json
 *.log
 __pycache__/
 *.pyc
 .venv/
 comp_token.txt
+
+# 测试令牌（本地自测用，不入库）
+tokens_test.json

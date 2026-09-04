@@ -19,11 +19,12 @@ from multiprocessing import Pool
 from hzbot.sim.game import play_round
 from hzbot.strategy.base import BaselinePolicy, RandomPolicy
 from hzbot.strategy.hz import HzPolicy
-from hzbot.strategy.smart import SmartPolicy
+from hzbot.strategy.smart import SmartPolicy, SmartPolicyControl
 
 REGISTRY = {
     "hz": HzPolicy,
     "smart": SmartPolicy,
+    "smartctl": SmartPolicyControl,   # smart 弃牌 + 旧口径 碰/明杠/杠（P3b A/B 对照）
     "baseline": BaselinePolicy,
     "random": RandomPolicy,
 }

@@ -1,0 +1,166 @@
+"""P3b claim/gang 决策层单测（strategy/claim + sim 接线）。
+
+覆盖用户口径：
+- 明杠→先碰（n==3 不主动明杠，碰留第 4 张；legacy 仍明杠=对照）
+- chi 保守：只上家、≤2 摊、绝张不碰
+- 护七对不 open（碰杀七对）
+- 暗杠分情况（七对/远态捏、已听杠）
+- 补杠等窗口（已听→补杠博杠上花；远态捏 + 弃牌保护第 4 张）
+- sim 接线：_resolve_claims 先碰留 1；Smart 整局确定性
+"""
+from __future__ import annotations
+
+import random
+import unittest
+
+from hzbot.engine.tiles import parse
+from hzbot.sim import game as S
+from hzbot.sim.game import play_round
+from hzbot.strategy.claim import ClaimCtx, GangCtx, protected_tiles, value_claim, value_gang
+from hzbot.strategy.hz import HzPolicy
+from hzbot.strategy.smart import SmartPolicy
+
+_Z = [0] * 34
+_5B = parse(["5b"])[0]
+
+
+def _claim(hand, tile, melds=None, visible=None, up=True, wall=80, tail=20,
+           catch=False, cc=0) -> ClaimCtx:
+    return ClaimCtx(conc=tuple(hand), melds=tuple(melds or ()),
+                    tile=parse([tile])[0], visible=tuple(visible or _Z),
+                    wall_remaining=wall, tail=tail, catch_play=catch,
+                    up_player=up, chi_count=cc)
+
+
+def _gang(hand, melds, cands, catch=False, wall=80, tail=20) -> GangCtx:
+    return GangCtx(conc=tuple(hand), melds=tuple(melds), visible=tuple(_Z),
+                   wall_remaining=wall, tail=tail, catch_play=catch,
+                   candidates=tuple(cands))
+
+
+# 常见牌型 fixture（已在引擎上核对向听值）
+_NEAR_3X5B = ["5b"] * 3 + ["1w", "2w", "3w", "4w", "5w", "6w",
+                           "7b", "8b", "9b", "东"]       # 13，n(5b)=3，十听态
+_CHI_1SHANTEN = ["4w", "5w", "1w", "2w", "3w", "7w", "8w", "9w",
+                 "1b", "2b", "3b", "东", "北"]           # 13，1 向听
+_SEVEN5 = ["1w", "1w", "2b", "2b", "3t", "3t", "中", "中", "发", "发",
+           "9w", "1t", "北"]                             # 13，5 对（承诺七对）
+_TWOCHI_MELDS = [{"kind": "chi", "tiles": ["1w", "2w", "3w"]},
+                 {"kind": "chi", "tiles": ["4w", "5w", "6w"]}]
+
+_PENG_5B = {"kind": "peng", "tiles": ["5b"] * 3}
+_BU_TENPAI = ["5b"] + ["1w", "2w", "3w", "4w", "5w", "6w",
+                       "1b", "2b", "3b", "东"]           # M=1 peng5b + 11 张已听
+_BU_FAR = ["5b"] + ["9w", "1t", "7b", "北", "中", "发", "2t", "9b", "4t", "6w"]
+_AN_SEVEN = ["1t"] * 4 + ["2w", "2w", "3b", "3b", "4t", "4t", "北", "北", "9w"]
+_AN_TENPAI = ["5w"] * 4 + ["1w", "2w", "3w", "4b", "5b", "6b",
+                           "1t", "2t", "3t", "东"]       # 14 menqing 已听
+_AN_FAR = ["9w"] * 4 + ["1t", "7b", "北", "中", "发", "2t", "9b", "4t", "6w", "3t"]
+
+
+class ClaimValueTest(unittest.TestCase):
+    def test_n3_claims_peng_not_minggang(self):
+        # n==3：Smart 走“先碰”（永不明杠）
+        act = value_claim(_claim(_NEAR_3X5B, "5b"))
+        self.assertEqual(act["action"], "peng")
+        self.assertNotEqual(act["action"], "gang_ming")
+
+    def test_chi_only_from_up_player(self):
+        self.assertEqual(value_claim(_claim(_CHI_1SHANTEN, "3w", up=True))["action"], "chi")
+        self.assertIsNone(value_claim(_claim(_CHI_1SHANTEN, "3w", up=False)))
+
+    def test_chi_respects_two_meld_cap(self):
+        hand = _CHI_1SHANTEN
+        self.assertIsNone(value_claim(
+            _claim(hand, "3w", melds=_TWOCHI_MELDS, cc=2, up=True)))
+
+    def test_seven_commit_no_claim(self):
+        # 5 对（承诺七对）被提出 1w → 不碰（杀七对）
+        self.assertIsNone(value_claim(_claim(_SEVEN5, "1w")))
+
+    def test_last_copy_peng_forbidden_n2(self):
+        # 只 1 对 + 亮出 2 → 绝张不碰（n==2）
+        hand = ["1w", "1w", "2w", "3w", "4w", "5w", "6w",
+                "1b", "2b", "3b", "东", "中", "发"]
+        vis = list(_Z)
+        vis[parse(["1w"])[0]] = 2
+        self.assertIsNone(value_claim(_claim(hand, "1w", visible=vis)))
+
+
+class GangValueTest(unittest.TestCase):
+    def test_bu_at_tenpai(self):
+        # 补杠等窗口：已听 → 补杠博杠上花
+        self.assertEqual(
+            value_gang(_gang(_BU_TENPAI, [_PENG_5B], [("gang_bu", "5b")])),
+            {"kind": "gang_bu", "tile": "5b"})
+
+    def test_bu_held_while_far(self):
+        self.assertIsNone(value_gang(_gang(_BU_FAR, [_PENG_5B], [("gang_bu", "5b")])))
+
+    def test_bu_blocked_in_catch(self):
+        self.assertIsNone(value_gang(
+            _gang(_BU_TENPAI, [_PENG_5B], [("gang_bu", "5b")], catch=True)))
+
+    def test_an_menqing_seven_holds(self):
+        # 4×1t 可当 2 对、seven 路径不劣 → 不杠
+        self.assertIsNone(value_gang(_gang(_AN_SEVEN, [], [("gang_an", "1t")])))
+
+    def test_an_at_tenpai_gangs(self):
+        self.assertEqual(
+            value_gang(_gang(_AN_TENPAI, [], [("gang_an", "5w")])),
+            {"kind": "gang_an", "tile": "5w"})
+
+    def test_an_far_holds(self):
+        # 远态死刻 → 用户口径“离听远捏着”不杠
+        self.assertIsNone(value_gang(_gang(_AN_FAR, [], [("gang_an", "9w")])))
+
+
+class ProtectTest(unittest.TestCase):
+    def test_protect_bu_fourth_near_tenpai(self):
+        self.assertIn(_5B, protected_tiles(_BU_TENPAI, [_PENG_5B]))
+
+    def test_no_protect_when_far(self):
+        self.assertEqual(protected_tiles(_BU_FAR, [_PENG_5B]), set())
+
+
+class SimHookTest(unittest.TestCase):
+    """sim 接线：claim 窗口先碰留 1；对照 hz 仍明杠。"""
+
+    def _make(self, seat1_policy):
+        g = S._Game(random.Random(3), [HzPolicy(), seat1_policy, HzPolicy(), HzPolicy()],
+                    0, 1, 20)
+        g.seats[0].conc = ["5b"] + ["1w"] * 12
+        g.seats[1].conc = list(_NEAR_3X5B)
+        g.seats[2].conc = ["2b"] * 13
+        g.seats[3].conc = ["3t"] * 13
+        return g
+
+    def test_smart_claim_peng_leaves_fourth(self):
+        g = self._make(SmartPolicy())
+        g._discard(0, "5b")
+        r = g._resolve_claims()
+        self.assertIsNotNone(r)
+        seat, act = r
+        self.assertEqual(act["action"], "peng")
+        self.assertEqual(act["tile"], "5b")
+        g._apply_peng(seat)
+        self.assertEqual(g.seats[seat].conc.count("5b"), 1)   # 第 4 张捏手
+        self.assertEqual(g.seats[seat].melds[-1]["kind"], "peng")
+
+    def test_legacy_hz_ming_gang_control(self):
+        g = self._make(HzPolicy())
+        g._discard(0, "5b")
+        r = g._resolve_claims()
+        self.assertIsNotNone(r)
+        _, act = r
+        self.assertEqual(act["action"], "gang_ming")           # 对照臂仍明杠
+
+    def test_smart_round_deterministic(self):
+        def run():
+            return play_round(random.Random(42), [SmartPolicy() for _ in range(4)], dealer=1)
+        a, b = run(), run()
+        self.assertEqual((a.winner, a.delta, a.winner_detail), (b.winner, b.delta, b.winner_detail))
+
+
+if __name__ == "__main__":
+    unittest.main()
