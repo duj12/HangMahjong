@@ -79,6 +79,7 @@ class GamePlayer:
         self._claimed: set[tuple] = set()
         self._need_discard = False
         self._pending_draw = False
+        self._needs_resync = False   # 碰/动作被 409 → 下一轮前快照重同步本地手牌
         self.end_scores: list[int] | None = None
 
     # ---- 基础 ----
@@ -100,6 +101,13 @@ class GamePlayer:
             await self._decide(_Turn(self.hand, None, False, self.melds))
         try:
             while True:
+                if self._needs_resync:
+                    self._needs_resync = False
+                    try:
+                        b = await self._full_snapshot()
+                        self._sync(b)
+                    except Exception:  # noqa: BLE001
+                        pass
                 res = await self._poll(self.cursor)
                 snap = res.get("snapshot") or {}
                 if res.get("finished") or snap.get("phase") == "finished":
@@ -245,6 +253,8 @@ class GamePlayer:
         ok = await self._submit(action)
         if ok:
             log.info("[%s] %s claim %s", self.cfg.role, self.gid, action)
+        else:
+            self._needs_resync = True  # 碰被拒 → 本地手牌可能漂移，安排重同步
 
     # ---- 决策 ----
     async def _decide(self, turn: _Turn, _retried: bool = False, _force_discard: bool = False):
