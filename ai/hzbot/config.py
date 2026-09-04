@@ -9,9 +9,9 @@ import json
 import os
 from pathlib import Path
 
-# 接入指南版本自检：本 bot 开发时对应的服务器指南版本（2026-09-03 = v10）。
-# 启动时 GET /portal/api/guide/version 与服务器比对，发现 BREAKING 即告警。
-KNOWN_GUIDE_VERSION = 10
+# 接入指南版本自检：本 bot 开发时对应的服务器指南版本。
+# v11 起 state 轮询 8/s→16/s；v12 新增 SSE notify（非必需）。启动比对发现 BREAKING 即告警。
+KNOWN_GUIDE_VERSION = 12
 
 DEFAULT_SERVER = os.environ.get("HZ_SERVER", "https://10.240.169.190:18080")
 AI_DIR = Path(__file__).resolve().parent.parent

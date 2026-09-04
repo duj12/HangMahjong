@@ -13,9 +13,9 @@ import httpx
 
 log = logging.getLogger("hzbot.http")
 
-# 每令牌 state 轮询上限 8/s（指南 §2.3）。M=10~16 需求≈6.4/s（含少量其它请求）。
-# 节流到 ~6.7/s（0.15s/请求起始），在配额内又足够快。
-PACE_SECONDS = 0.15
+# 每令牌 state 轮询上限 v11 起 16/s（指南 §2.3）。留余量节流到 ~10/s，
+# 兼顾 M=10~16 多桌时的窗口响应速度。
+PACE_SECONDS = 0.10
 
 
 class ApiError(Exception):
