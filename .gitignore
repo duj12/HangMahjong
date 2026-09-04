@@ -12,3 +12,7 @@ ai/tokens_comp.json
 __pycache__/
 *.pyc
 .venv/
+
+# 平台门户源码快照/空文件（非本项目 AI 代码，不入库）
+demo.html
+portal.html
