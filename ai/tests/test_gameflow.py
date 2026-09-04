@@ -83,6 +83,18 @@ class SevenProtectTest(unittest.TestCase):
                      "2b", "7b", "1t", "9t", "中", "发"])
         self.assertTrue(p._seven_protect())
 
+    def test_protect_on_four_pairs_no_meld_no_joker(self):
+        # 4 对、无成型面子、无白板 → 也做七对（余张全是孤张）
+        p = self.mk(["1w", "1w", "3b", "3b", "5t", "5t", "北", "北",
+                     "9w", "2t", "7b", "中", "发"])
+        self.assertTrue(p._seven_protect())
+
+    def test_not_protect_on_four_pairs_with_completed_run(self):
+        # 4 对但余牌有成型顺子 2t3t4t（普通胡有面子可走）→ 不护七对
+        p = self.mk(["9w", "9w", "1b", "1b", "5t", "5t", "北", "北",
+                     "2t", "3t", "4t", "中", "东"])
+        self.assertFalse(p._seven_protect())
+
     def test_not_protect_when_three_pairs_joker_with_good_shape(self):
         # 3 对 + 白，但余张有两面 4t5t → 普通胡有前途 → 不护
         p = self.mk(["1w", "1w", "9w", "9w", "北", "北", "白",

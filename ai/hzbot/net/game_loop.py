@@ -229,13 +229,22 @@ class GamePlayer:
     def _hand_counts(self) -> Counter:
         return Counter(parse(self.hand))
 
-    def _has_good_shape(self, c: Counter) -> bool:
-        """余牌是否存在“好型”：已成型顺子或两面搭子（能靠普通胡推进）。"""
-        for lo, hi in ((0, 8), (9, 17), (18, 26)):
-            # 已成型顺子：三个连续都有
+    def _has_completed_meld(self, c: Counter) -> bool:
+        """手中是否已有“成型面子”（自然顺子/刻子；不含以白补的）。"""
+        for k, v in c.items():
+            if k != BAI and v >= 3:      # 自然刻子（含字）
+                return True
+        for lo, hi in ((0, 8), (9, 17), (18, 26)):   # 自然顺子
             for i in range(lo, hi - 1):
                 if c[i] and c[i + 1] and c[i + 2]:
                     return True
+        return False
+
+    def _has_good_shape(self, c: Counter) -> bool:
+        """余牌是否存在“好型”：已成型顺子或两面搭子（能靠普通胡推进）。"""
+        if self._has_completed_meld(c):
+            return True
+        for lo, hi in ((0, 8), (9, 17), (18, 26)):
             # 两面搭子：两个连续（23~78；两端各有延伸空间才算两面）
             for i in range(lo + 1, hi - 1):
                 if c[i] and c[i + 1]:
@@ -254,6 +263,9 @@ class GamePlayer:
             return True
         # 4 对 + 财神
         if pairs >= 4 and white >= 1:
+            return True
+        # 4 对、无成型面子、无白板 → 也做七对（两面不算面子，4 对已基本锁七对）
+        if pairs >= 4 and white == 0 and not self._has_completed_meld(c):
             return True
         # 直线七对 = 3 对 + 财神，且余牌没有好型
         if pairs >= 3 and white >= 1 and not self._has_good_shape(c):
