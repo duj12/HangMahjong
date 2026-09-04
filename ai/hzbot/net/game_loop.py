@@ -252,25 +252,12 @@ class GamePlayer:
         return False
 
     def _seven_protect(self) -> bool:
-        """护七对：门清且处于好七对形态（用户口径）。"""
+        """护七对：门清且处于好七对形态（与 strategy/seven.seven_committed 同口径）。"""
         if self.melds:
             return False  # 已副露 → 不可能七对
-        c = self._hand_counts()
-        white = c.get(BAI, 0)
-        pairs = sum(1 for v in c.values() if v == 2)
-        # 5 对子
-        if pairs >= 5:
-            return True
-        # 4 对 + 财神
-        if pairs >= 4 and white >= 1:
-            return True
-        # 4 对、无成型面子、无白板 → 也做七对（两面不算面子，4 对已基本锁七对）
-        if pairs >= 4 and white == 0 and not self._has_completed_meld(c):
-            return True
-        # 直线七对 = 3 对 + 财神，且余牌没有好型
-        if pairs >= 3 and white >= 1 and not self._has_good_shape(c):
-            return True
-        return False
+        from hzbot.strategy.seven import seven_committed
+
+        return seven_committed(parse(self.hand))
 
     def _trip_no_white(self) -> bool:
         c = self._hand_counts()

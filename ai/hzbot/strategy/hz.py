@@ -11,6 +11,7 @@ from hzbot.engine.hu import win_from_state
 from hzbot.engine.tiles import ids2codes, parse
 from hzbot.strategy.base import Policy
 from hzbot.strategy.discard import pick_discard
+from hzbot.strategy.seven import pick_discard_seven, seven_committed
 
 
 class HzPolicy(Policy):
@@ -27,7 +28,12 @@ class HzPolicy(Policy):
             if board.catch_play and board.drawn_tile:
                 return {"action": "discard", "tile": board.drawn_tile}
             if hand_ids:
-                d = pick_discard(hand_ids)
+                # 承诺做七对（门清且形态到阈值）→ 用护对子的七对出牌，否则普通启发式
+                meld = bool(getattr(board, "melds", None)) or bool(getattr(board, "my_melds", None))
+                if not meld and seven_committed(hand_ids):
+                    d = pick_discard_seven(hand_ids)
+                else:
+                    d = pick_discard(hand_ids)
                 return {"action": "discard", "tile": ids2codes([d])[0]}
             return None
         # 碰/吃/明杠窗口：MVP 不 claim（窗口固定走满，服务端自动推进）

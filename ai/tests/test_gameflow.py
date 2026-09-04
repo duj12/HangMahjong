@@ -6,8 +6,10 @@ import unittest
 from collections import Counter
 from types import SimpleNamespace
 
+from hzbot.engine.tiles import CODE2ID, ids2codes, parse
 from hzbot.net.game_loop import GamePlayer, _Turn
 from hzbot.strategy.hz import HzPolicy
+from hzbot.strategy.seven import pick_discard_seven, seven_committed
 
 
 class FakeClient:
@@ -126,6 +128,35 @@ class SevenProtectTest(unittest.TestCase):
                      "9w", "中", "发", "北"])
         p._pub = Counter({"1w": 2})
         self.assertFalse(p._peng_allowed("1w"))
+
+
+class SevenDiscardTest(unittest.TestCase):
+    """承诺七对 → 出牌护对子（纯函数 + hz 策略）。"""
+
+    def test_pick_seven_keeps_pairs_discard_honor_single(self):
+        # 5 对 + 4 张单张（含字牌 北）→ 丢 北，不拆任何对
+        ids = parse(["1w", "1w", "2b", "2b", "3t", "3t", "中", "中", "发", "发",
+                     "9w", "1b", "7t", "北"])
+        self.assertTrue(seven_committed(ids))
+        d = pick_discard_seven(ids)
+        self.assertEqual(ids2codes([d])[0], "北")
+        self.assertNotIn(d, [CODE2ID[c] for c in ("1w", "2b", "3t", "中", "发")])
+
+    def test_pick_seven_discards_single_even_with_trip(self):
+        # 有单张(1b)就丢单张，不拆刻/对
+        ids = parse(["1w", "1w", "2b", "2b", "5t", "5t", "5t", "中", "中",
+                     "9w", "9w", "发", "发", "1b"])
+        d = pick_discard_seven(ids)
+        self.assertEqual(ids2codes([d])[0], "1b")
+
+    def test_hz_uses_seven_discard_when_committed(self):
+        p = HzPolicy()
+        hand = ["1w", "1w", "2b", "2b", "3t", "3t", "中", "中", "发", "发",
+                "9w", "1b", "7t", "北"]
+        t = _Turn(hand, "北", False)
+        act = p.decide(t)
+        self.assertEqual(act["action"], "discard")
+        self.assertEqual(act["tile"], "北")
 
 
 class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
