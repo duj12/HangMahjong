@@ -3,7 +3,7 @@
 > 更新：2026-09-05。目标：先补基础牌效 → 蒙特卡罗 → 多 AI 对战 RL（开发计划见
 > `/Users/mac/.claude/plans/immutable-snuggling-seahorse.md`）。
 
-## 已完成里程碑（均有单测，`hzbot` conda 环境全绿；当前 98 项）
+## 已完成里程碑（均有单测，`hzbot` conda 环境全绿；当前 116 项）
 
 ### P3b 吃碰杠统一决策 + 杠时机 + 启 chi
 - 新增 `strategy/claim.py`（纯决策层：ClaimCtx/GangCtx + 纪律谓词 + legacy 旧口径 +
@@ -67,20 +67,38 @@
 - **A/B 结果**（同吃碰口径，仅弃牌不同）：`smart` vs 旧 `hz` 400 局 → smart 均分 +0.98
   （CI −0.15~2.11）vs hz −0.98（CI −1.59~−0.36），区间不重叠，弃牌升级显著有效。
 
+### 迭代 v3：smart3 + 引擎提速（2026-09-05，当前 116 测试绿）
+- 判胡/杠（线上 7 问题之 5）：
+  - `hu.win_from_state` 改**结构性口径**（杠=1 面子、不再补虚拟白）→ 线上杠上花/补杠胡能判出（与 sim 一致）；
+  - `claim.value_gang` 补杠加"抽掉第 4 张仍听才杠"判据，防补杠拆听（tests/test_iter_v3）。
+- 牌效（7 问题之 1–4）：
+  - `eval_hand` 财神向听改 **`_regular_wild` 万能预算块分解 DFS**（白只补真牌块缺口，不枚举全 34 化身）
+    + `_seven_wild` 财神七对公式；j=0 仍直连权威 `_shanten_ref`。验收：j=1..4 边界 2.1 万手 0 偏差、
+    j=0 2000 手 0 差异、单调 0 违例；白手 shanten ~0.3–0.6ms（旧 j2 3.9ms）、ukesire 带白 ~145ms。
+  - `smart` 拆版：`SmartPolicy`(efficiency=v2，旧门控基线) vs **`SmartV3Policy`(smart3, v3)**——
+    v3 非听态同向听一律用**精确存量加权 ukeire** 选最大进张（带白也走，候选多结构预筛封顶），
+    `_struct_score` 计入邻牌存量。决策对拍 180+ 手 **v3 0 次劣于 v2**。
+  - 注册 `smart3` 到 bench/main 三方对比。
+- A/B：n=300 smart3 −0.15 vs smart +0.40（v3 初版近似进张不好）；**改精确 ukeire 后** n=1000
+  `smart3 +0.60(CI −0.18~1.38) vs smart +0.13(CI −0.34~0.59) vs hz −0.85(CI −1.30~−0.40)`——
+  方向 smart3>smart 但 CI 未显著分开，待继续堆样本或换更判别指标。
+- 提交：`cf09d3a`（v3 弃牌/判胡/补杠修复）、`5b91dba`（万能预算 DFS 引擎提速）。
+- 注意：A/B 中爆头=0、杠上花没影 → 疑 `sim.pending_baotou` 只认门清 13 张（见待办 D）。
+
 ## 待办
-- **P4 续**：MC rollout 提速 + 触发态调参 + duplicate 消融（`mc` vs `smart`）；引擎提速
-  （ukeire 缓存/降级向听）后加大 N。
-- **P5** 真服验收（需局域网服务器/令牌；`ai/tokens_test.json` 持最新 4 令牌，已 gitignore）：
-  已跑通端到端（register→ready→对局→action 提交；hz 碰/明杠与 smart 弃牌/先碰被服务端采纳）。
-  **已知待校准**：① smart 的 chi 载荷被 409 INVALID_ACTION（无接入指南佐证，事件结构与 action 不同构）
-  → 需拿指南对拍后重试；② 4 机器人互打一轮未见自摸胡/fan detail（多流局或统计口径未命中）→ 建议
-  与含人类/更强对手的房间或直读 round_ended 对拍胡/fan。
-- **P6** MC教师→BC→对手池（需 GPU/torch；依赖 P4 产数据）。
+- **D 爆头含副露 + 杠后不误清**：`sim/game.py` `pending_baotou` 改用 `win_any_draw(暗牌, 副露)`
+  （爆头不要求门清），杠后补摸重算不清 False；scoring 增 杠上花/爆头位。
+- **E 完整 EV 追番门**：`base.Policy.decide_hu` 钩子 + `strategy/ev.py`（追爆头×2/财飘×4/两白转形，
+  `HZ_NO_CHASE` 开关）+ scoring 财飘/杠上花/七对爆头番位（fan-calc 校准）。
+- **热启动/手牌记忆**：上一手最佳拆块+白角色缓存，邻近手增量重验（省每手全搜 + 减少相邻抖动）。
+- P4 续：MC rollout 提速 + 触发态 + 消融（默认关）。
+- P5 真服验收：`tokens_test.json`；待校准 chi 载荷(409)、杠上花/财飘 fan、自摸胡/fan detail 对拍。
+- P6 MC教师→BC→对手池（需 GPU/torch；依赖 P4 产数据）。
 
 ## 跑法速查（在 `ai/` 下，conda env `hzbot`）
-- 全量单测：`python -m unittest discover -s tests`（约 83 项）
-- 牌效回归：`python -m unittest tests.test_eval_hand`
-- A/B 评测：`python -m hzbot.eval.bench --n 400 --seats smart hz smart hz --jobs 4`
+- 全量单测：`python -m unittest discover -s tests`（约 116 项）
+- 牌效回归：`python -m unittest tests.test_eval_hand tests.test_eval_wild`
+- A/B 评测：`python -m hzbot.eval.bench --n 1000 --seats smart3 smart smart hz --jobs 8`
 - 结算离线自检：`python -m tools.fan_calc_probe --offline`
 
 ## 参考库（放 `/Users/mac/Code/mahjong-refs/`，非仓库内）
