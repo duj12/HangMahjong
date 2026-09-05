@@ -61,6 +61,14 @@
 
 ## 5. 纪律/引擎挂点
 
+### 决策接入点（两套/多套策略共用接口，base 默认=旧口径 → 未覆盖通道与旧代码一致）
+
+| 时机 | 引擎询问 | 返回值 |
+|---|---|---|
+| 自家回合出牌 | `Policy.decide(board)` | `{action:discard, tile}`（摸后可胡由引擎先判） |
+| 他人出牌窗口 | `Policy.decide_claim(ctx)` | peng/chi/过；`gang_ming` 仅旧口径走 legacy |
+| 自家回合杠 | `Policy.decide_gang(ctx)` | `{kind:gang_an/gang_bu, tile}` 或 None |
+
 - sim：`sim/game.py` 副露窗口 gather+优先级(碰/杠>吃、座序最近先)；杠链走 decide_gang；快照续跑可用。
 - net：`net/game_loop.py` `_try_claim/_find_gang` 委托 decide_*（保留纪律 + 409 重同步）；
   线上对决策传 `_Turn.pub_counts`，sim 传 `visible_counts`，`smart._pub_counts` 统一桥接。
