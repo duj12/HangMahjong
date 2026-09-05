@@ -115,8 +115,12 @@ class GamePlayer:
                 snap = res.get("snapshot") or {}
                 if res.get("finished") or snap.get("phase") == "finished":
                     self.end_scores = snap.get("scores")
-                    log.info("[%s] %s 结束，积分 %s", self.cfg.role, self.gid, self.end_scores)
-                    self.policy.on_game_end(self.gid, {"scores": self.end_scores})
+                    net = self.end_scores[self.seat] if (self.end_scores
+                                                         and 0 <= self.seat < len(self.end_scores)) else None
+                    log.info("[%s] %s 终局 seat=%d 我净=%s 积分=%s",
+                             self.cfg.role, self.gid, self.seat, net, self.end_scores)
+                    self.policy.on_game_end(self.gid, {"scores": self.end_scores,
+                                                       "net": net})
                     return
                 if res.get("pending"):
                     continue
