@@ -32,7 +32,7 @@ def hand_after_discard(hand14: list[int], tile: int) -> tuple[int, ...]:
 
 
 def _structural_score(ids13) -> int:
-    """快速手牌结构价值：白/对子/邻接 高；字孤张/边孤张 低。"""
+    """快速手牌结构价值（保留取向）：孤张字牌最该先切，一九次之，中张/邻牌高。"""
     c = counts(ids13)
     score = 0
     for i, n in enumerate(c):
@@ -41,7 +41,7 @@ def _structural_score(ids13) -> int:
         if i == BAI:
             score += 600 * n          # 财神：金矿
         elif is_honor(i):
-            score += 60 * n * n       # 字牌只靠对/刻有价值
+            score += 60 * n * n if n >= 2 else 3   # 字牌单张近废→先切
         else:
             s = suit_of(i)
             # 同花顺邻张（含隔一张）提供的成顺潜力
@@ -50,9 +50,9 @@ def _structural_score(ids13) -> int:
                 j = i + d
                 if 0 <= j < 34 and suit_of(j) == s:
                     pot += c[j]
-            # 孤张中张也留一点（后期还能靠它做搭子）；两端边张价值低
-            edge = 4 if i % 9 in (0, 8) else 8
-            score += 40 * n * n + 14 * pot + edge
+            # 孤张中张也留一点（后期还能靠它做搭子）；一九边张价值低
+            base = 26 if i % 9 in (0, 8) else 40
+            score += (40 * n * n if n >= 2 else base) + 14 * pot
     return score
 
 

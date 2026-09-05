@@ -99,26 +99,64 @@ def _wait_quality(after_ids, melds, pub) -> int:
     return tot
 
 
+def _advance_sum(after_ids, melds, pub) -> int:
+    """非听态弃后手的“有效进张数”：摸 t 后能降向听的剩余张数之和。
+
+    即“最大化进张 / 5-block 取向”的计算化（同向听时保留摸牌多者）。只数 advance
+    （best>=1 无 win 张），不做 partition 判听 → 依赖 shanten 的 _wild_min 缓存，快。
+    """
+    own = counts(after_ids)
+    base = shanten(after_ids, melds).best
+    if base <= 0:
+        return 0
+    want = 13 - 3 * len(melds)
+    tot = 0
+    for t in range(34):
+        w = 4 - pub[t] - own[t]
+        if w <= 0:
+            continue
+        h = after_ids + [t]                       # 14-3M
+        bv = 8
+        for d in set(h):
+            if d == BAI:
+                continue
+            a = list(h)
+            a.remove(d)
+            if len(a) != want:
+                continue
+            s = shanten(a, melds).best
+            if s < bv:
+                bv = s
+        if bv < base:
+            tot += w
+    return tot
+
+
 def _struct_score(ids) -> int:
-    """轻量结构分（同向听时的次级排序；仅作占位，P3 后续换 ukeire 进张细化）。"""
+    """同向听时的次级排序（保留价值）。用于非听态 tie-break。
+
+    排序取向 = 保留“将来能成型的牌”：孤张字牌(最该先切) < 一九孤张 < 中张孤张
+    < 有邻牌的中张(两面潜力)；成对/成刻的字牌才有高价值。
+    """
     c = counts(ids)
     sc = 0
     for i, n in enumerate(c):
         if n == 0 or i == BAI:
             continue
         if is_honor(i):
-            sc += 40 * n * n
+            sc += 60 * n * n if n >= 2 else 3      # 字牌单张近废→先切
+            continue
+        if n >= 2:
+            sc += 24 * n * n
             continue
         s = suit_of(i)
         pot = 0
         for d in (-2, -1, 1, 2):
             j = i + d
-            if j < 0 or j > 33:
-                continue
-            if suit_of(j) == s:
+            if 0 <= j < 34 and suit_of(j) == s:
                 pot += c[j]
-        edge = 3 if i % 9 in (0, 8) else 6
-        sc += 24 * n * n + 10 * pot + edge
+        base = 6 if i % 9 in (0, 8) else 14         # 一九孤张价值低、中张单张高
+        sc += base + 8 * pot
     return sc
 
 
@@ -155,4 +193,10 @@ def _pick_discard(ids, melds, pub, hold=None):
                 return t
     if best == 0:
         return max(keep, key=lambda kv: _wait_quality(kv[1], melds, pub))[0]
+    # 非听态同向听：优先保留“有效进张最多”的手（5-block/进张取向）。
+    # 门控：候选 ≤6 且弃后无财神才做进张计数（该计数较重）；否则回退结构分。
+    clean = [kv for kv in keep if BAI not in kv[1]]
+    if len(keep) <= 6 and len(clean) == len(keep):
+        return max(clean, key=lambda kv: (_advance_sum(kv[1], melds, pub),
+                                          _struct_score(kv[1])))[0]
     return max(keep, key=lambda kv: _struct_score(kv[1]))[0]
