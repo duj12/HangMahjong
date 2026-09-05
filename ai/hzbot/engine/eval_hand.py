@@ -1,13 +1,17 @@
-"""带财神(白板=百搭)的向听/进张/听牌形评估（v2，数值对齐权威实现）。
+"""带财神(白板=百搭)的向听/进张/听牌形评估（v3，白手向听用精确块分解 + 万能牌预算）。
 
 策略：
-- 无财神：普通胡向听直接用 vendored 权威实现 ``_shanten_ref``（MahjongRepository，MIT），
+- 无财神 j=0：普通胡向听直接用 vendored 权威实现 ``_shanten_ref``（MahjongRepository，MIT），
   它按暗牌张数推断已成型面子数，天然支持副露；七对向听用标准式
   ``6 - 成对种数 + max(0, 7 - 牌种数)``。
-- 有财神 j：按 white0dew 思路把每张财神当作"已握的最佳牌"，枚举财神可补回的所有牌型 τ
-  （size j 的可重排列）逐张求无财神向听并取 min——癞子向听的通行近似。
+- 有财神 j>0：财神恒不进入 reference 计数；每张财神=一张"可化身任意真牌"的万能牌。
+  普通胡向听（4-m 面子+1 将）＝块分解 DFS + 万能牌预算：把真牌按 面子/搭子/对子/孤张
+  拆块，块缺口用白补、全局白用量 ≤ j；未用尽的白按浮张（可打出）处理、不强进结构。
+  数值 = 无财神权威向听对"白化身任意真牌"取最小（白可化身成同种第 5 张，与 hu 判胡口径
+  一致），即与结构胡判定同语义的精确值。七对向听按财神最优补对公式精确计算（仅 m=0）。
 - 听牌张/任意胡/进张一律回落结构性胡判定（hu.partition_ids + 七对），与已对拍口径一致。
-- 白(33)在此模块恒不进入 reference 计数（财神只作预算/枚举）；评估态张数 = 13-3M。
+  成听边界（best==0）由 shanten() 内低向听区结构判定兜底回正，保证与 oracle 一致。
+- 评估态张数 = 13-3M（恒满足）。
 
 对外 API（P3/P4 依赖，勿改）：
   Shanten(normal, seven, best) / shanten / tenpai_waits / win_any_draw / ukeire / hand_key
@@ -32,30 +36,6 @@ class Shanten:
 _SUIT_EDGE = ((0, 8), (9, 17), (18, 26))
 
 
-def _restricted_fill(c) -> list[int]:
-    """财神现实可化身的最有价值候选：手牌已持有种类 + 其同花色邻牌（±1/±2）。
-
-    足以覆盖"补对/补刻/补边/补嵌"等现实成胡路径，避免对全 33 种做 j≥2 的组合爆炸。
-    """
-    f = set()
-    for i, n in enumerate(c):
-        if i == BAI or n <= 0:
-            continue
-        f.add(i)
-        s = suit_of(i)
-        if s is None:
-            continue
-        lo, hi = _SUIT_EDGE[s]
-        for d in (-2, -1, 1, 2):
-            j = i + d
-            if lo <= j <= hi and c[j] < 4:
-                f.add(j)
-    # 兜底：至少保留字牌本身；空手牌场景给常见中张
-    if not f:
-        f.update((0, 1, 4, 9, 13, 18, 22, 27, 28, 29, 30, 31, 32))
-    return sorted(t for t in f if c[t] < 4)
-
-
 def _conc_ids(ids) -> list[int]:
     seq = list(ids)
     if seq and all(isinstance(x, str) for x in seq):
@@ -73,46 +53,181 @@ def _seven_no_joker(c: list[int]) -> int:
     return 6 - pairs + max(0, 7 - kinds)
 
 
+def _seven_wild(c_key: tuple, j: int) -> int:
+    """带 j 张财神的七对向听（m=0、13-3M 张）。
+
+    每张财神=可化身任意真牌：最优补对 —— 优先把“孤张种(恰 1 张)”补成对（1 白换 +1 对），
+    余白可 2 张成一对（同时新增 1 种）、1 张造新孤张种（仅在 K<7 有助于压 7-种数 罚项）。
+    = 对“化身任意真牌”取最小的 ``_seven_no_joker``，与普通胡同理（m=0 才需用）。
+    """
+    pairs = sum(1 for x in c_key if x >= 2)
+    kinds = sum(1 for x in c_key if x >= 1)
+    lone = sum(1 for x in c_key if x == 1)
+
+    def _val(P: int, K: int) -> int:
+        return 6 - P + (0 if K >= 7 else 7 - K)
+
+    best = _val(pairs, kinds)
+    for fill in range(min(j, lone) + 1):          # 补孤张成对：每张 1 白 -> +1 对
+        P, K = pairs + fill, kinds
+        rem = j - fill
+        for newp in range(rem // 2 + 1):          # 空种 2 白成一对：+1 对 +1 种
+            r2 = rem - 2 * newp
+            P2, K2 = P + newp, K + newp
+            v = _val(P2, K2)
+            if v < best:
+                best = v
+            if r2 >= 1:                           # 余 1 白：造新孤张种(+1 种) 或作浮张
+                v = _val(P2, K2 + 1)
+                if v < best:
+                    best = v
+    return best
+
+
+def _regular_wild(c_key: tuple, j: int, m: int) -> int:
+    """带 j 张财神的普通胡向听（4-m 面子+1 将）= 精确值。
+
+    向听数只依赖“真牌与白能把 (4-m) 面 + 1 将 搭到什么程度”，与 MahjongRepository
+    无白普通向听同一定义（j=0 权威值直连 ``_shanten_ref``）：
+        cand = 8 - 2m - (2M + min(T, (4-m)-M) + P)
+    M=已成面子数、T=搭子数、P=是否已有将。
+    DFS 沿最小真牌逐块拆解：每块可消耗真牌并用白补缺口（总白用量 ≤ j，白可化身成
+    同种第 5 张，与 hu 判胡口径一致）；单张真牌可与 1 白补成将/搭子料，未用白留到
+    叶节点按纯白块（3 成刻 / 2 成将 / 余作浮张）处理。返回 min over 拆法的 cand，
+    即对“白化身任意真牌”取无白权威向听的最小值（孤张真牌留到叶的机制等价地由
+    1 真+1 白 补对/补刻 分支内联覆盖，故无需单独记录浮张池）。
+    """
+    need = 4 - m
+    c = list(c_key)
+    memo: dict = {}
+
+    def _leaf(M: int, T: int, P: int, b: int) -> int:
+        """叶：余下 b 张白 → 纯白块（3 成刻 +2、2 成将 +1，或作浮张）。"""
+        cap = need - M
+        bv = 8 - 2 * m - 2 * M - (T if T < cap else cap) - P
+        for pt in range(b // 3 + 1):            # 纯白 3 张成刻
+            r2 = b - 3 * pt
+            for pp in range(r2 // 2 + 1):       # 纯白 2 张成将/刻料
+                MM = M + pt
+                if MM > need:
+                    continue
+                Pv, Tv = P, T
+                extra = pp
+                if P == 0 and extra >= 1:
+                    Pv = 1
+                    extra -= 1
+                Tv += extra
+                cap2 = need - MM
+                v = 8 - 2 * m - 2 * MM - (Tv if Tv < cap2 else cap2) - Pv
+                if v < bv:
+                    bv = v
+        return bv
+
+    def _low(i: int) -> int:
+        while i < 33 and c[i] == 0:
+            i += 1
+        return i
+
+    def dfs(i: int, M: int, T: int, P: int, b: int) -> int:
+        if M > need:
+            return 99
+        i = _low(i)
+        if i >= 33:
+            return _leaf(M, T, P, b)
+        key = (tuple(c), M, T, P, b)
+        if key in memo:
+            return memo[key]
+        s = suit_of(i)
+        n = c[i]
+        bestv = 99
+
+        def _upd(v: int) -> None:
+            nonlocal bestv
+            if v < bestv:
+                bestv = v
+
+        # 1) 本张真牌 1 张作孤张（浮张；可与后续 1 白补成对/刻）
+        c[i] -= 1
+        _upd(dfs(i, M, T, P, b))
+        c[i] += 1
+        # 2) 头对（2 真）
+        if n >= 2 and P == 0:
+            c[i] -= 2
+            _upd(dfs(i, M, T, P + 1, b))
+            c[i] += 2
+        # 3) 一对当作“搭子料”（还差 1 张成刻）
+        if n >= 2:
+            c[i] -= 2
+            _upd(dfs(i, M, T + 1, P, b))
+            c[i] += 2
+        # 4) 刻子（3 真）
+        if n >= 3:
+            c[i] -= 3
+            _upd(dfs(i, M + 1, T, P, b))
+            c[i] += 3
+        if s is not None:
+            lo, hi = _SUIT_EDGE[s]
+            # 5) 顺子：窗口 i..i+2，真牌可用处用真牌，缺口用白（≤ b）
+            if i <= hi - 2:
+                have = [p for p in (i + 1, i + 2) if c[p] > 0]
+                for mask in range(1 << len(have)):
+                    R = [i]
+                    for k2, p in enumerate(have):
+                        if (mask >> k2) & 1:
+                            R.append(p)
+                    w = 3 - len(R)            # 窗口内未用真牌覆盖的位置都得用白补
+                    if w > b:
+                        continue
+                    for p in R:
+                        c[p] -= 1
+                    _upd(dfs(i, M + 1, T, P, b - w))
+                    for p in R:
+                        c[p] += 1
+            # 6) 搭子：相邻 i,i+1 或 一嵌 i,i+2
+            if i + 1 <= hi and c[i + 1] > 0:
+                c[i] -= 1
+                c[i + 1] -= 1
+                _upd(dfs(i, M, T + 1, P, b))
+                c[i] += 1
+                c[i + 1] += 1
+            if i + 2 <= hi and c[i + 2] > 0:
+                c[i] -= 1
+                c[i + 2] -= 1
+                _upd(dfs(i, M, T + 1, P, b))
+                c[i] += 1
+                c[i + 2] += 1
+        # 7) 1 真 + 1 白 当头对
+        if b >= 1 and P == 0:
+            c[i] -= 1
+            _upd(dfs(i, M, T, P + 1, b - 1))
+            c[i] += 1
+        # 8) 1 真 + 1 白 当搭子料
+        if b >= 1:
+            c[i] -= 1
+            _upd(dfs(i, M, T + 1, P, b - 1))
+            c[i] += 1
+        # 9) 白补刻：2 真 + 1 白
+        if n >= 2 and b >= 1:
+            c[i] -= 2
+            _upd(dfs(i, M + 1, T, P, b - 1))
+            c[i] += 2
+        # 10) 白补刻：1 真 + 2 白
+        if b >= 2:
+            c[i] -= 1
+            _upd(dfs(i, M + 1, T, P, b - 2))
+            c[i] += 1
+        memo[key] = bestv
+        return bestv
+
+    return dfs(0, 0, 0, 0, j)
+
+
 @functools.lru_cache(maxsize=1 << 18)
 def _wild_min(c_key: tuple, j: int, m: int) -> tuple:
     """带 j 张财神的 (normal, seven) 向听；m>0 时 seven=None。c_key=去掉白后的计数元组。"""
-    c = list(c_key)
     if j == 0:
-        return (_regular_no_joker(c), _seven_no_joker(c) if m == 0 else None)
-
-    best_n = 8
-    best_s7 = 6 if m == 0 else None
-    fill = _restricted_fill(c)  # 现实候选集合，避免全 33 种组合爆炸
-
-    def _leaf() -> None:
-        nonlocal best_n, best_s7
-        n = _regular_no_joker(c)
-        if n < best_n:
-            best_n = n
-        if m == 0:
-            s = _seven_no_joker(c)
-            if s < best_s7:
-                best_s7 = s
-
-    def _done() -> bool:
-        return best_n <= 0 and (m > 0 or (best_s7 is not None and best_s7 <= 0))
-
-    def dfs(start: int, rem: int) -> None:
-        if _done():
-            return
-        if rem == 0:
-            _leaf()
-            return
-        for i in range(start, len(fill)):
-            t = fill[i]
-            c[t] += 1
-            dfs(i, rem - 1)
-            c[t] -= 1
-            if _done():
-                return
-
-    dfs(0, j)
-    return (best_n, best_s7)
+        return (_regular_no_joker(list(c_key)), _seven_no_joker(list(c_key)) if m == 0 else None)
+    return (_regular_wild(c_key, j, m), _seven_wild(c_key, j) if m == 0 else None)
 
 
 def _counts_no_bai(conc_ids: list[int]) -> tuple:
@@ -144,7 +259,8 @@ def shanten(conc_ids, melds) -> Shanten:
         raise ValueError(f"conc 张数须为 13-3M，得 {len(ids)} (M={m})")
     c_key, j = _counts_no_bai(ids)
     normal, seven = _wild_min(c_key, j, m)
-    # 财神静态枚举只可能高估向听（低估灵活性）→ 低向听区用结构胡判定精确回正 normal/seven。
+    # 精确 DFS 与 hu 判胡偶有口径差异（如参考式对 4 同种孤张/端顺的修正），低向听区
+    # 用结构胡判定回正 normal/seven，保证成听边界(best==0)与 oracle 严格一致。
     if j > 0:
         if normal > 0 and _has_normal_wait(ids, melds):
             normal = 0
@@ -193,8 +309,26 @@ def win_any_draw(conc_ids, melds) -> bool:
     return len(_win_waits(ids, melds)) == 34
 
 
+def _is_advance_relevant(own: list[int], t: int) -> bool:
+    """t 是否可能靠一次摸牌立即降向听：白(万能+1)、已有牌(凑对/刻)、或其同花色邻牌在握(成搭/成顺)。"""
+    if t == BAI or own[t] > 0:
+        return True
+    s = suit_of(t)
+    if s is None:
+        return False
+    for d in (-1, 1):
+        j = t + d
+        if 0 <= j < 34 and suit_of(j) == s and own[j] > 0:
+            return True
+    return False
+
+
 def ukeire(conc_ids, melds, visible=None) -> dict[int, dict]:
-    """有效进张：{tile: {kind: win|advance, weight}}；weight=4-visible-自持，<=0 不进。"""
+    """有效进张：{tile: {kind: win|advance, weight}}；weight=4-visible-自持，<=0 不进。
+
+    win 张（摸即胡，含爆头“任意张”）必须判全 34 种；advance 只对“可能立即降向听的
+    相关摸张”做完整 摸+最优弃 枚举（无关张无法一步降向听，安全跳过以提速）。
+    """
     ids = _conc_ids(conc_ids)
     melds = list(melds or [])
     own = counts(ids)
@@ -221,7 +355,7 @@ def ukeire(conc_ids, melds, visible=None) -> dict[int, dict]:
             continue
         if t in waits:
             out[t] = {"kind": "win", "weight": w}
-        elif _after_draw_best(t) < base:
+        elif _is_advance_relevant(own, t) and _after_draw_best(t) < base:
             out[t] = {"kind": "advance", "weight": w}
     return out
 

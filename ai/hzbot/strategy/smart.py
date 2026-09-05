@@ -371,3 +371,6 @@ def _pick_discard_v2(ids, melds, pub, hold=None):
         return max(clean, key=lambda kv: (_advance_sum(kv[1], melds, pub),
                                           _struct_score_v2(kv[1])))[0]
     return max(keep, key=lambda kv: _struct_score_v2(kv[1]))[0]
+
+# 兼容旧名：外部/旧测试 import smart._pick_discard 时指向旧(v2)行为基线
+_pick_discard = _pick_discard_v2
