@@ -69,6 +69,14 @@ class ClaimValueTest(unittest.TestCase):
         self.assertEqual(value_claim(_claim(_CHI_1SHANTEN, "3w", up=True))["action"], "chi")
         self.assertIsNone(value_claim(_claim(_CHI_1SHANTEN, "3w", up=False)))
 
+    def test_smart_enable_chi_gate(self):
+        p = SmartPolicy()
+        ctx = _claim(_CHI_1SHANTEN, "3w", up=True)
+        self.assertEqual(p.decide_claim(ctx)["action"], "chi")
+        p.enable_chi = False
+        self.assertIsNone(p.decide_claim(ctx))          # 关 chi：该吃的不吃
+        p.enable_chi = True
+
     def test_chi_respects_two_meld_cap(self):
         hand = _CHI_1SHANTEN
         self.assertIsNone(value_claim(

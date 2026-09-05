@@ -41,6 +41,9 @@ class SmartPolicy(Policy):
     hu_on_win = True
     claims = True
     gangs = True
+    # 是否允许吃(chi)。离线/排位默认 True；线上真服 chi 载荷未对拍时置 False，
+    # 避免每吃必 409+重同步的系统性 handicap（见 main._build_policy 的 HZ_NO_CHI）。
+    enable_chi = True
     # P3b：自家回合杠时机 / 副露走 value_claim / value_gang；discard 侧保护“捏着的杠张”
     hold_quad = True
 
@@ -62,8 +65,11 @@ class SmartPolicy(Policy):
         return {"action": "discard", "tile": ids2codes([t])[0]}
 
     def decide_claim(self, ctx):
-        """P3b 副露决策：value_claim（永不明杠 → 先碰；保守 chi）。"""
-        return value_claim(ctx)
+        """P3b 副露决策：value_claim（永不明杠 → 先碰；保守 chi）。enable_chi=False 不吃。"""
+        act = value_claim(ctx)
+        if act and act.get("action") == "chi" and not getattr(self, "enable_chi", True):
+            return None
+        return act
 
     def decide_gang(self, ctx):
         """P3b 杠时机：value_gang（暗杠分情况 / 补杠等窗口）。"""

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 
 from hzbot.config import PlayerConfig, load_tokens
@@ -34,7 +35,11 @@ log = logging.getLogger("hzbot.main")
 def _build_policy(name: str) -> Policy:
     if name not in POLICIES:
         raise SystemExit(f"未知策略: {name}（可选 {list(POLICIES)}）")
-    return POLICIES[name]()
+    pol = POLICIES[name]()
+    # 线上真服 chi 载荷未对拍前，可用 HZ_NO_CHI=1 临时关掉 smart 的吃（避免每吃 409）。
+    if name == "smart" and os.environ.get("HZ_NO_CHI"):
+        pol.enable_chi = False
+    return pol
 
 
 def _logger(debug: bool):
