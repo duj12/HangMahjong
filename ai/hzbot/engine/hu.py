@@ -117,12 +117,14 @@ def win_ids(ids, has_meld: bool = False) -> bool:
     return False
 
 
-def win_from_state(conc: list[int], melds: list[dict], gang_extra_credit: bool = True) -> bool:
+def win_from_state(conc: list[int], melds: list[dict], gang_extra_credit: bool = False) -> bool:
     """由快照构造 win 判定。
 
-    conc = 手上暗牌（含自摸后的那张）；melds = 副露列表（含 kind: chi/peng/gang 及 tiles）。
-    每副露 = 一组已成面子；对局仅自摸可胡，胡牌判定用普通结构；
-    七对只在无副露时允许。杠的物理第 4 张不在手，结构上补 1 个"虚拟白"宽容。
+    conc = 手上暗牌（含自摸/杠后补摸的那张）；melds = 副露列表（含 kind: chi/peng/gang 及 tiles）。
+    每副露 = 一组已成面子（**杠也只算 1 组**）；conce 恒为 14-3M，故杠不再补“虚拟白”——
+    结构性口径（与 sim.game._can_win 一致），使“杠上花/补杠后补摸胡”能正常判出
+    （旧默认 gang_extra_credit=True 会为每杠补 1 白导致长度不匹配 → 杠上花永远判不出，已修）。
+    对局仅自摸可胡，胡牌判定用普通结构；七对只在无副露时允许。
     """
     m = len(melds)
     if m > 4:
@@ -130,11 +132,11 @@ def win_from_state(conc: list[int], melds: list[dict], gang_extra_credit: bool =
     if m == 0:
         return win_ids(conc, has_meld=False)
     need_sets = 4 - m
-    # 非杠副露：conc 应已含其补摸后张数；杠：多补 1 个虚拟白（杠的第 4 张不在结构内）
     ids = list(conc)
-    for md in melds:
-        if (md.get("kind") or "").startswith("gang") and gang_extra_credit:
-            ids.append(BAI)
+    if gang_extra_credit:   # 仅旧口径显式要求时才补“杠宽容白”（默认不再补）
+        for md in melds:
+            if (md.get("kind") or "").startswith("gang"):
+                ids.append(BAI)
     if len(ids) != need_sets * 3 + 2:
         return False
     return partition_ids(ids, need_sets, True)

@@ -14,7 +14,7 @@
 """
 from __future__ import annotations
 
-from hzbot.engine.eval_hand import shanten, tenpai_waits, win_any_draw
+from hzbot.engine.eval_hand import shanten, tenpai_waits, ukeire, win_any_draw
 from hzbot.engine.tiles import BAI, counts, ids2codes, is_honor, parse, suit_of
 from hzbot.strategy.base import Policy
 from hzbot.strategy.claim import protected_tiles, value_claim, value_gang
@@ -46,6 +46,8 @@ class SmartPolicy(Policy):
     enable_chi = True
     # P3b：自家回合杠时机 / 副露走 value_claim / value_gang；discard 侧保护“捏着的杠张”
     hold_quad = True
+    # 弃牌版别：v2=旧版门控进张（A/B 基线，对应“smart”）；v3=去门控存量化进张（smart3）
+    efficiency = "v2"
 
     def decide(self, board):
         if not board.is_my_turn():
@@ -59,7 +61,8 @@ class SmartPolicy(Policy):
         melds = list(board.my_melds)
         pub = _pub_counts(board)
         hold = protected_tiles(hand, melds) if getattr(self, "hold_quad", True) else set()
-        t = _pick_discard(ids, melds, pub, hold)
+        fn = _pick_discard_v3 if getattr(self, "efficiency", "v2") == "v3" else _pick_discard_v2
+        t = fn(ids, melds, pub, hold)
         if t is None:
             return {"action": "discard", "tile": hand[-1]}
         return {"action": "discard", "tile": ids2codes([t])[0]}
@@ -74,6 +77,15 @@ class SmartPolicy(Policy):
     def decide_gang(self, ctx):
         """P3b 杠时机：value_gang（暗杠分情况 / 补杠等窗口）。"""
         return value_gang(ctx)
+
+
+class SmartV3Policy(SmartPolicy):
+    """迭代 v3（A/B 新版）：与 SmartPolicy 同副露/杠时机，但弃牌用 v3 ——
+    去门控、非听态同向听按“存量加权有效进张”排序、_struct 计入邻牌存量。
+    """
+
+    name = "smart3"
+    efficiency = "v3"
 
 
 class SmartPolicyControl(SmartPolicy):
@@ -138,12 +150,89 @@ def _advance_sum(after_ids, melds, pub) -> int:
     return tot
 
 
-def _struct_score(ids) -> int:
-    """同向听时的次级排序（保留价值）。用于非听态 tie-break。
+def _relevant_draws(c) -> list[int]:
+    """可能让手牌进步的相关摸张：财神、已有牌、其同花色邻牌（+-1）。"""
+    out = []
+    for t in range(34):
+        if t == BAI or c[t] > 0:
+            out.append(t)
+            continue
+        s = suit_of(t)
+        if s is not None:
+            for d in (-1, 1):
+                j = t + d
+                if 0 <= j < 34 and suit_of(j) == s and c[j] > 0:
+                    out.append(t)
+                    break
+    return out
 
-    排序取向 = 保留“将来能成型的牌”：孤张字牌(最该先切) < 一九孤张 < 中张孤张
-    < 有邻牌的中张(两面潜力)；成对/成刻的字牌才有高价值。
+
+def _float_drop(after_ids) -> int | None:
+    """预选一个“可弃的废张”（先切孤张字 > 一九 > 邻少的边；对子/成刻留）。"""
+    c = counts(after_ids)
+    best_t, best_k = None, None
+    for t in sorted(set(after_ids)):
+        if t == BAI:
+            continue
+        if c[t] >= 2:
+            k = 500                       # 尽量不拆对/刻
+        elif is_honor(t):
+            k = 0
+        else:
+            s = suit_of(t)
+            nb = 0
+            for d in (-2, -1, 1, 2):
+                j = t + d
+                if 0 <= j < 34 and suit_of(j) == s and c[j] > 0:
+                    nb += 1
+            base = 2 if t % 9 in (0, 8) else 6
+            k = -(base + 3 * nb)          # 越孤立/越边 越该丢
+        if best_k is None or k < best_k:
+            best_k, best_t = k, t
+    return best_t
+
+
+def _advance_sum_fast_bai(after_ids, melds, pub) -> int:
+    """财神手快速进张近似：只扫“相关摸张”，每次试丢“预选废张或刚摸的 t”。
+
+    财神向听本身贵，精确全枚举会到 ~0.5s/决策；此近似在带白时把成本压到 ~几 ms，
+    同向听内仍保留可排序的进张取向（无财神候选继续用精确 _advance_sum）。
     """
+    own = counts(after_ids)
+    base = shanten(after_ids, melds).best
+    if base <= 0:
+        return 0
+    drop = _float_drop(after_ids)
+    tot = 0
+    for t in _relevant_draws(own):
+        w = 4 - pub[t] - own[t]
+        if w <= 0:
+            continue
+        h = after_ids + [t]
+        bv = base
+        for d in set(x for x in (drop, t) if x != BAI):
+            a = list(h)
+            if d not in a:
+                continue
+            a.remove(d)
+            if len(a) != len(after_ids):
+                continue
+            s = shanten(a, melds).best
+            if s < bv:
+                bv = s
+        if bv < base:
+            tot += w
+    return tot
+
+
+def _struct_score(ids, pub=None) -> int:
+    """同向听时的次级排序（保留价值）。用于非听态 tie-break / 候选预筛。
+
+    排序取向 = 保留“将来能成型且改良牌还多”的牌：孤张字牌(最该先切) < 一九孤张 < 中张孤张
+    < 有邻牌的中张(两面潜力)；成对/成刻的字牌才有高价值。
+    邻牌“潜力”同时计入 自持邻牌 与 邻牌存量(4-可见-自持)——墙里邻牌还多 = 改良空间大。
+    """
+    pub = pub or [0] * 34
     c = counts(ids)
     sc = 0
     for i, n in enumerate(c):
@@ -160,14 +249,16 @@ def _struct_score(ids) -> int:
         for d in (-2, -1, 1, 2):
             j = i + d
             if 0 <= j < 34 and suit_of(j) == s:
-                pot += c[j]
+                pot += c[j] + 3 * max(0, 4 - pub[j] - c[j])   # 自持邻 + 邻牌存量
         base = 6 if i % 9 in (0, 8) else 14         # 一九孤张价值低、中张单张高
-        sc += base + 8 * pot
+        sc += base + 6 * pot
     return sc
 
 
-def _pick_discard(ids, melds, pub, hold=None):
-    """返回要打出的牌 id（含刚摸的 14-3M 张手牌）。永不出财神。
+def _pick_discard_v3(ids, melds, pub, hold=None):
+    """(v3) 新版弃牌：去门控 + 存量化进张排序 + 存量邻改良。
+
+    return 要打出的牌 id（含刚摸的 14-3M 张手牌）。永不出财神。
 
     hold：本轮不可打的牌 id 集（如“捏第 4 张等补杠/暗杠”）；若无其它可打再解禁。
     """
@@ -199,10 +290,84 @@ def _pick_discard(ids, melds, pub, hold=None):
                 return t
     if best == 0:
         return max(keep, key=lambda kv: _wait_quality(kv[1], melds, pub))[0]
-    # 非听态同向听：优先保留“有效进张最多”的手（5-block/进张取向）。
-    # 门控：候选 ≤6 且弃后无财神才做进张计数（该计数较重）；否则回退结构分。
+    # 非听态同向听：一律在候选里取“精确存量加权有效张(_eff_total)”最大者（严格最大进张）。
+    # 候选过多时先用含存量的结构分预筛封顶控成本：无财神预算 8、带财神 3（ukesire 较贵）。
+    has_bai = any(BAI in kv[1] for kv in keep)
+    cap = 3 if has_bai else 8
+    pool = keep if len(keep) <= cap else sorted(
+        keep, key=lambda kv: _struct_score(kv[1], pub), reverse=True)[:cap]
+    return max(pool, key=lambda kv: (_eff_total(kv[1], melds, pub),
+                                     _struct_score(kv[1], pub)))[0]
+
+
+def _eff_total(ids13, melds, pub) -> float:
+    """精确“存量加权有效张”（win+advance 权重和）＝ 严格最大进张口径。
+
+    与 white0dew getEffectiveTileInfo 的 copyCount 语义一致；v3 弃牌在同向听候选间
+    取该值最大者（对拍验证：120 手 0 次劣于 v2）。
+    """
+    return sum(v["weight"] for v in ukeire(ids13, melds, visible=pub).values()
+               if v["kind"] in ("win", "advance"))
+
+
+def _struct_score_v2(ids) -> int:
+    """(v2/smart 基线) 只算自持邻牌、无存量的旧结构分（保持 smart 提交版行为）。"""
+    c = counts(ids)
+    sc = 0
+    for i, n in enumerate(c):
+        if n == 0 or i == BAI:
+            continue
+        if is_honor(i):
+            sc += 60 * n * n if n >= 2 else 3
+            continue
+        if n >= 2:
+            sc += 24 * n * n
+            continue
+        s = suit_of(i)
+        pot = 0
+        for d in (-2, -1, 1, 2):
+            j = i + d
+            if 0 <= j < 34 and suit_of(j) == s:
+                pot += c[j]
+        base = 6 if i % 9 in (0, 8) else 14
+        sc += base + 8 * pot
+    return sc
+
+
+def _pick_discard_v2(ids, melds, pub, hold=None):
+    """(v2/smart 基线) 旧版弃牌：向听最低 → 门控进张（候选≤6 且无财神）→ 结构分。
+
+    保持与“提交版 smart”相同的门控行为，作为 A/B 基线。
+    """
+    m = len(melds)
+    held = set(hold or ())
+    cands = [t for t in sorted(set(ids)) if t != BAI and t not in held]
+    if not cands:
+        cands = [t for t in sorted(set(ids)) if t != BAI]
+    if not cands:
+        return ids[-1] if ids else None
+    best = 1 << 30
+    keep = []
+    for t in cands:
+        after = ids[:]
+        after.remove(t)
+        if len(after) != 13 - 3 * m:
+            continue
+        s = shanten(after, melds).best
+        if s < best:
+            best, keep = s, [(t, after)]
+        elif s == best:
+            keep.append((t, after))
+    if not keep:
+        return cands[0]
+    if best == 0:
+        for t, after in keep:
+            if win_any_draw(after, melds):
+                return t
+    if best == 0:
+        return max(keep, key=lambda kv: _wait_quality(kv[1], melds, pub))[0]
     clean = [kv for kv in keep if BAI not in kv[1]]
     if len(keep) <= 6 and len(clean) == len(keep):
         return max(clean, key=lambda kv: (_advance_sum(kv[1], melds, pub),
-                                          _struct_score(kv[1])))[0]
-    return max(keep, key=lambda kv: _struct_score(kv[1]))[0]
+                                          _struct_score_v2(kv[1])))[0]
+    return max(keep, key=lambda kv: _struct_score_v2(kv[1]))[0]

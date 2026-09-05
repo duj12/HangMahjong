@@ -20,11 +20,12 @@ from hzbot.sim.game import play_round
 from hzbot.strategy.base import BaselinePolicy, RandomPolicy
 from hzbot.strategy.hz import HzPolicy
 from hzbot.strategy.mc import MCPolicy
-from hzbot.strategy.smart import SmartPolicy, SmartPolicyControl
+from hzbot.strategy.smart import SmartPolicy, SmartPolicyControl, SmartV3Policy
 
 REGISTRY = {
     "hz": HzPolicy,
-    "smart": SmartPolicy,
+    "smart": SmartPolicy,             # v2 弃牌（A/B 基线）+ P3b 副露/杠
+    "smart3": SmartV3Policy,          # 迭代 v3：存量化进张弃牌 + P3b 副露/杠
     "smartctl": SmartPolicyControl,   # smart 弃牌 + 旧口径 碰/明杠/杠（P3b A/B 对照）
     "mc": MCPolicy,                   # P4 触发态蒙特卡罗（已听/将听+墙浅），慢、仅供消融
     "baseline": BaselinePolicy,

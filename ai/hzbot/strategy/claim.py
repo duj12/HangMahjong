@@ -316,9 +316,13 @@ def value_gang(ctx: GangCtx) -> dict | None:
     if ctx.catch_play or ctx.wall_remaining <= ctx.tail:
         return None
     s_keep, _ = _best_after_discard(conc_ids, melds)
-    if s_keep == 0:
-        return {"kind": "gang_bu", "tile": code}
-    return None
+    if s_keep != 0:
+        return None
+    # 已听才考虑补杠；但第 4 张不能承载听牌（如 碰5b + 手 5b 正作 345 顺/单钓部件）。
+    # 抽掉第 4 张后仍听 → 才补杠；否则继续捏，防“补杠=拆听”。
+    if shanten(_remove(conc_ids, tile, 1), melds).best != 0:
+        return None
+    return {"kind": "gang_bu", "tile": code}
 
 
 def _best_discard_avoid(hand_ids: list[int], melds, avoid: int) -> tuple[int, list[int] | None]:

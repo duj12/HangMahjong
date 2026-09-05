@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 
 from hzbot.engine.tiles import BAI, ids2codes, parse
-from hzbot.strategy.smart import SmartPolicy, _pick_discard
+from hzbot.strategy.smart import SmartPolicy, _pick_discard_v3 as _pick_discard
 
 
 def _d(hand_ids):
