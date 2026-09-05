@@ -373,8 +373,12 @@ class GamePlayer:
             consumes = list(act.get("consumes") or [])
             # 服务端契约（portal.html §API）：action=chi 时顶层 "tiles" = 从手牌付出的两张；
             # 河牌不必列出（由 tile 给出）；缺省不传由服务端取第一组可行顺子。
-            # （此前误把含河牌的整组顺子嵌在 data.tiles → 409 INVALID_ACTION。）
             action = {"action": "chi", "tile": tile, "tiles": consumes}
+            # 吃窗口在碰/杠窗口之后才由服务端开启；事件即回会过早 → 轮询等 response_chi
+            # 且本座在 responding_seats 才提交；窗口关/被别人碰走即放弃（不再 409）。
+            self._claimed.add(key)
+            await self._try_chi_in_window(action, key)
+            return
         elif a == "gang_ming":
             action = {"action": "gang", "tile": tile}
         else:  # peng
@@ -385,6 +389,33 @@ class GamePlayer:
             log.info("[%s] %s claim %s", self.cfg.role, self.gid, action)
         else:
             self._needs_resync = True  # 碰被拒 → 本地手牌可能漂移，安排重同步
+
+    async def _try_chi_in_window(self, action: dict, key):
+        """轮询权威快照，等服务端进入 response_chi 且本座有响应权再提交吃。
+
+        参考门户自带参考 bot（phase/responding_seats 判定）。最多 ~1.3s；中途被碰走
+        或窗口推进到别家出牌则放弃（不产生 409）。
+        """
+        import asyncio
+        import time
+
+        deadline = time.monotonic() + 1.3
+        while time.monotonic() < deadline:
+            try:
+                b = await self._full_snapshot()
+            except Exception:  # noqa: BLE001 —— 拉快照失败按放弃处理
+                return
+            phase = getattr(b, "phase", None)
+            if phase == "response_chi" and self.seat in (b.responding_seats or []):
+                ok = await self._submit(action)
+                if ok:
+                    log.info("[%s] %s claim %s", self.cfg.role, self.gid, action)
+                else:
+                    self._needs_resync = True
+                return
+            if phase not in ("response_peng", "response_chi"):
+                return                          # 窗口已关/已推进（含被碰走）→ 放弃
+            await asyncio.sleep(0.12)
 
     # ---- 决策 ----
     async def _decide(self, turn: _Turn, _retried: bool = False, _force_discard: bool = False):
