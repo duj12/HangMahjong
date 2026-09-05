@@ -70,8 +70,11 @@
 ## 待办
 - **P4 续**：MC rollout 提速 + 触发态调参 + duplicate 消融（`mc` vs `smart`）；引擎提速
   （ukeire 缓存/降级向听）后加大 N。
-- **P5** 真服验收（需局域网服务器/令牌，本地无法跑）：`selfplay`/测试房用 `tokens_test.json`
-  核对 smart 的 chi/先碰/杠时机与 fan detail；校准服务端 chi 载荷格式与 杠上花 fan。
+- **P5** 真服验收（需局域网服务器/令牌；`ai/tokens_test.json` 持最新 4 令牌，已 gitignore）：
+  已跑通端到端（register→ready→对局→action 提交；hz 碰/明杠与 smart 弃牌/先碰被服务端采纳）。
+  **已知待校准**：① smart 的 chi 载荷被 409 INVALID_ACTION（无接入指南佐证，事件结构与 action 不同构）
+  → 需拿指南对拍后重试；② 4 机器人互打一轮未见自摸胡/fan detail（多流局或统计口径未命中）→ 建议
+  与含人类/更强对手的房间或直读 round_ended 对拍胡/fan。
 - **P6** MC教师→BC→对手池（需 GPU/torch；依赖 P4 产数据）。
 
 ## 跑法速查（在 `ai/` 下，conda env `hzbot`）
