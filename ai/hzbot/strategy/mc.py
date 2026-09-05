@@ -88,7 +88,7 @@ def sample_snapshots(board, own_seat: int, n_worlds: int, rng) -> list[GameSnaps
     只从未知池（4 - visible - 自手）里抽：先给三家填满各自暗牌，余量作墙。
     """
     pool = board.remaining_by_kind()                # 34 维未知多重集（他家暗牌+墙）
-    melds_i = [list(board.melds_by_seat[i]) for i in range(4)]
+    melds_i = [list(board.melds_of(i)) for i in range(4)]
     disc_i = [list(board.discards_of(i)) for i in range(4)]
     dealer = board.dealer
     pub = board.visible_counts()
@@ -233,8 +233,13 @@ class MCPolicy:
         if board.wall_remaining > self.wall_limit:
             return False                      # 尾盘才值得 rollout
         ids = parse(board.my_hand)
-        s0 = _shanten(ids, list(board.my_melds)).best
-        return s0 <= 1                        # 已听/将听才 MC
+        melds = list(board.my_melds)
+        cands = equal_best_discards(ids, melds)
+        if not cands:
+            return False
+        after = list(ids)
+        after.remove(cands[0])                # 弃一张 → 13-3M 再算向听
+        return _shanten(after, melds).best <= 1   # 已听/将听才 MC
 
     def decide(self, board):
         if not board.is_my_turn():

@@ -68,7 +68,7 @@ class BoardView:
     # ---- 蒙特卡罗 / 牌效要用 ----
     def remaining_by_kind(self) -> list[int]:
         """每张牌尚未被本座看到也未握在手中的张数（采样墙的源多重集）。"""
-        own = counts(self.my_hand)
+        own = counts(parse(self.my_hand))
         return [4 - self._visible[i] - own[i] for i in range(34)]
 
     def visible_counts(self) -> list[int]:

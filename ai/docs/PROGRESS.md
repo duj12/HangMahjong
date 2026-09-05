@@ -31,8 +31,13 @@
 - 新增 `strategy/mc.py`：离线 lab 用；从本座可见态采样他家暗牌+墙（只用到 4-visible-own），
   `play_after(post_draw=True)` rollout 到局终，统计各候选弃张 E(净得点)。
   `MCPolicy` = 触发态（已听/将听 + 墙浅 ≤60 + sim BoardView）包装 SmartPolicy，候选=同最优
-  向听集；非触发/无 sim 信息回退解析。默认**未启用**（引擎较重，rollout 慢；作 P4 后续
-  调参与消融的骨架）。tests/test_mc.py 覆盖候选自洽 + 安全回退。
+  向听集；非触发/无 sim 信息回退解析。默认**未启用**。
+  tests/test_mc.py 覆盖候选自洽 + 安全回退。
+- **P4 消融（2026-09-05，n=240 duplicate）**：`mc −0.21(CI −1.07~0.64) vs smart +0.21(CI
+  −0.68~1.10)` —— naive 覆盖层（全廉价“只判胡+打第一张”对手、不副露不杠）尚未胜出纯解析，
+  且 ~12 局/s（jobs4）比 smart 慢一个量级。结论：**保持默认关闭**；下一步要上真 MC 先解决
+  引擎/rollout 提速与对手模型（放弃“全廉价不碰杠”假设）再消融，或改在更稀的高杠杆态触发。
+  bench 里 `mc` 保留供后续消融。
 
 ### P0 本地模拟器 + 离线评测 lab
 - 新增 `ai/hzbot/sim/{wall,game,board_view,runner}.py`、`ai/hzbot/eval/bench.py`。
