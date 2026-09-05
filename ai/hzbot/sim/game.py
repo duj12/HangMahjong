@@ -20,7 +20,8 @@ import logging
 import random
 from dataclasses import dataclass
 
-from hzbot.engine.hu import is_baotou, is_chiitoi_ids
+from hzbot.engine.eval_hand import win_any_draw
+from hzbot.engine.hu import is_chiitoi_ids
 from hzbot.engine.tiles import BAI, counts, ids2codes, parse
 from hzbot.sim.board_view import BoardView
 from hzbot.sim.wall import TAIL_TILES, Wall
@@ -64,6 +65,7 @@ class SeatSnap:
     melds: tuple                    # dict {kind,tiles}
     discards: tuple                 # 牌码 str
     pending_baotou: bool
+    gang_draw: bool = False         # 刚摸的那张是否杠后补摸（杠上花胡用）
 
 
 @dataclass(frozen=True)
@@ -82,14 +84,15 @@ class GameSnapshot:
 
 
 class _Seat:
-    __slots__ = ("policy", "conc", "melds", "discards", "pending_baotou")
+    __slots__ = ("policy", "conc", "melds", "discards", "pending_baotou", "gang_draw")
 
     def __init__(self, policy, hand_codes):
         self.policy = policy
         self.conc: list[str] = list(hand_codes)
         self.melds: list[dict] = []   # {kind: chi|peng|gang_an|gang_bu|gang_ming, tiles:[codes]}
         self.discards: list[str] = [] # 出牌历史（P5 回放 / 绝张 / 视图用）
-        self.pending_baotou = False   # 摸牌前为"摸任意即胡"爆头听则置位
+        self.pending_baotou = False   # 摸牌前为"摸任意即胡"爆头听则置位（含副露，杠后重算）
+        self.gang_draw = False        # 本次刚摸的牌是否为杠后补摸（胡即杠上花）
 
     @property
     def four_white(self) -> int:
@@ -328,10 +331,11 @@ class _Game:
         if self.wall.remaining() <= self.tail:
             return "draw_end"
         pre = list(seat.conc)
+        seat.gang_draw = False        # 普通自摸非杠后补摸
+        # 爆头判定极贵（34 次判听）；无财神必不可能"任意摸即胡"，先按财神预筛。
+        # win_any_draw 判"摸任意 34 种都胡"（含副露：爆头不要求门清，用户口径；杠后补摸同理）。
+        seat.pending_baotou = (BAI_CODE in pre and win_any_draw(pre, seat.melds))
         seat.conc.append(self._draw_code())
-        # 爆头判定极贵（34 次判听）；无财神必不可能"任意摸即胡"，先按财神预筛
-        seat.pending_baotou = (len(pre) == 13 and BAI_CODE in pre
-                               and is_baotou(parse(pre)))
         if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
             return ("win", seat_idx)
         return "action"
@@ -351,8 +355,12 @@ class _Game:
             if (kind, code) not in cands:
                 break                       # 策略返回非法 → 兜底不杠
             self._do_gang(seat_idx, code, kind, 4 if kind == "gang_an" else 1)
+            # 杠后补摸：按"补摸前的 13-3M 暗牌态"重算爆头（不再一律清 False）——
+            # 杠上花若又逢"摸任意即胡"则杠上花×爆头叠加；gang_draw 标记本张是补摸胡。
+            seat.gang_draw = True
+            seat.pending_baotou = (BAI_CODE in seat.conc
+                                   and win_any_draw(seat.conc, seat.melds))
             seat.conc.append(self._draw_code())
-            seat.pending_baotou = False
             if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
                 return ("win", seat_idx)
         # 出牌：抓打圈内只能打刚摸的
@@ -376,8 +384,10 @@ class _Game:
         if a == "gang_ming":
             # 明杠：取 3 张，杠后补摸（进入此动作说明墙尚有余量）
             self._do_gang(claimer, code, "gang_ming", 3)
+            seat.gang_draw = True
+            seat.pending_baotou = (BAI_CODE in seat.conc
+                                   and win_any_draw(seat.conc, seat.melds))
             seat.conc.append(self._draw_code())
-            seat.pending_baotou = False
             if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
                 return ("win", claimer)
         elif a == "peng":
@@ -454,14 +464,15 @@ class _Game:
             wseat = self.seats[winner]
             seven = not wseat.melds and is_chiitoi_ids(parse(wseat.conc))
             baotou = wseat.pending_baotou
+            gang_win = wseat.gang_draw
             tally = _sc.compute_fan_tally(parse(wseat.conc), wseat.melds,
-                                          seat_baotou=baotou,
+                                          seat_baotou=baotou, seat_gang_win=gang_win,
                                           seat_is_dealer=(winner == dealer))
             delta = _sc.score_round(winner, dealer, base=1,
                                     fan_factors=_sc.FanFactors(), tally=tally)
-            wdetail = {"seven": seven, "baotou": baotou, "gangs": tally.gangs,
-                       "four_white": tally.four_white, "fan": tally.fan,
-                       "breakdown": tally.breakdown}
+            wdetail = {"seven": seven, "baotou": baotou, "gang_win": gang_win,
+                       "gangs": tally.gangs, "four_white": tally.four_white,
+                       "fan": tally.fan, "breakdown": tally.breakdown}
         next_dealer = winner if winner is not None else dealer
         return RoundResult(winner=winner, dealer=dealer, next_dealer=next_dealer,
                            reason="tsumo" if winner is not None else "draw",
@@ -479,7 +490,8 @@ class _Game:
             last_discarder=self.last_discarder, pub=tuple(self.pub),
             seats=tuple(
                 SeatSnap(conc=tuple(s.conc), melds=tuple(dict(m) for m in s.melds),
-                         discards=tuple(s.discards), pending_baotou=s.pending_baotou)
+                         discards=tuple(s.discards), pending_baotou=s.pending_baotou,
+                         gang_draw=s.gang_draw)
                 for s in self.seats))
 
     @classmethod
@@ -498,6 +510,7 @@ class _Game:
             seat.melds = [dict(m) for m in ss.melds]
             seat.discards = list(ss.discards)
             seat.pending_baotou = ss.pending_baotou
+            seat.gang_draw = ss.gang_draw
         return g
 
 

@@ -201,14 +201,42 @@ def _open_hand(conc_ids: list[int], melds, paid: list[int],
     return _best_after_meld(base, melds + [meld])
 
 
+def _reaches_baotou(conc_ids: list[int], melds, paid: list[int],
+                    meld: dict) -> bool:
+    """开 meld（付 paid）后，弃一张非财神能否到"摸任意即胡"（爆头）。
+
+    与 _open_hand 不同：不只看 _best_after_meld 挑出的单条弃法（同向听里排序第一的
+    未必是爆头弃法），而是看**是否存在一条弃法**让 13-3(M+1) 手成爆头——真实弃牌侧
+    _pick_discard 在 best==0 里会优先选爆头弃法，所以开这副露后确实能站上爆头。
+    """
+    base = list(conc_ids)
+    for p in paid:
+        if p not in base:
+            return False
+        base.remove(p)
+    melds2 = melds + [meld]
+    want = 13 - 3 * len(melds2)
+    for d in sorted(set(base)):
+        if d == BAI:
+            continue
+        a = list(base)
+        a.remove(d)
+        if len(a) != want:
+            continue
+        if win_any_draw(a, melds2):
+            return True
+    return False
+
+
 # ---- Smart 决策（P3b 口径）----
 
 def value_claim(ctx: ClaimCtx) -> dict | None:
     """Smart 副露决策：永不明杠（碰并捏第 4 张留待补杠），保守吃。
 
-    纪律先行：财神不可碰吃 / 抓打圈不 claim / 吃只上家且 ≤2 摊 / n==2 绝张不碰 /
-    承诺七对不 open。牌效：碰/吃后爆头必胡(win_any_draw) 或明确推进(向听-1、浅听)才收；
-    已听态只收不破听且质量不降（换听/转爆头）的动作。
+    纪律先行：财神不可碰吃 / 抓打圈不 claim / 吃只上家且 ≤2 摊 / 承诺七对不 open。
+    牌效：**碰/吃后能成爆头(win_any_draw)必收**（含绝张启发式不作废，用户口径）；否则
+    - 吃：**必须严格推进向听(向听-1)且浅态(≤2向听)才吃**——听牌态(0向听)非爆头一律不吃；
+    - 碰：浅态明确推进(向听-1)/已听不破听且质量不降（换听/转爆头）才收；n==2 绝张不碰。
     """
     conc_ids = _ids(ctx.conc)
     melds = list(ctx.melds)
@@ -223,37 +251,44 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
     if not melds and seven_committed(conc_ids):
         return None
 
-    # 碰（先碰：手里留第 4 张待补杠）。n==2 才受绝张约束；n>=3 留 1 不受。
+    # 碰（先碰：手里留第 4 张待补杠）。
     if n >= 2:
+        meld2 = {"kind": "peng", "tiles": [_code(tile)] * 3}
+        # 能吃碰去爆头 → 一定碰（先于绝张等启发式，用户口径）
+        if _reaches_baotou(conc_ids, melds, [tile, tile], meld2):
+            return {"action": "peng", "tile": _code(tile)}
         if n == 2 and left_unseen(ctx.conc, ctx.visible, tile) <= 0:
-            return None                  # 绝张不碰
-        s_a, h_a = _open_hand(
-            conc_ids, melds, [tile, tile],
-            {"kind": "peng", "tiles": [_code(tile)] * 3})
+            return None                  # 绝张不碰（非爆头）
+        s_a, h_a = _open_hand(conc_ids, melds, [tile, tile], meld2)
         if h_a is not None and _accept_open(conc_ids, melds, ctx.visible,
                                             s_a, h_a, len(melds) + 1):
             return {"action": "peng", "tile": _code(tile)}
 
-    # chi（保守，明确推进才吃）
+    # chi（保守：不推进向听的一律不吃——听牌态(0)只有能成爆头才吃）
     if ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None:
         for paid in chi_consumes(_code(tile), ctx.conc):
             pay_ids = [parse([c])[0] for c in paid]
             tiles3 = sorted([tile] + pay_ids)
-            s_a, h_a = _open_hand(
-                conc_ids, melds, pay_ids,
-                {"kind": "chi", "tiles": [_code(i) for i in tiles3]})
-            if h_a is not None and _accept_open(conc_ids, melds, ctx.visible,
-                                                s_a, h_a, len(melds) + 1):
+            meld2 = {"kind": "chi", "tiles": [_code(i) for i in tiles3]}
+            if _reaches_baotou(conc_ids, melds, pay_ids, meld2):
+                return {"action": "chi", "tile": _code(tile),
+                        "consumes": [c for c in paid]}
+            s_a, h_a = _open_hand(conc_ids, melds, pay_ids, meld2)
+            if h_a is not None and _accept_open(
+                    conc_ids, melds, ctx.visible, s_a, h_a, len(melds) + 1,
+                    allow_tenpai_retune=False):
                 return {"action": "chi", "tile": _code(tile),
                         "consumes": [c for c in paid]}
     return None
 
 
 def _accept_open(conc_ids: list[int], melds, visible: tuple,
-                 s_a: int, h_a: list[int], m2: int) -> bool:
+                 s_a: int, h_a: list[int], m2: int,
+                 allow_tenpai_retune: bool = True) -> bool:
     """开副露的接受判据（与“过”相比）：
     - 开后任意摸即胡(win_any_draw 爆头必胡) → 收（含 已听转爆头）。
-    - 已听(S0==0)：只收“仍是听态 且 质量不降/成爆头”的换听，绝不退听。
+    - 已听(S0==0)：默认只收“仍是听态 且 质量不降/成爆头”的换听，绝不退听；
+      ``allow_tenpai_retune=False``（chi 用）→ 听牌态不再允许同级换听，非爆头一律过。
     - 未听：只收向听严格下降 且 从浅态(≤2向听)开（远态不吃碰）。
     """
     if win_any_draw(h_a, melds + [{"kind": "_eval", "tiles": []}]):
@@ -261,6 +296,8 @@ def _accept_open(conc_ids: list[int], melds, visible: tuple,
     s0 = shanten(conc_ids, melds).best
     if s0 == 0:
         if s_a != 0:
+            return False
+        if not allow_tenpai_retune:
             return False
         return (_wait_value(h_a, melds + [{"kind": "_eval", "tiles": []}], visible)
                 >= _wait_value(conc_ids, melds, visible))

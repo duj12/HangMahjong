@@ -4,11 +4,26 @@ from __future__ import annotations
 import unittest
 
 from hzbot.engine.tiles import BAI, ids2codes, parse
-from hzbot.strategy.smart import SmartPolicy, _pick_discard_v3 as _pick_discard
+from hzbot.strategy.base import HuCtx, Policy
+from hzbot.strategy.smart import SmartPolicy, SmartV3Policy, _pick_discard_v3 as _pick_discard
 
 
 def _d(hand_ids):
     return _pick_discard(hand_ids, [], [0] * 34)
+
+
+class DecideHuTest(unittest.TestCase):
+    """E 判胡钩子：默认恒胡（旧策略/基线逐字节不变）；smart3 待接 EV 追番门。"""
+
+    def _ctx(self):
+        return HuCtx(conc14=parse(["1w", "2w", "3w", "4w", "5w", "6w",
+                                   "7w", "8w", "9w", "1b", "2b", "3b", "白", "1w"]),
+                     melds=(), pending_baotou=True, visible=(0,) * 34,
+                     wall_remaining=60, tail=20)
+
+    def test_all_policies_default_hu(self):
+        for cls in (Policy, SmartPolicy, SmartV3Policy):
+            self.assertEqual(cls().decide_hu(self._ctx()), "hu")
 
 
 class SmartDiscardTest(unittest.TestCase):

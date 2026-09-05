@@ -95,6 +95,58 @@ class ClaimValueTest(unittest.TestCase):
         self.assertIsNone(value_claim(_claim(hand, "1w", visible=vis)))
 
 
+class ChiDisciplineTest(unittest.TestCase):
+    """用户口径（2026-09-05）：不推进向听的吃一律不吃（听牌态非爆头不吃）；
+    能吃碰去爆头的一定吃碰（绝张启发式不作废）。"""
+
+    # 13 已听手，上家打 2w 时能 chi(付 1w+3w) 同级换听——非爆头 → 不吃
+    _TENPAI_CHI = ["1w", "2w", "3w", "4w", "5w", "6w", "7w", "7w", "7w",
+                   "1b", "1b", "3w", "4w"]
+    # 门清已听，上家打绝张东、碰成明刻后弃 1t 即 3 顺+白 = 爆头
+    _PONG_BAOTOU = ["东", "东", "1w", "2w", "3w", "4w", "5w", "6w",
+                    "7w", "8w", "9w", "白", "1t"]
+    # m=1(碰中) 已听，上家打 3b、吃 1b+2b 后弃东 = 2 顺+白(7)= 爆头（含副露）
+    _CHI_BAOTOU_MELDS = [{"kind": "peng", "tiles": ["中"] * 3}]
+    _CHI_BAOTOU = ["4w", "5w", "6w", "7w", "8w", "9w", "白", "1b", "2b", "东"]
+
+    def test_no_chi_when_tenpai_even_retune(self):
+        # 已听(0向听)：吃不能推进向听 → 非爆头一律不吃（此前同级换听会乱吃）
+        act = value_claim(_claim(self._TENPAI_CHI, "2w", up=True))
+        self.assertIsNone(act)
+
+    def test_chi_ok_when_strictly_advancing(self):
+        # 1 向听吃 3w → 0 向听（严格推进向听）→ 仍吃
+        act = value_claim(_claim(_CHI_1SHANTEN, "3w", up=True))
+        self.assertIsNotNone(act)
+        self.assertEqual(act["action"], "chi")
+
+    def test_chi_to_baotou_still_taken_at_tenpai(self):
+        # 已听态若吃了能成爆头(含副露"任意摸即胡") → 例外仍吃
+        act = value_claim(_claim(self._CHI_BAOTOU, "3b", melds=self._CHI_BAOTOU_MELDS,
+                                 up=True))
+        self.assertIsNotNone(act)
+        self.assertEqual(act["action"], "chi")
+        self.assertEqual(act["consumes"], ["1b", "2b"])
+
+    def test_peng_to_baotou_taken_even_dead_tile(self):
+        # 能碰去爆头 → 一定碰：即便该张是绝张(亮 2、手 2) 也不拦
+        vis = list(_Z)
+        vis[parse(["东"])[0]] = 2
+        act = value_claim(_claim(self._PONG_BAOTOU, "东", visible=vis))
+        self.assertIsNotNone(act)
+        self.assertEqual(act["action"], "peng")
+        self.assertEqual(act["tile"], "东")
+
+    def test_dead_peng_without_baotou_still_forbidden(self):
+        # 非爆头情形绝张仍不碰（原纪律保留）
+        hand = ["1w", "1w", "2w", "3w", "4w", "5w", "6w",
+                "1b", "2b", "3b", "东", "中", "发"]
+        vis = list(_Z)
+        vis[parse(["1w"])[0]] = 2
+        self.assertIsNone(value_claim(_claim(hand, "1w", visible=vis)))
+
+
+
 class GangValueTest(unittest.TestCase):
     def test_bu_at_tenpai(self):
         # 补杠等窗口：已听 → 补杠博杠上花

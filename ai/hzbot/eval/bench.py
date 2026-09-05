@@ -40,7 +40,7 @@ def _policy(name: str):
 
 
 def _empty_stats() -> dict:
-    return {"n": 0, "hu": 0, "baotou": 0, "seven": 0,
+    return {"n": 0, "hu": 0, "baotou": 0, "seven": 0, "gang_win": 0,
             "delta_sum": 0.0, "delta_sq": 0.0}
 
 
@@ -63,6 +63,7 @@ def _run_seed(seed: int, names: list[str]) -> dict:
             if wd:
                 s["baotou"] += 1 if wd.get("baotou") else 0
                 s["seven"] += 1 if wd.get("seven") else 0
+                s["gang_win"] += 1 if wd.get("gang_win") else 0
     return stats
 
 
@@ -72,7 +73,7 @@ def _run_chunk(args):
     for seed in seeds:
         for nm, st in _run_seed(seed, names).items():
             a = acc[nm]
-            for k in ("n", "hu", "baotou", "seven"):
+            for k in ("n", "hu", "baotou", "seven", "gang_win"):
                 a[k] += st[k]
             a["delta_sum"] += st["delta_sum"]
             a["delta_sq"] += st["delta_sq"]
@@ -95,7 +96,7 @@ def bench(names: list[str], n: int, jobs: int = 1) -> dict:
     for part in parts:
         for nm, st in part.items():
             a = merged[nm]
-            for k in ("n", "hu", "baotou", "seven"):
+            for k in ("n", "hu", "baotou", "seven", "gang_win"):
                 a[k] += st[k]
             a["delta_sum"] += st["delta_sum"]
             a["delta_sq"] += st["delta_sq"]
@@ -104,7 +105,7 @@ def bench(names: list[str], n: int, jobs: int = 1) -> dict:
 
 def _report(merged: dict, names: list[str], games: int):
     order = list(dict.fromkeys(names))   # 去重并保序
-    print(f"{'策略':<12}{'局数':>6}{'胡率':>8}{'爆头':>6}{'七对':>6}"
+    print(f"{'策略':<12}{'局数':>6}{'胡率':>8}{'爆头':>6}{'杠花':>6}{'七对':>6}"
           f"{'均分/局':>10}{'均分±95%CI':>18}")
     for nm in order:
         s = merged[nm]
@@ -113,7 +114,8 @@ def _report(merged: dict, names: list[str], games: int):
         mean = s["delta_sum"] / n
         var = s["delta_sq"] / n - mean * mean
         ci = 1.96 * (max(var, 0.0) ** 0.5) / (n ** 0.5)
-        print(f"{nm:<12}{s['n']:>6}{hu_r:>8.1%}{s['baotou']:>6}{s['seven']:>6}"
+        print(f"{nm:<12}{s['n']:>6}{hu_r:>8.1%}{s['baotou']:>6}{s['gang_win']:>6}"
+              f"{s['seven']:>6}"
               f"{mean:>10.2f}{mean - ci:>9.2f} ~ {mean + ci:<8.2f}")
     hu = sum(s["hu"] for s in merged.values())
     print(f"总 {games} 局：自摸胡 {hu}，流局 {games - hu}")

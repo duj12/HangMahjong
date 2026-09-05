@@ -5,11 +5,37 @@ Action 约定（与 POST /api/games/{id}/action 一致）：
 """
 from __future__ import annotations
 
+import os
 import random
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # 仅类型提示，避免循环导入
     from hzbot.net.state import Board
+
+
+@dataclass(frozen=True)
+class HuCtx:
+    """判胡点（本座刚摸/杠后补摸成 14-3M 胡）的决策上下文。
+
+    供 ``Policy.decide_hu`` 判"现在就胡 vs 弃胡追番（打白/转形）"。
+    conc14：摸后暗牌 id（14-3M，含刚摸那张）；melds：副露 dict 列表；
+    pending_baotou：摸牌前是否为"摸任意即胡"（= 本胡是否爆头）；
+    visible：34 已亮出计数；wall_remaining / tail：墙余量（轮次/风险粗估）。
+    """
+
+    conc14: tuple                      # 14-3M 暗牌 id（含白）
+    melds: tuple
+    pending_baotou: bool = False
+    visible: tuple = ()
+    wall_remaining: int = 0
+    tail: int = 0
+
+    @property
+    def white_count(self) -> int:
+        from hzbot.engine.tiles import BAI
+
+        return sum(1 for x in self.conc14 if x == BAI)
 
 
 class Policy:
@@ -28,6 +54,15 @@ class Policy:
     def decide(self, board: "Board") -> dict | None:
         """给定权威快照，返回要提交的动作；无动作权 / 已处理过则 None。"""
         raise NotImplementedError
+
+    def decide_hu(self, ctx: HuCtx):
+        """判胡点询问：14-3M 已成胡时返回 "hu"（胡）或 {"action":"pass", "discard": tile_id}。
+
+        pass = 弃胡追番：引擎不判胡，并把 discard 指定的牌打出（smart 打白追财飘时
+        记一次"飘"动作、胡牌总番×2，见 docs/STRATEGY §0 动作链）。默认恒 "hu"——
+        旧策略/hz/baseline/random 行为逐字节不变。带 EV 追番门的是 SmartV3Policy。
+        """
+        return "hu"
 
     def decide_claim(self, ctx) -> dict | None:
         """他人出牌窗口（可 碰/明杠/吃/过）：返回 claim 动作或 None。

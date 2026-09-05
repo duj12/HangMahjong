@@ -56,7 +56,10 @@
   其余捏。
 - 补杠等窗口：仅已听才补杠博杠上花，**且须"抽掉第 4 张仍听"**（不拆听，判据在 value_gang）；否则捏，
   弃牌侧 protected_tiles 保证不打第 4 张。
-- chi 保守：只上家、≤2 摊、明确推进才吃（真服载荷未对拍 → 线上可 `HZ_NO_CHI=1` 关闭）。
+- chi 保守（用户 2026-09-05 收紧）：只上家、≤2 摊、**不推进向听的一律不吃**——
+  已听态(0向听)的吃非爆头一律不吃（禁同级换听），未听态须严格向听-1 且浅态(≤2)才吃；
+  碰/吃后能成爆头(任意摸即胡 `win_any_draw`) 的**必吃/必碰**（绝张启发式不作废，判据
+  看"是否存在一条弃法到爆头" `_reaches_baotou`）。真服载荷未对拍 → 线上可 `HZ_NO_CHI=1` 关闭。
 - 纪律谓词共用：绝张不碰、护七对、碰例外刻+无白、抓打圈不 claim。
 
 ## 5. 纪律/引擎挂点
@@ -76,21 +79,22 @@
 
 ## 6. 回归与跑法（conda env hzbot，`cd ai`）
 
-- 全量单测：`python -m unittest discover -s tests`（约 116 项）。
+- 全量单测：`python -m unittest discover -s tests`（约 129 项）。
 - 三方 A/B：`python -m hzbot.eval.bench --n 1000 --seats smart3 smart smart hz --jobs 8`。
 - 结算离线自检：`python -m tools.fan_calc_probe --offline`。
 - 真服测试房：`tokens_test.json`（已 gitignore）；`selfplay --tokens tokens_test.json --policies 青龙=smart3 ...`。
 
-## 7. 已知缺口 / 待办（→ 新会话：爆头优化线）
+## 7. 已知缺口 / 待办（→ 新会话：E 追番门 / P5 真服）
 
-- **D 爆头含副露 + 杠后不误清**：`sim/game.py` `pending_baotou` 目前只认门清 13 张 `is_baotou`、
-  杠后补摸一律置 False——应改用 `win_any_draw(暗牌, 副露)` 判"任意摸即胡"（爆头可不门清），杠后重算；
-  scoring 增 杠上花/爆头 breakdown 位。这也是 A/B 里"爆头=0、杠上花没影"的原因。
+- **D（已完成 2026-09-05，129 单测绿）**：爆头含副露（`pending_baotou`= `win_any_draw(暗牌,副露)`）
+  + 杠后补摸重算（杠上花×爆头叠加，`gang_draw` 随快照往返）+ scoring 杠上花位
+  （`FanFactors.gang_win_coef`，默认 ×1 仅记账待校准）。详见 PROGRESS"待办 D"。
 - **E 完整 EV 追番门**：`base.Policy.decide_hu` 钩子（允许"可胡不胡/打白追番"）+ `strategy/ev.py`
-  （fan_now vs 追 爆头×2/财飘×4/两白转形 的 EV，保守阈值，`HZ_NO_CHASE` 开关）+ scoring 财飘/杠上花/
-  七对爆头 番位（fan-calc 校准）。
+  （fan_now vs 追 爆头×2/财飘×4/两白转形 的 EV，保守阈值，`HZ_NO_CHASE` 开关）+ scoring 财飘/双财飘/
+  七对爆头 番位（杠上花位已就绪；fan-calc 校准）。
 - **热启动/手牌记忆**：上一手最佳拆块+白角色缓存，邻近手只增量重验，减少"每手全搜"与相邻回合抖动。
 - P4 蒙特卡罗提速/消融、P5 真服验收（chi 载荷、杠上花/财飘 fan）、P6 RL（GPU）。
 
 > 参考库：/Users/mac/Code/mahjong-refs/（非 git 仓库）——MahjongRepository(已 vendored 向听)、
-> white0dew(majiang, 进张/癞子思路)、CommitHu(杭麻 RL 脚手架, 杠上花番)、esrrhs(majiang_algorithm, 判胡/听牌)。
+> white0dew(majiang, 进张/癞子思路)、esrrhs(majiang_algorithm, 判胡/听牌)、CommitHu(Hangzhou-Mahjong-AI,
+> 通用 RL 脚手架/敲响状态机；其 fan 模型无 爆头/杠上花/财飘，判胡/副露用财神口径也与平台不同)。

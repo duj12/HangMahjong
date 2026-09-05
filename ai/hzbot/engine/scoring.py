@@ -13,10 +13,16 @@
                        （§0 末行、STRATEGY §1 结论 3）存在歧义 → 默认取 ×2，可配 1 校准。
 - ``gang_coef=2``      每个杠"动作"乘 ×2。暗杠/明杠/补杠是否各计一次 ×2 待校准，
                        当前按"每一条 kind 以 gang 开头的副露记一次 ×2"宽松处理。
+- ``drift_coef=2``     每次"飘"（判胡点弃胡打白追番，见 STRATEGY §0 动作链"每杠/飘"）
+                       乘 ×2。引擎尚未统计飘次数（待 E 的 decide_hu 接线 + 平台财飘口径
+                       确认），本配置位已就绪：调用方以 seat_drift=N 传入即生效。
+- ``gang_win_coef=1``  杠上花（杠后补摸胡）系数。STRATEGY §0 公式未列此项 → 默认 ×1
+                       只记账（breakdown 标"杠上花×1"、tally.gang_win=True），**不额外翻倍**；
+                       待 fan-calc 校准是否与"每杠×2"叠加、取 ×2 与否。改值即可生效。
 - ``four_white_coef=2`` 恰好 4 张财神是否恒 ×2、以及与"4 白不算爆头"是否互斥待校准；
                        本模块把两者视为独立开关（4 白照记 ×2；爆头由调用方传值）。
-- ``baotou_coef=2``    爆头 ×2。爆头定义（13 张听牌态摸任意即胡、4 白除外）在 hu.is_baotou，
-                       此处只接收调用方判定好的布尔。
+- ``baotou_coef=2``    爆头 ×2。爆头定义（摸任意即胡、4 白除外；**含副露**）在
+                       eval_hand.win_any_draw，此处只接收调用方判定好的布尔。
 - ``dealer_loser_mult=8`` / ``normal_loser_mult=1``  庄胡三家各付×8、闲胡庄付×8/闲×1
                        的精确方向待校准；赔付规则按 STRATEGY 原文实现如下：
                        ``mult(p) = 8 if (winner==dealer or p==dealer) else 1``。
@@ -49,6 +55,8 @@ class FanFactors:
 
     seven_coef: int = 2            # 七对分支系数（STRATEGY 歧义：×1 还是 ×2 → 默认 2）
     gang_coef: int = 2             # 每个杠动作 ×2
+    drift_coef: int = 2            # 每次"飘"(弃胡打白追番) ×2（STRATEGY 动作链；待口径确认）
+    gang_win_coef: int = 1         # 杠上花 ×?（STRATEGY §0 未列 → 默认 ×1 只记账，fan-calc 校准）
     four_white_coef: int = 2       # 恰好 4 张财神 ×2
     baotou_coef: int = 2           # 爆头 ×2
     dealer_loser_mult: int = 8     # 输家为庄或赢家为庄时该输家付的倍率
@@ -59,12 +67,14 @@ class FanFactors:
 class FanTally:
     """一手的番型清单：fan=乘完的番因子（整数），breakdown=逐条来源便于对拍。"""
 
-    fan: int                        # 番因子（分支/动作链/4白/爆头的连乘，含基础 ×1）
+    fan: int                        # 番因子（分支/动作链/4白/杠上花/爆头的连乘，含基础 ×1）
     breakdown: list[str] = field(default_factory=list)
     four_white: bool = False        # 恰好 4 张财神
     baotou: bool = False
     seven: bool = False
     gangs: int = 0                  # 杠动作次数
+    gang_win: bool = False          # 杠上花：本胡落在杠后补摸张上
+    drift: int = 0                  # 飘次数（判胡点弃胡打白，×2^drift）
 
 
 def _conc_ids(conc_ids14) -> list[int]:
@@ -82,6 +92,8 @@ def compute_fan_tally(
     melds,
     *,
     seat_baotou: bool,
+    seat_gang_win: bool = False,
+    seat_drift: int = 0,
     seat_is_dealer: bool,
     factors: FanFactors | None = None,
 ) -> FanTally:
@@ -89,8 +101,11 @@ def compute_fan_tally(
 
     - ``seven``：门清七对。仅当无副露且 ``is_chiitoi_ids(conc)`` 成立（7 对，白可补对）。
     - ``gangs``：melds 里 kind 以 "gang" 开头的条数（暗/明/补杠各记一次动作）。
+    - ``drift``：直接取 ``seat_drift``（判胡点弃胡打白追番次数），乘 ``drift_coef**drift``。
+    - ``gang_win``：直接取 ``seat_gang_win``（由调用方标记本胡是否杠后补摸胡/杠上花）；
+      乘 ``gang_win_coef``（默认 ×1，仅记账不额外翻倍，待 fan-calc 校准）。
     - ``four_white``：conc 内白板总数 == 4（白板不能副露，conc 即全部持有）。
-    - ``baotou``：直接取 ``seat_baotou``（由调用方按 13 张摸前听牌态判定，4 白除外）。
+    - ``baotou``：直接取 ``seat_baotou``（由调用方按摸前听牌态判定，4 白除外、含副露）。
     - ``seat_is_dealer``：庄位对番因子无影响（只影响 score_round 的赔付倍率），
       保留参数仅为对齐上层签名、供后续"庄家番/天胡"等扩展。
     """
@@ -102,6 +117,8 @@ def compute_fan_tally(
     gangs = sum(1 for m in melds if str(m.get("kind") or "").startswith("gang"))
     four_white = ids.count(BAI) == 4
     baotou = bool(seat_baotou)
+    gang_win = bool(seat_gang_win)
+    drift = int(seat_drift)
 
     fan = 1
     breakdown = ["底1"]  # 基础 ×1（"总番 = 1 × …"里的 1）
@@ -111,6 +128,12 @@ def compute_fan_tally(
     if gangs:
         fan *= ff.gang_coef ** gangs
         breakdown.append(f"杠{gangs}×{ff.gang_coef}")
+    if drift:
+        fan *= ff.drift_coef ** drift
+        breakdown.append(f"飘{drift}×{ff.drift_coef}")
+    if gang_win:
+        fan *= ff.gang_win_coef
+        breakdown.append(f"杠上花×{ff.gang_win_coef}")
     if four_white:
         fan *= ff.four_white_coef
         breakdown.append(f"4白×{ff.four_white_coef}")
@@ -125,6 +148,8 @@ def compute_fan_tally(
         baotou=baotou,
         seven=seven,
         gangs=gangs,
+        gang_win=gang_win,
+        drift=drift,
     )
 
 

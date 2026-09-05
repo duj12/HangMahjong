@@ -15,8 +15,8 @@ def run_match(policies, rounds: int = 16, seed: int = 0, dealer0: int = 0):
     rng = random.Random(seed)
     dealer = dealer0
     results = []
-    per_seat = {i: {"n": 0, "hu": 0, "seven": 0, "baotou": 0, "points": 0,
-                    "win_points": 0, "gang_hu": 0} for i in range(4)}
+    per_seat = {i: {"n": 0, "hu": 0, "seven": 0, "baotou": 0, "gang_win": 0,
+                    "points": 0, "win_points": 0, "gang_hu": 0} for i in range(4)}
     for i in range(rounds):
         res = play_round(rng, policies, dealer=dealer, round_no=i)
         results.append(res)
@@ -30,6 +30,7 @@ def run_match(policies, rounds: int = 16, seed: int = 0, dealer0: int = 0):
                 if wd:
                     s["seven"] += 1 if wd["seven"] else 0
                     s["baotou"] += 1 if wd["baotou"] else 0
+                    s["gang_win"] += 1 if wd.get("gang_win") else 0
                     if wd["gangs"]:
                         s["gang_hu"] += 1
         dealer = res.next_dealer

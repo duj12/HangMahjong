@@ -3,7 +3,22 @@
 > 更新：2026-09-05。目标：先补基础牌效 → 蒙特卡罗 → 多 AI 对战 RL（开发计划见
 > `/Users/mac/.claude/plans/immutable-snuggling-seahorse.md`）。
 
-## 已完成里程碑（均有单测，`hzbot` conda 环境全绿；当前 116 项）
+## 已完成里程碑（均有单测，`hzbot` conda 环境全绿；当前 129 项）
+
+### 待办 D：爆头含副露 + 杠后重算 + 杠上花位（2026-09-05）
+- sim/game.py：`pending_baotou` 从"只认门清 13 张 `is_baotou`"改用
+  `eval_hand.win_any_draw(暗牌, 副露)` —— **爆头不要求门清**（碰/杠副露后暗牌仍处
+  "完整面子+富余财神"摸任意即胡也记爆头；4 白除外门清镜像语义保留）。杠后补摸一律清
+  False 改为**按补摸前 13-3M 暗牌态重算** → 杠上花(补摸胡)可叠加爆头。新增
+  `_Seat.gang_draw`（本张是否补摸胡）随 `SeatSnap` 快照往返；暗杠/明杠/补杠三路径一致。
+- scoring.py：`FanTally.gang_win`（杠上花）位 + `FanFactors.gang_win_coef`（默认 **×1
+  仅记账**，STRATEGY §0 公式未列、待 fan-calc 校准是否与每杠×2 叠加）；breakdown 增
+  "杠上花×N"。
+- `winner_detail` 增 `gang_win`；runner/bench 增杠花统计（bench 报表新"杠花"列）。
+- 新增 `tests/test_baotou_meld.py`（13 项）：副露(碰/杠)爆头手、杠上花×爆头端到端
+  （fan=4 `底1·杠1×2·杠上花×1·爆头×2`）、杠后非爆头正常出牌、普通自摸清 gang_draw、
+  快照往返、scoring 杠上花位/系数可配。**129 单测绿**。
+- A/B 记录：hz n=1500 → 爆头 92、杠花 42，两列不再为 0；吞吐 hz 20 局/s（jobs1）无回退。
 
 ### P3b 吃碰杠统一决策 + 杠时机 + 启 chi
 - 新增 `strategy/claim.py`（纯决策层：ClaimCtx/GangCtx + 纪律谓词 + legacy 旧口径 +
@@ -67,7 +82,7 @@
 - **A/B 结果**（同吃碰口径，仅弃牌不同）：`smart` vs 旧 `hz` 400 局 → smart 均分 +0.98
   （CI −0.15~2.11）vs hz −0.98（CI −1.59~−0.36），区间不重叠，弃牌升级显著有效。
 
-### 迭代 v3：smart3 + 引擎提速（2026-09-05，当前 116 测试绿）
+### 迭代 v3：smart3 + 引擎提速（2026-09-05）
 - 判胡/杠（线上 7 问题之 5）：
   - `hu.win_from_state` 改**结构性口径**（杠=1 面子、不再补虚拟白）→ 线上杠上花/补杠胡能判出（与 sim 一致）；
   - `claim.value_gang` 补杠加"抽掉第 4 张仍听才杠"判据，防补杠拆听（tests/test_iter_v3）。
@@ -86,17 +101,20 @@
 - 注意：A/B 中爆头=0、杠上花没影 → 疑 `sim.pending_baotou` 只认门清 13 张（见待办 D）。
 
 ## 待办
-- **D 爆头含副露 + 杠后不误清**：`sim/game.py` `pending_baotou` 改用 `win_any_draw(暗牌, 副露)`
-  （爆头不要求门清），杠后补摸重算不清 False；scoring 增 杠上花/爆头位。
-- **E 完整 EV 追番门**：`base.Policy.decide_hu` 钩子 + `strategy/ev.py`（追爆头×2/财飘×4/两白转形，
-  `HZ_NO_CHASE` 开关）+ scoring 财飘/杠上花/七对爆头番位（fan-calc 校准）。
+- **E 完整 EV 追番门**（脚手架已就位 2026-09-05：`base.Policy.decide_hu` 钩子 + `HuCtx` 默认
+  "hu"、`scoring` 飘位 `FanFactors.drift_coef=2`/`FanTally.drift`，139 单测绿）——
+  待平台财飘/飘口径条文确认后接：`strategy/ev.py` EV 追番（爆头×2/财飘×4/两白转形，
+  `HZ_NO_CHASE` 开关；smart3 默认开、smart/smartctl/hz 恒胡）+ sim/net 判胡点 pass-hu 接线
+  （弃白记飘+弃白触发抓打圈）。
+- chi 纪律收紧（2026-09-05，见 STRATEGY §4）：不推进向听的吃一律不吃（听牌态非爆头不吃）；
+  吃/碰能成爆头必收（绝张不作废）。139 单测绿。
 - **热启动/手牌记忆**：上一手最佳拆块+白角色缓存，邻近手增量重验（省每手全搜 + 减少相邻抖动）。
 - P4 续：MC rollout 提速 + 触发态 + 消融（默认关）。
 - P5 真服验收：`tokens_test.json`；待校准 chi 载荷(409)、杠上花/财飘 fan、自摸胡/fan detail 对拍。
 - P6 MC教师→BC→对手池（需 GPU/torch；依赖 P4 产数据）。
 
 ## 跑法速查（在 `ai/` 下，conda env `hzbot`）
-- 全量单测：`python -m unittest discover -s tests`（约 116 项）
+- 全量单测：`python -m unittest discover -s tests`（约 139 项）
 - 牌效回归：`python -m unittest tests.test_eval_hand tests.test_eval_wild`
 - A/B 评测：`python -m hzbot.eval.bench --n 1000 --seats smart3 smart smart hz --jobs 8`
 - 结算离线自检：`python -m tools.fan_calc_probe --offline`

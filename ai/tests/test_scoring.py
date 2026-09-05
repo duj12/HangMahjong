@@ -19,11 +19,14 @@ from hzbot.engine.scoring import (
 from hzbot.engine.tiles import parse
 
 
-def _tally(conc, melds=None, *, baotou=False, dealer=False, factors=None):
+def _tally(conc, melds=None, *, baotou=False, dealer=False, gang_win=False,
+           drift=0, factors=None):
     return compute_fan_tally(
         parse(conc),
         melds or [],
         seat_baotou=baotou,
+        seat_gang_win=gang_win,
+        seat_drift=drift,
         seat_is_dealer=dealer,
         factors=factors,
     )
@@ -151,6 +154,31 @@ class ComputeFanTallyTest(unittest.TestCase):
         )
         self.assertEqual(a.fan, b.fan)
         self.assertEqual(a.breakdown, b.breakdown)
+
+    def test_drift_multiplies_per_action(self):
+        # "飘"(判胡点弃胡打白追番) 计入动作链：每次 ×2（STRATEGY §0）
+        c = "1w2w3w4w5w6w7w8w9w1b2b3b1t1t"
+        t = _tally(c, drift=1)
+        self.assertEqual(t.drift, 1)
+        self.assertEqual(t.fan, 2)
+        self.assertEqual(t.breakdown, ["底1", "飘1×2"])
+        t2 = _tally(c, drift=2)
+        self.assertEqual(t2.fan, 4)
+        self.assertEqual(t2.breakdown, ["底1", "飘2×2"])
+
+    def test_drift_stacks_with_gang_and_baotou(self):
+        # 动作链连乘：一杠(×2) + 一飘(×2) + 爆头(×2) → 2×2×2=8
+        melds = [{"kind": "gang_an", "tiles": ["1w"] * 4}]
+        c = ["2w", "3w", "4w", "5t", "6t", "7t", "2b", "3b", "4b", "东", "东"]
+        t = _tally(c, melds, baotou=True, drift=1)
+        self.assertEqual(t.fan, 8)
+        self.assertEqual(t.breakdown, ["底1", "杠1×2", "飘1×2", "爆头×2"])
+
+    def test_drift_coef_configurable(self):
+        c = "1w2w3w4w5w6w7w8w9w1b2b3b1t1t"   # 平胡 → 底1
+        t = _tally(c, drift=1, factors=FanFactors(drift_coef=3))
+        self.assertEqual(t.fan, 3)
+        self.assertEqual(t.breakdown, ["底1", "飘1×3"])
 
     def test_factor_overrides_are_configurable(self):
         c = "1w1w2w2w3w3w4w4w5w5w6w6w7w7w"
