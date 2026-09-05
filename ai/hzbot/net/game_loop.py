@@ -370,11 +370,11 @@ class GamePlayer:
         if a == "chi":
             if not ctx.up_player:
                 return                          # 只有上家弃牌可吃（服务端同样强制）
-            run = sorted([tile] + list(act.get("consumes") or []),
-                         key=lambda c: parse([c])[0])
-            # NOTE: 服务端 chi 载荷格式无 log 佐证，镜像事件结构 {"tile":河牌,"data.tiles":顺子}；
-            # P5 真服对拍时校准。
-            action = {"action": "chi", "tile": tile, "data": {"tiles": run}}
+            consumes = list(act.get("consumes") or [])
+            # 服务端契约（portal.html §API）：action=chi 时顶层 "tiles" = 从手牌付出的两张；
+            # 河牌不必列出（由 tile 给出）；缺省不传由服务端取第一组可行顺子。
+            # （此前误把含河牌的整组顺子嵌在 data.tiles → 409 INVALID_ACTION。）
+            action = {"action": "chi", "tile": tile, "tiles": consumes}
         elif a == "gang_ming":
             action = {"action": "gang", "tile": tile}
         else:  # peng
