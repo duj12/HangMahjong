@@ -1,0 +1,143 @@
+"""E 追番门单测：strategy/ev.py EV 决策 + sim 判胡点 pass(弃胡切白=飘) 接线。
+
+- ev：无白/墙浅不追；切白后仍任意即胡(两白)且墙深 → 弃胡切白飘；
+  切白后退听(白是承载牌)不追；普通胡恒 hu。
+- sim：判胡点 decide_hu 返回 {"action":"pass","discard":"白"} → 不判胡、drift+1、
+  白入河（抓打圈）、走弃牌窗口继续本局；drift 随快照往返。
+"""
+from __future__ import annotations
+
+import random
+import unittest
+
+from hzbot.engine.scoring import FanFactors
+from hzbot.engine.tiles import BAI, ids2codes, parse
+from hzbot.sim import game as G
+from hzbot.sim.wall import TAIL_TILES, Wall
+from hzbot.strategy.ev import EvConfig, chase
+
+# 4 面子 + 2 白（= 白对成将）的门清 14 胡；切一张白剩 4 面子 + 1 白 = 爆头
+_WIN_2BAI = parse("1w2w3w4w5w6w7w8w9w1b2b3b白白")
+# 4 面子 + 1t白对（白是唯一将的一半）：切白即退听（白承载听）
+_WIN_BAI_ESSENTIAL = parse("1w2w3w4w5w6w7w8w9w1b2b3b1t白")
+_PLAIN = parse("1w2w3w4w5w6w7w8w9w1b2b3b1t1t")      # 无白
+_Z = (0,) * 34
+
+
+class EvChaseTest(unittest.TestCase):
+    def _c(self, hand, *, wall=60, tail=20, pending=True, ff=None, cfg=None):
+        return chase(hand, [], pending_baotou=pending, visible=_Z,
+                     wall_remaining=wall, tail=tail,
+                     factors=ff, cfg=cfg)
+
+    def test_plain_hu_no_white_hu(self):
+        self.assertIsNone(self._c(_PLAIN))
+
+    def test_shallow_wall_hu(self):
+        self.assertIsNone(self._c(_WIN_2BAI, wall=20, tail=18))   # wall-tail=2 < 10
+
+    def test_two_bai_baotou_deep_wall_passes_to_cut_white(self):
+        # 两白 + 墙深：切白后仍任意即胡 → 弃胡切白（飘×2×爆头×2 明显 > 现爆头×2）
+        r = self._c(_WIN_2BAI, wall=60, tail=20, pending=True)
+        self.assertEqual(r, {"action": "pass", "discard": BAI})
+
+    def test_white_essential_not_anywin_hu(self):
+        # 切白后只剩普通听（非任意即胡）→ 飘的前提不满足 → 不追，恒胡
+        self.assertIsNone(self._c(_WIN_BAI_ESSENTIAL, wall=60, tail=20, pending=False))
+
+    def test_conservative_cfg_can_force_hu(self):
+        # 更保守阈值（墙要更深、margin 更高）→ 不追
+        cfg = EvConfig(min_wall_after_tail=50, hu_margin=3.0, p_anywin=0.5)
+        self.assertIsNone(self._c(_WIN_2BAI, wall=60, tail=20, cfg=cfg))
+
+    def test_drift_coef_lowered_to_1_no_pass(self):
+        # fan-calc 若校准为"飘不额外翻"(coef=1) → 两白切白不跑赢现番 → hu
+        ff = FanFactors(drift_coef=1)
+        self.assertIsNone(self._c(_WIN_2BAI, wall=60, tail=20, pending=True, ff=ff))
+
+
+class _PassHuStub:
+    """判胡点恒弃胡切白（能胡时把手里白切掉=飘），用于驱动 sim 接线测试。"""
+
+    name = "passstub"
+    hu_on_win = True
+    gangs = False
+    claims = False
+
+    def decide(self, board):
+        return {"action": "discard", "tile": board.my_hand[-1]}
+
+    def decide_hu(self, ctx):
+        if BAI in ctx.conc14:
+            return {"action": "pass", "discard": BAI}
+        return "hu"
+
+
+def _codes(s: str) -> list[str]:
+    """牌码串（如 "1w2w3w白"）→ 牌码列表（seat.conc 用）。"""
+    return ids2codes(parse(s))
+
+
+class SimPassHuTest(unittest.TestCase):
+    def test_pass_hu_cuts_white_records_drift(self):
+        # 门清 13 = 4 面子 + 1 白（爆头听）；墙顶下一张 = 白 → 摸成 4面子+2白可胡。
+        # stub 判胡点弃胡切白 → 不判胡、drift+1、白入河、进弃牌窗口。
+        g = G._Game(random.Random(1), [_PassHuStub() for _ in range(4)], 0, 1, TAIL_TILES)
+        g.seats[0].conc = _codes("1w2w3w4w5w6w7w8w9w1b2b3b白")
+        # 固定墙序：末尾即下一张摸到的牌 = 白（再留足量余墙）
+        filler = [parse(["9w"])[0]] * 39
+        g.wall = Wall.from_tiles(filler + [BAI])
+        out = g._draw_and_check(0)
+        self.assertEqual(out, "claim")            # 弃胡切白 → 进弃牌窗口
+        s = g.seats[0]
+        self.assertEqual(s.drift, 1)
+        self.assertEqual(s.discards[-1], "白")
+        self.assertTrue(g.catch_active)           # 打白触发抓打圈
+        self.assertIn(s.conc.count("白"), (0, 1))  # 已把一张白打掉（原 2 → 剩 ≤1）
+
+    def test_normal_hu_still_wins_when_decide_hu_returns_hu(self):
+        # decide_hu 默认 hu（base/hz/smart）→ 判胡点照常判胡
+        from hzbot.strategy.hz import HzPolicy
+
+        g = G._Game(random.Random(1), [HzPolicy() for _ in range(4)], 0, 1, TAIL_TILES)
+        g.seats[0].conc = _codes("1w2w3w4w5w6w7w8w9w1b2b3b白")
+        g.wall = Wall.from_tiles([parse(["9w"])[0]] * 39 + [BAI])
+        out = g._draw_and_check(0)
+        self.assertEqual(out, ("win", 0))
+        self.assertEqual(g.seats[0].drift, 0)
+
+    def test_cut_white_not_anywin_no_drift(self):
+        # 白承载听：切白后只是普通听（非任意即胡）→ 引擎守卫：不记飘，白照打(仅弃胡)
+        g = G._Game(random.Random(1), [_PassHuStub() for _ in range(4)], 0, 1, TAIL_TILES)
+        g.seats[0].conc = _codes("1w2w3w4w5w6w7w8w9w1b2b3b1t")   # 4面子+孤 1t
+        g.wall = Wall.from_tiles([parse(["9w"])[0]] * 39 + [BAI])  # 下一张 = 白 → 可胡
+        out = g._draw_and_check(0)
+        self.assertEqual(out, "claim")
+        s = g.seats[0]
+        self.assertEqual(s.drift, 0)               # 切后非任意即胡 → 不记飘
+        self.assertEqual(s.discards[-1], "白")
+
+    def test_drift_in_snapshot_roundtrip(self):
+        g = G._Game(random.Random(1), [_PassHuStub() for _ in range(4)], 0, 1, TAIL_TILES)
+        g.seats[0].drift = 2
+        snap = g.snapshot()
+        self.assertEqual(snap.seats[0].drift, 2)
+        g2 = G._Game.from_snapshot(snap, [_PassHuStub() for _ in range(4)])
+        self.assertEqual(g2.seats[0].drift, 2)
+
+
+class Smart3DecideHuTest(unittest.TestCase):
+    def test_smart3_chase_decision_and_toggle(self):
+        from hzbot.strategy.base import HuCtx
+        from hzbot.strategy.smart import SmartV3Policy
+
+        p = SmartV3Policy()
+        ctx = HuCtx(conc14=tuple(_WIN_2BAI), melds=(), pending_baotou=True,
+                    visible=_Z, wall_remaining=60, tail=20)
+        self.assertEqual(p.decide_hu(ctx), {"action": "pass", "discard": BAI})
+        p.enable_chase = False
+        self.assertEqual(p.decide_hu(ctx), "hu")
+
+
+if __name__ == "__main__":
+    unittest.main()

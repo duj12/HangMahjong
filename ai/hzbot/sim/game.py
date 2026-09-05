@@ -26,6 +26,7 @@ from hzbot.engine.tiles import BAI, counts, ids2codes, parse
 from hzbot.sim.board_view import BoardView
 from hzbot.sim.wall import TAIL_TILES, Wall
 from hzbot.engine import scoring as _sc
+from hzbot.strategy.base import HuCtx
 from hzbot.strategy.claim import (
     chi_consumes,   # noqa: F401  从本模块 re-export（tests/test_sim 直接导入）
     legacy_claim,
@@ -66,6 +67,7 @@ class SeatSnap:
     discards: tuple                 # 牌码 str
     pending_baotou: bool
     gang_draw: bool = False         # 刚摸的那张是否杠后补摸（杠上花胡用）
+    drift: int = 0                  # 已"飘"次数（判胡点切白，×2^drift）
 
 
 @dataclass(frozen=True)
@@ -84,7 +86,8 @@ class GameSnapshot:
 
 
 class _Seat:
-    __slots__ = ("policy", "conc", "melds", "discards", "pending_baotou", "gang_draw")
+    __slots__ = ("policy", "conc", "melds", "discards", "pending_baotou",
+                 "gang_draw", "drift")
 
     def __init__(self, policy, hand_codes):
         self.policy = policy
@@ -93,6 +96,7 @@ class _Seat:
         self.discards: list[str] = [] # 出牌历史（P5 回放 / 绝张 / 视图用）
         self.pending_baotou = False   # 摸牌前为"摸任意即胡"爆头听则置位（含副露，杠后重算）
         self.gang_draw = False        # 本次刚摸的牌是否为杠后补摸（胡即杠上花）
+        self.drift = 0                # "飘"次数：判胡点(摸后可胡)选择切白而非胡 → +1
 
     @property
     def four_white(self) -> int:
@@ -325,8 +329,53 @@ class _Game:
 
     # ---- 回合推进（方法化，供整局 play_full 与中途续跑 play_after 复用）----
 
+    def _hu_ctx(self, seat_idx: int) -> HuCtx:
+        """构造判胡点上下文（14-3M 暗牌含刚摸那张）。"""
+        seat = self.seats[seat_idx]
+        return HuCtx(
+            conc14=tuple(parse(seat.conc)), melds=tuple(dict(m) for m in seat.melds),
+            pending_baotou=seat.pending_baotou, visible=tuple(self.pub),
+            wall_remaining=self.wall.remaining(), tail=self.tail)
+
+    def _ask_hu(self, seat_idx: int) -> str:
+        """摸后可胡：问策略要"hu"还是弃胡追番(pass)。返回 "win"|"action"|"discarded"。
+
+        - decide_hu → "hu" / 缺省 → "win"（提交胡）。
+        - {"action":"pass","discard":白} = 弃胡切白 → 记一次"飘"(drift+1)、打白进抓打圈，
+          返回 "discarded"（走弃牌窗口，本局继续）。
+        - {"action":"pass"}（无弃张）= 弃胡不改张 → "action"（进杠链/正常弃牌，等杠等）。
+        指南口径：摸牌后不强制自动胡，客户端自行判胡，可弃胡打牌（飘/杠链前提）。
+        """
+        seat = self.seats[seat_idx]
+        fn = getattr(seat.policy, "decide_hu", None)
+        if fn is None:
+            return "win"
+        try:
+            r = fn(self._hu_ctx(seat_idx))
+        except Exception:  # noqa: BLE001 策略异常兜底：按胡处理，不拖垮整局
+            return "win"
+        if r == "hu":
+            return "win"
+        if isinstance(r, dict) and r.get("action") == "pass":
+            code = r.get("discard")
+            if isinstance(code, int):
+                code = ids2codes([code])[0]
+            if isinstance(code, str) and code in seat.conc:
+                if code == BAI_CODE:
+                    # 飘的前提（用户口径）：切白后仍"摸任意即胡"(win_any_draw) 才记一次飘；
+                    # 否则切白下一张未必胡 = 白搭，只是普通打白，不记飘。
+                    after = list(seat.conc)
+                    after.remove(BAI_CODE)
+                    if win_any_draw(after, seat.melds):
+                        seat.drift += 1
+                self._discard(seat_idx, code)
+                return "discarded"
+            return "action"
+        return "win"
+
     def _draw_and_check(self, seat_idx: int):
-        """摸牌 → 爆头预筛 → 判胡。返回 "draw_end" | ("win", seat) | "action"。"""
+        """摸牌 → 爆头预筛 → 判胡（可弃胡飘/杠链）。返回 "draw_end" | ("win", seat) |
+        "action" | "claim"(已切白弃胡，进弃牌窗口)。"""
         seat = self.seats[seat_idx]
         if self.wall.remaining() <= self.tail:
             return "draw_end"
@@ -337,7 +386,12 @@ class _Game:
         seat.pending_baotou = (BAI_CODE in pre and win_any_draw(pre, seat.melds))
         seat.conc.append(self._draw_code())
         if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
-            return ("win", seat_idx)
+            d = self._ask_hu(seat_idx)
+            if d == "win":
+                return ("win", seat_idx)
+            if d == "discarded":
+                return "claim"
+            # d == "action"：弃胡未切张 → 正常杠链/弃牌
         return "action"
 
     def _finish_turn(self, seat_idx: int):
@@ -423,6 +477,12 @@ class _Game:
                 return out
             if out == "draw_end":
                 return "draw_end"
+            if out == "claim":
+                # 弃胡切白（飘）：已打白，直接进弃牌窗口（白不可碰吃 → 下家）
+                nxt = self._resolve_discard(seat)
+                if isinstance(nxt, tuple):
+                    return nxt
+                return nxt
             out = self._finish_turn(seat)
         if isinstance(out, tuple):
             return out
@@ -465,14 +525,17 @@ class _Game:
             seven = not wseat.melds and is_chiitoi_ids(parse(wseat.conc))
             baotou = wseat.pending_baotou
             gang_win = wseat.gang_draw
+            drift = wseat.drift
             tally = _sc.compute_fan_tally(parse(wseat.conc), wseat.melds,
                                           seat_baotou=baotou, seat_gang_win=gang_win,
+                                          seat_drift=drift,
                                           seat_is_dealer=(winner == dealer))
             delta = _sc.score_round(winner, dealer, base=1,
                                     fan_factors=_sc.FanFactors(), tally=tally)
             wdetail = {"seven": seven, "baotou": baotou, "gang_win": gang_win,
-                       "gangs": tally.gangs, "four_white": tally.four_white,
-                       "fan": tally.fan, "breakdown": tally.breakdown}
+                       "drift": drift, "gangs": tally.gangs,
+                       "four_white": tally.four_white, "fan": tally.fan,
+                       "breakdown": tally.breakdown}
         next_dealer = winner if winner is not None else dealer
         return RoundResult(winner=winner, dealer=dealer, next_dealer=next_dealer,
                            reason="tsumo" if winner is not None else "draw",
@@ -491,7 +554,7 @@ class _Game:
             seats=tuple(
                 SeatSnap(conc=tuple(s.conc), melds=tuple(dict(m) for m in s.melds),
                          discards=tuple(s.discards), pending_baotou=s.pending_baotou,
-                         gang_draw=s.gang_draw)
+                         gang_draw=s.gang_draw, drift=s.drift)
                 for s in self.seats))
 
     @classmethod
@@ -511,6 +574,7 @@ class _Game:
             seat.discards = list(ss.discards)
             seat.pending_baotou = ss.pending_baotou
             seat.gang_draw = ss.gang_draw
+            seat.drift = ss.drift
         return g
 
 

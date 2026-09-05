@@ -10,9 +10,14 @@
 - 补杠等窗口：已听才补杠，其余捏第 4 张（由 discard 侧 protected_tiles 保证不打）；
 - chi 保守：只上家、≤2 摊、明确推进才吃。
 
-接入：sim 与 net 引擎都经 decide/decide_claim/decide_gang 驱动。
+判胡（E）：smart3(SmartV3Policy) 走 decide_hu EV 追番门——摸牌后可胡时按
+strategy/ev.py 判断是否弃胡切白进入"财飘"（每飘 ×2）；smart/smartctl/hz 恒"能胡就胡"。
+
+接入：sim 与 net 引擎都经 decide/decide_hu/decide_claim/decide_gang 驱动。
 """
 from __future__ import annotations
+
+import os
 
 from hzbot.engine.eval_hand import shanten, tenpai_waits, ukeire, win_any_draw
 from hzbot.engine.tiles import BAI, counts, ids2codes, is_honor, parse, suit_of
@@ -82,10 +87,23 @@ class SmartPolicy(Policy):
 class SmartV3Policy(SmartPolicy):
     """迭代 v3（A/B 新版）：与 SmartPolicy 同副露/杠时机，但弃牌用 v3 ——
     去门控、非听态同向听按“存量加权有效进张”排序、_struct 计入邻牌存量。
+    E 追加：判胡点 EV 追番门（smart3 默认开，`HZ_NO_CHASE=1` 关闭，见 ev.py）。
     """
 
     name = "smart3"
     efficiency = "v3"
+    enable_chase = os.environ.get("HZ_NO_CHASE") != "1"
+
+    def decide_hu(self, ctx):
+        """判胡点：能胡但 ev 判"弃胡切白(财飘)明显跑赢现番" → pass 打白；否则恒胡。"""
+        if not getattr(self, "enable_chase", True):
+            return "hu"
+        from hzbot.strategy.ev import chase
+
+        r = chase(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
+                  visible=ctx.visible, wall_remaining=ctx.wall_remaining,
+                  tail=ctx.tail)
+        return r or "hu"
 
 
 class SmartPolicyControl(SmartPolicy):

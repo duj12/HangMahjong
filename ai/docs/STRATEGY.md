@@ -12,8 +12,11 @@
   **不要求门清**——含副露时同样可能（暗牌 = 面子+财神富余即任意摸即胡）。恰好 4 白不算爆头。
 - 抓打圈：打出财神后一圈，其余不能吃/碰/明杠（可暗杠与自摸胡）；出牌只能打刚摸的。
 - 牌底最后 10 墩不摸且禁杠；流局庄连庄。
-- 计分(待 fan-calc 校准)：总番 = 1 × 分支(平胡/七对) × 2^动作链(每杠/飘) ×(4白×2)×(爆头×2)；
+- 计分(待 fan-calc 校准)：总番 = 1 × 分支(平胡/七对) × 2^动作链(每杠/**飘**) ×(4白×2)×(爆头×2)；
   庄胡三家付×8、闲胡庄×8/闲×1。财飘/双财飘/杠上花/七对爆头番位见 §7(未校准，配置在 scoring.FanFactors)。
+- **财飘(飘)**：判胡点(摸牌后可胡)不强制自动胡，可弃胡切白进入财飘——每飘 = 本局再胡 ×2
+  (可连飘)；**飘的前提 = 切白后暗牌仍"摸任意即胡"**（否则打白下一张未必胡=白搭）。超时未响应
+  才由服务端自动胡兜底(net/P5)。sim 引擎记 `_Seat.drift`，smart3 走 decide_hu/ev.py 判断。
 
 ## 1. 牌效地基（engine/eval_hand.py）——正确性为要
 
@@ -31,7 +34,9 @@
 - sim `_can_win` 与 `hu.win_from_state` 已统一为**结构性口径**：杠=1 组面子，杠后补摸 concealed=14-3M，
   不再补"虚拟白"→ **杠上花/补杠胡能判出**。
 - 判胡时机：仅本座刚摸牌后（自摸制）；兜底 409 → 快照重同步回退出牌。
-- **能胡就胡是当前默认**；"择机弃胡/打白追番"的 EV 门（decide_hu 钩子）在 §7 待办。
+- 判胡不强制自动胡（指南口径）：摸牌后可 hu 也可弃胡——**smart3 走 decide_hu EV 追番门**
+  （能胡且"切白后仍任意即胡"、墙深 → 弃胡切白进财飘，`drift`×2/飘）；smart/smartctl/hz
+  保持"能胡就胡"（decide_hu 默认 hu）。net 侧接线在 P5 真服（超时服务端自动胡兜底）。
 
 ## 3. 策略族与选择
 
@@ -79,21 +84,22 @@
 
 ## 6. 回归与跑法（conda env hzbot，`cd ai`）
 
-- 全量单测：`python -m unittest discover -s tests`（约 129 项）。
+- 全量单测：`python -m unittest discover -s tests`（约 149 项）。
 - 三方 A/B：`python -m hzbot.eval.bench --n 1000 --seats smart3 smart smart hz --jobs 8`。
 - 结算离线自检：`python -m tools.fan_calc_probe --offline`。
 - 真服测试房：`tokens_test.json`（已 gitignore）；`selfplay --tokens tokens_test.json --policies 青龙=smart3 ...`。
 
-## 7. 已知缺口 / 待办（→ 新会话：E 追番门 / P5 真服）
+## 7. 已知缺口 / 待办（→ 新会话：P5 真服 / 热启动）
 
-- **D（已完成 2026-09-05，129 单测绿）**：爆头含副露（`pending_baotou`= `win_any_draw(暗牌,副露)`）
+- **D（已完成 2026-09-05）**：爆头含副露（`pending_baotou`= `win_any_draw(暗牌,副露)`）
   + 杠后补摸重算（杠上花×爆头叠加，`gang_draw` 随快照往返）+ scoring 杠上花位
-  （`FanFactors.gang_win_coef`，默认 ×1 仅记账待校准）。详见 PROGRESS"待办 D"。
-- **E 完整 EV 追番门**：`base.Policy.decide_hu` 钩子（允许"可胡不胡/打白追番"）+ `strategy/ev.py`
-  （fan_now vs 追 爆头×2/财飘×4/两白转形 的 EV，保守阈值，`HZ_NO_CHASE` 开关）+ scoring 财飘/双财飘/
-  七对爆头 番位（杠上花位已就绪；fan-calc 校准）。
+  （`FanFactors.gang_win_coef`，默认 ×1 仅记账待校准）。详见 PROGRESS。
+- **E（已完成 sim 侧 2026-09-05，149 单测绿）**：判胡点 EV 追番门——指南口径"摸牌后可胡
+  不强制自动胡，可弃胡切白进入财飘"；smart3 走 `decide_hu`→`strategy/ev.py`，仅当**切白后仍
+  任意即胡**(飘的前提)且墙深才弃胡切白，`drift`×2/飘（`FanFactors.drift_coef`，可连飘）。
+  详见 PROGRESS"E 追番门"。**net 侧 decide_hu 接线留 P5 真服**（超时服务端自动胡兜底）。
 - **热启动/手牌记忆**：上一手最佳拆块+白角色缓存，邻近手只增量重验，减少"每手全搜"与相邻回合抖动。
-- P4 蒙特卡罗提速/消融、P5 真服验收（chi 载荷、杠上花/财飘 fan）、P6 RL（GPU）。
+- P4 蒙特卡罗提速/消融、P5 真服验收（net decide_hu 接线、chi 载荷、杠上花/财飘 fan 对拍）、P6 RL（GPU）。
 
 > 参考库：/Users/mac/Code/mahjong-refs/（非 git 仓库）——MahjongRepository(已 vendored 向听)、
 > white0dew(majiang, 进张/癞子思路)、esrrhs(majiang_algorithm, 判胡/听牌)、CommitHu(Hangzhou-Mahjong-AI,
