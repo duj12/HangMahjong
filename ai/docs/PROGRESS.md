@@ -3,7 +3,26 @@
 > 更新：2026-09-05。目标：先补基础牌效 → 蒙特卡罗 → 多 AI 对战 RL（开发计划见
 > `/Users/mac/.claude/plans/immutable-snuggling-seahorse.md`）。
 
-## 已完成里程碑（均有单测，`hzbot` conda 环境全绿；当前 149 项）
+## 已完成里程碑（均有单测；`hzbot` 环境 161 项全绿 + 2 项模型测试需 `hzbot-mortal` env）
+
+### smart4 · mortal 弃牌顾问（2026-09-06，离线 A/B 初评）
+- 目标：立直 mortal 模型作「同向听池内弃牌顾问」接入 → 新策略 **smart4**（v4 网）/ **smart4p**
+  （policy/mortal.pth 网）。规则层（胡/杠/副露/财神/财飘 EV）原样；只替换 smart3 非听态同向听
+  final pick 的 `(_eff_total,_struct_score)` tie-break（`smart.py` `_pick_discard_v4`）。
+- 新包 `hzbot/mortal/`：`const`（HZ↔mjai 牌重映射，中/白换轴）、`subst`（财神→最优替身具体化）、
+  `encode`（自视角 mjai 事件合成）、`model/engine/adviser`（网络/加载/顾问）、`worker`（长驻子进程
+  推理，隔离 libriichi Rust panic）。运行 env `hzbot-mortal`（py3.12 clone + torch/numpy/
+  riichi-0.1.1 cp312-arm64 wheel）。sim `_Game` 录 trace（只增不改规则路径），needs_trace 策略的
+  view 挂 mjai_trace/initial。spike `tools/mortal_spike.py` 已过：两网加载、obs(1012,34)、池内含
+  top1、字牌映射（中→C/33、白→P/31、发→F/32）。
+- **离线 A/B（n=140，mortal 双臂 vs smart3，1 局/s）**：
+  `smart4 −0.11(CI −2.06~1.83)`、`smart4p −0.22(−1.40~0.96)`、`smart3 +0.17(−1.06~1.39)`。
+  **当前近似下 mortal 未跑赢 smart3**；CI 全宽、方向略负，样本不够下结论。
+- 门控：默认只咨询「全场尚无副露/杠」的干净局面（HZ_MORTAL_GATE=loose 放开）——libriichi 0.1.1
+  对该合成流在副露/杠态偶发 Rust panic（calc.rs:492），已用 worker 子进程隔离 + 死亡重启，对局不崩。
+- 单测：`tests/test_mortal_encode.py`（纯）+ `test_mortal_smart4.py`（smart4==smart3 回退等价 +
+  模型可选项）。149→161 全绿（hzbot env），2 模型项在 hzbot-mortal env 跑。
+
 
 ### E 追番门（判胡点弃胡切白=财飘）+ chi 纪律收紧（2026-09-05）
 - **chi 纪律收紧**（claim.py）：不推进向听的吃一律不吃——听牌态(0向听)非爆头不吃（去掉原
@@ -116,6 +135,9 @@
 - 注意：A/B 中爆头=0、杠上花没影 → 疑 `sim.pending_baotou` 只认门清 13 张（见待办 D）。
 
 ## 待办
+- **smart4 改进方向**：libriichi calc.rs:492 panic 根因（源码未本地，需对版本/对照）；只对
+  **无财神手** 单独评测（去掉替身噪声后 mortal 牌效是否上风）；更大 n（≥600）再下结论；
+  副露/杠态若 panic 解决可放开 gate；真服 net 接线仍留后续。
 - **热启动/手牌记忆**：上一手最佳拆块+白角色缓存，邻近手增量重验（省每手全搜 + 减少相邻抖动）。
 - P4 续：MC rollout 提速 + 触发态 + 消融（默认关）。
 - P5 真服验收：`tokens_test.json`；**net 侧 decide_hu 接线**（可胡时客户端自行判胡/切白，超时
@@ -126,6 +148,9 @@
 - 全量单测：`python -m unittest discover -s tests`（约 149 项）
 - 牌效回归：`python -m unittest tests.test_eval_hand tests.test_eval_wild`
 - A/B 评测：`python -m hzbot.eval.bench --n 1000 --seats smart3 smart smart hz --jobs 8`
+- mortal A/B（`hzbot-mortal` env）：`python -m hzbot.eval.bench --n 600 --seats smart4 smart3 smart3 smart3 --jobs 1`
+- mortal 分歧研究：`python -m hzbot.mortal.probe --n 20 --variant v4`
+- mortal spike：`python -m tools.mortal_spike --model both`
 - 结算离线自检：`python -m tools.fan_calc_probe --offline`
 
 ## 参考库（放 `/Users/mac/Code/mahjong-refs/`，非仓库内）

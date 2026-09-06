@@ -66,11 +66,16 @@ class SmartPolicy(Policy):
         melds = list(board.my_melds)
         pub = _pub_counts(board)
         hold = protected_tiles(hand, melds) if getattr(self, "hold_quad", True) else set()
-        fn = _pick_discard_v3 if getattr(self, "efficiency", "v2") == "v3" else _pick_discard_v2
-        t = fn(ids, melds, pub, hold)
+        eff = getattr(self, "efficiency", "v2")
+        fn = {"v2": _pick_discard_v2, "v3": _pick_discard_v3, "v4": _pick_discard_v4}[eff]
+        t = fn(ids, melds, pub, hold, ctx=self._mortal_pick(board))
         if t is None:
             return {"action": "discard", "tile": hand[-1]}
         return {"action": "discard", "tile": ids2codes([t])[0]}
+
+    def _mortal_pick(self, board):
+        """默认无 mortal 顾问；smart4 覆盖为返回 ``(pool_tiles) -> tile|None`` 回调或 None。"""
+        return None
 
     def decide_claim(self, ctx):
         """P3b 副露决策：value_claim（永不明杠 → 先碰；保守 chi）。enable_chi=False 不吃。"""
@@ -104,6 +109,69 @@ class SmartV3Policy(SmartPolicy):
                   visible=ctx.visible, wall_remaining=ctx.wall_remaining,
                   tail=ctx.tail)
         return r or "hu"
+
+
+def _mortal_pick_callback(board, variant: str):
+    """smart4 的 ctx 回调：从 sim view 的 trace 合成 mjai 事件 → mortal 顾问池内 top1。
+
+    任何缺失（无 trace / 模型不可用 / 事件合成或 replay 异常）→ 返回 None，调用方回退 v3。
+    门控（避免喂到 libriichi 易崩的复杂态）：默认只咨询“全场尚无任何 副露/杠（纯摸切牌流）”
+    的干净局面——那是立直 obs 最标准、弃牌效率顾问最适用的位置；其余状态回退 smart3。
+    设 HZ_MORTAL_GATE=loose 可放开（调试/观测用）。
+    """
+    trace = getattr(board, "mjai_trace", None)
+    initial = getattr(board, "mjai_initial", None)
+    if not trace or initial is None:
+        return None
+    from hzbot.mortal import available  # 惰性：纯 hzbot env 无 torch/riichi 也能 import
+
+    if not available():
+        return None
+    if os.environ.get("HZ_MORTAL_GATE", "strict") != "loose":
+        if any(r[0] in ("peng", "chi", "gang_an", "gang_bu", "gang_ming") for r in trace):
+            return None
+
+    def pick(pool_tiles):
+        try:
+            from hzbot.mortal import model_paths
+            from hzbot.mortal.adviser import MortalAdviser
+            from hzbot.mortal.encode import build_for_view
+
+            visible = _pub_counts(board)
+            events = build_for_view(
+                seat=board.seat, dealer=board.dealer, round_no=board.round_no,
+                initial_self=initial, records=list(trace), my_hand=board.my_hand,
+                my_melds=list(board.my_melds), visible=visible)
+            adv = MortalAdviser(model_path=model_paths()[variant], variant=variant)
+            top, _meta = adv.rank(events, seat=board.seat, pool=list(pool_tiles))
+            return top if top is not None and top in pool_tiles else None
+        except Exception:  # noqa: BLE001 顾问/合成异常一律回退 v3（不拖垮对局）
+            return None
+
+    return pick
+
+
+class SmartV4Policy(SmartV3Policy):
+    """smart4：继承 smart3（同副露/杠/判胡财飘 EV），非听态同向听弃牌交给 mortal 顾问。
+
+    仅在离线 bench（hzbot-mortal env，torch+riichi 已装）且有 trace 时咨询 v4 网；
+    无依赖/无 trace/出错 → 自动退化 == smart3（fallback 单测钉死）。真服 net 接线留后续。
+    """
+
+    name = "smart4"
+    efficiency = "v4"
+    needs_trace = True
+    variant = "v4"
+
+    def _mortal_pick(self, board):
+        return _mortal_pick_callback(board, self.variant)
+
+
+class SmartV4PolicyNet(SmartV4Policy):
+    """smart4p：同 smart4 但咨询 policy/model_policy/mortal.pth（AWR policy 小网）。"""
+
+    name = "smart4p"
+    variant = "policy"
 
 
 class SmartPolicyControl(SmartPolicy):
@@ -273,7 +341,7 @@ def _struct_score(ids, pub=None) -> int:
     return sc
 
 
-def _pick_discard_v3(ids, melds, pub, hold=None):
+def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None):
     """(v3) 新版弃牌：去门控 + 存量化进张排序 + 存量邻改良。
 
     return 要打出的牌 id（含刚摸的 14-3M 张手牌）。永不出财神。
@@ -318,6 +386,58 @@ def _pick_discard_v3(ids, melds, pub, hold=None):
                                      _struct_score(kv[1], pub)))[0]
 
 
+def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None):
+    """(v4/smart4) v3 骨架 + 非听态同向听池内由 mortal 顾问选牌。
+
+    与 v3 唯一分歧点：非听态 final pick 先问 ``ctx(pool_tiles)``（mortal 在同向听池内取 argmax）；
+    ctx 不可用/抛错/返回不在池 → 回退 v3 的 ``(_eff_total, _struct_score)``。
+    tenpai(best==0) 分支（爆头/任意胡、_wait_quality）与 v3 逐字一致，默认不喂 mortal
+    （mortal 无财神/爆头语义，且那本来就是 v3 自身校验过的快捷分支）。
+    """
+    m = len(melds)
+    held = set(hold or ())
+    cands = [t for t in sorted(set(ids)) if t != BAI and t not in held]
+    if not cands:                       # 只剩保护张/财神 → 解除保护兜底
+        cands = [t for t in sorted(set(ids)) if t != BAI]
+    if not cands:
+        return ids[-1] if ids else None
+    best = 1 << 30
+    keep = []
+    for t in cands:
+        after = ids[:]
+        after.remove(t)
+        if len(after) != 13 - 3 * m:
+            continue
+        s = shanten(after, melds).best
+        if s < best:
+            best, keep = s, [(t, after)]
+        elif s == best:
+            keep.append((t, after))
+    if not keep:
+        return cands[0]
+    # 爆头/任意胡听优先（同张数内取最早命中）——与 v3 一致
+    if best == 0:
+        for t, after in keep:
+            if win_any_draw(after, melds):
+                return t
+    if best == 0:
+        return max(keep, key=lambda kv: _wait_quality(kv[1], melds, pub))[0]
+    # 非听态同向听：优先问 mortal（同向听池内）；失败回退 v3 的精确进张排序
+    if len(keep) > 1 and ctx is not None:
+        pool_tiles = [t for t, _ in keep]
+        pick = ctx(pool_tiles)
+        if pick is not None and pick in pool_tiles:
+            for t, _ in keep:
+                if t == pick:
+                    return t
+    has_bai = any(BAI in kv[1] for kv in keep)
+    cap = 3 if has_bai else 8
+    pool = keep if len(keep) <= cap else sorted(
+        keep, key=lambda kv: _struct_score(kv[1], pub), reverse=True)[:cap]
+    return max(pool, key=lambda kv: (_eff_total(kv[1], melds, pub),
+                                     _struct_score(kv[1], pub)))[0]
+
+
 def _eff_total(ids13, melds, pub) -> float:
     """精确“存量加权有效张”（win+advance 权重和）＝ 严格最大进张口径。
 
@@ -352,7 +472,7 @@ def _struct_score_v2(ids) -> int:
     return sc
 
 
-def _pick_discard_v2(ids, melds, pub, hold=None):
+def _pick_discard_v2(ids, melds, pub, hold=None, ctx=None):
     """(v2/smart 基线) 旧版弃牌：向听最低 → 门控进张（候选≤6 且无财神）→ 结构分。
 
     保持与“提交版 smart”相同的门控行为，作为 A/B 基线。

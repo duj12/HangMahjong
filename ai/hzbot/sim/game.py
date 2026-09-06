@@ -142,6 +142,10 @@ class _Game:
             _Seat(pol, ids2codes(sorted([self.wall.draw() for _ in range(13)])))
             for pol in policies
         ]
+        # 逐事件记录（P4 弃牌顾问 / 自视角回放用）：只增不改，不影响规则路径。
+        self.initial13 = [list(s.conc) for s in self.seats]   # 各家起手 13 牌码
+        self.trace: list = []                                  # record 序列（见 hzbot.mortal.encode）
+        self._last_draw: dict = {}                             # 各座最近一次摸的牌码（摸切判定）
 
     # ---- 纪律 ----
     @property
@@ -227,11 +231,20 @@ class _Game:
         """从墙摸一张并转成牌码。"""
         return ids2codes([self.wall.draw()])[0]
 
+    def _draw(self, seat_idx: int) -> str:
+        """摸一张并记录 trace：返回牌码。"""
+        code = self._draw_code()
+        self._last_draw[seat_idx] = code
+        self.trace.append(("draw", seat_idx, parse([code])[0]))
+        return code
+
     def _discard(self, seat_idx: int, tile_code: str):
         """把 tile_code 从 seat 手牌移除、入河、更新公开计数与抓打圈。"""
         seat = self.seats[seat_idx]
         if tile_code not in seat.conc:
             tile_code = seat.conc[-1]
+        tsumogiri = (self._last_draw.get(seat_idx) == tile_code)
+        self.trace.append(("discard", seat_idx, parse([tile_code])[0], tsumogiri))
         seat.conc.remove(tile_code)
         seat.discards.append(tile_code)
         self.pub[parse([tile_code])[0]] += 1
@@ -245,6 +258,12 @@ class _Game:
     def _do_gang(self, seat_idx: int, code: str, kind: str, n: int):
         """从手牌移除 n 张同牌并上杠；补杠需把原 peng 升格为 gang。"""
         seat = self.seats[seat_idx]
+        if kind == "gang_an":
+            self.trace.append(("gang_an", seat_idx, parse([code])[0]))
+        elif kind == "gang_bu":
+            self.trace.append(("gang_bu", seat_idx, parse([code])[0]))
+        else:                                     # gang_ming：claim 窗口，target=刚才的出牌者
+            self.trace.append(("gang_ming", seat_idx, self.last_discarder, parse([code])[0]))
         if kind == "gang_bu":
             for i, md in enumerate(seat.melds):
                 if md.get("kind") == "peng" and (md.get("tiles") or [""])[0] == code:
@@ -259,31 +278,41 @@ class _Game:
                 seat.conc.remove(code)
         add = {"gang_an": 4, "gang_ming": 3, "gang_bu": 1}[kind]
         self.pub[parse([code])[0]] += add
+        self._last_draw[seat_idx] = None          # 杠后非“刚摸即打”语义，摸切由补摸重设
 
     def _apply_peng(self, seat_idx: int):
         """他人打出 last_discard、本座碰：取 2 张入副露。"""
         seat = self.seats[seat_idx]
         code = self.last_discard
+        self.trace.append(("peng", seat_idx, self.last_discarder, parse([code])[0]))
         seat.melds.append({"kind": "peng", "tiles": [code] * 3})
         for _ in range(2):
             seat.conc.remove(code)
         self.pub[parse([code])[0]] += 2   # 河牌已 +1，这里补 2
+        self._last_draw[seat_idx] = None  # 碰后出牌非“摸切”
 
     def _apply_chi(self, seat_idx: int, consumes: list[str]):
         """他人打出 last_discard、本座吃 consumes（付张 2 张）：入副露 + 亮付张。"""
         seat = self.seats[seat_idx]
         code = self.last_discard
+        self.trace.append(("chi", seat_idx, self.last_discarder, parse([code])[0],
+                           tuple(parse(consumes))))
         run = sorted([code] + list(consumes), key=lambda c: parse([c])[0])
         seat.melds.append({"kind": "chi", "tiles": run})
         for c in consumes:
             seat.conc.remove(c)
         for c in consumes:                      # 河牌已 +1，付张各补 1
             self.pub[parse([c])[0]] += 1
+        self._last_draw[seat_idx] = None        # 吃后出牌非“摸切”
 
     def _choose_discard(self, seat_idx: int) -> str:
         """出牌态：policy.decide 挑弃张（镜像 game_loop._plan_action 出牌段）。"""
         seat = self.seats[seat_idx]
-        act = seat.policy.decide(self._view(seat_idx, None))
+        view = self._view(seat_idx, None)
+        if getattr(seat.policy, "needs_trace", False):
+            view.mjai_trace = self.trace               # 到当前决策点的记录流
+            view.mjai_initial = self.initial13[seat_idx]   # 本座起手 13（编码用）
+        act = seat.policy.decide(view)
         if act and act.get("action") == "discard" and act.get("tile") in seat.conc:
             return act["tile"]
         return seat.conc[-1]
@@ -384,7 +413,7 @@ class _Game:
         # 爆头判定极贵（34 次判听）；无财神必不可能"任意摸即胡"，先按财神预筛。
         # win_any_draw 判"摸任意 34 种都胡"（含副露：爆头不要求门清，用户口径；杠后补摸同理）。
         seat.pending_baotou = (BAI_CODE in pre and win_any_draw(pre, seat.melds))
-        seat.conc.append(self._draw_code())
+        seat.conc.append(self._draw(seat_idx))
         if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
             d = self._ask_hu(seat_idx)
             if d == "win":
@@ -414,7 +443,7 @@ class _Game:
             seat.gang_draw = True
             seat.pending_baotou = (BAI_CODE in seat.conc
                                    and win_any_draw(seat.conc, seat.melds))
-            seat.conc.append(self._draw_code())
+            seat.conc.append(self._draw(seat_idx))
             if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
                 return ("win", seat_idx)
         # 出牌：抓打圈内只能打刚摸的
@@ -441,7 +470,7 @@ class _Game:
             seat.gang_draw = True
             seat.pending_baotou = (BAI_CODE in seat.conc
                                    and win_any_draw(seat.conc, seat.melds))
-            seat.conc.append(self._draw_code())
+            seat.conc.append(self._draw(claimer))
             if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
                 return ("win", claimer)
         elif a == "peng":
