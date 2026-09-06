@@ -37,8 +37,8 @@ def _build_policy(name: str) -> Policy:
     if name not in POLICIES:
         raise SystemExit(f"未知策略: {name}（可选 {list(POLICIES)}）")
     pol = POLICIES[name]()
-    # 线上真服 chi 载荷未对拍前，可用 HZ_NO_CHI=1 临时关掉 smart 的吃（避免每吃 409）。
-    if name == "smart" and os.environ.get("HZ_NO_CHI"):
+    # 线上真服 chi 载荷未对拍前，可用 HZ_NO_CHI=1 临时关掉 smart/smart3 的吃（避免每吃 409）。
+    if name in ("smart", "smart3") and os.environ.get("HZ_NO_CHI"):
         pol.enable_chi = False
     return pol
 
