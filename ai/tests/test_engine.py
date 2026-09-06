@@ -42,6 +42,13 @@ class HuTest(unittest.TestCase):
         self.assertTrue(win_ids(parse("1w1w1w2w3w4w6w7w8w5b5b5b中中")))
         self.assertFalse(win_ids(parse("1w1w1w2w3w4w6w7w8w5b5b5b中1b")))
 
+    def test_no_cross_suit_run_bridge(self):
+        # 回归（2026-09-06 真服 hu-409 / fan-calc mismatch 根因）：hu._finish 的顺子曾
+        # 跨花色吞牌——最小锚 8w 时把 9w+相邻花色 1b 当"顺子"，孤张 1b 被吞 → 假阳性胡。
+        # 两例穷举均 0 拆解、fan-calc 判非胡，必须判 False（j=0 与带白各一）。
+        self.assertFalse(win_ids(parse("8w9w1b4b5b6b6b7b8b8b7t8t9t白")))
+        self.assertFalse(win_ids(parse("8w9w1b4b5b6b6b7b8b8b8b7t8t9t")))
+
     def test_chiitoi_double_luxury(self):
         # 1w×4(2对) + 5 个对子 = 7 对（含 1 组四张 → 豪华）
         h = parse("1w1w1w1w2w2w3w3w4w4w5w5w6w6w")

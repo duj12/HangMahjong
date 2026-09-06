@@ -49,8 +49,9 @@ def _finish(c: list[int], jokers: int, need_sets: int, need_pair: int) -> bool:
             rem = c[:]; rem[i] -= take
             if _try(rem, used, 1, 0):
                 return True
-    # 3) 顺子（仅 万/筒/条）
-    if need_sets and suit_of(i) is not None:
+    # 3) 顺子（仅 万/筒/条，且须在同一花色块内——锚 i 的 i+2 不能跨到下一花色，
+    #    否则会把 e.g. 9w 当 8w 的 i+2 去吞相邻花色的 1b，误拼出假顺子导致假阳性胡）
+    if need_sets and suit_of(i) is not None and i % 9 <= 6:
         need = [0, 1, 2]
         used = 0
         rem = c[:]
