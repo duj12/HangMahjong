@@ -456,6 +456,26 @@ class GamePlayer:
                 return                          # 窗口已关/已推进（含被碰走）→ 放弃
             await asyncio.sleep(0.05)
 
+    async def _hu_verify(self):
+        """提交 hu 前的权威复核：拉全量快照对齐手牌，确认"轮到我可自摸胡"且权威手成胡。
+
+        返回：hu 动作 dict | "not_win"(我可胡时刻但权威手非胡) | "no_moment"(非我可胡时刻)。
+        目的：杜绝本地事件漂移导致的假胡提交（真服 409→漏胡）；若复核后仍被拒则属判胡口径差。
+        """
+        try:
+            b = await self._full_snapshot()
+        except Exception:  # noqa: BLE001 —— 拉不到快照不冒险提交
+            return "no_moment"
+        self._sync(b)
+        if not (b.phase == "draw" and b.turn == self.seat and b.drawn_tile):
+            return "no_moment"
+        hand = list(b.my_hand or [])
+        if b.drawn_tile not in hand:
+            return "no_moment"
+        if not win_from_state(parse(hand), b.my_melds or []):
+            return "not_win"
+        return {"action": "hu", "tile": b.drawn_tile}
+
     # ---- 决策 ----
     async def _decide(self, turn: _Turn, _retried: bool = False, _force_discard: bool = False):
         if not hasattr(turn, "pub_counts"):
@@ -463,6 +483,19 @@ class GamePlayer:
         action = self._plan_action(turn, _force_discard)
         if action is None:
             return
+        if action["action"] == "hu":
+            verified = await self._hu_verify()
+            if isinstance(verified, dict):
+                action = verified                  # 权威手确认成胡 → 提交
+            elif verified == "not_win":
+                log.info("[%s] %s 本地判胡但权威手非胡 → 按权威手正常决策",
+                         self.cfg.role, self.gid)
+                catch = bool((getattr(turn, "catch_play", False)))
+                await self._decide(_Turn(list(self.hand), self.last_drawn, catch,
+                                         self.melds), _retried=True)
+                return
+            else:
+                return                             # 非我可胡时刻：等权威事件
         if await self._submit(action):
             return
         if _retried:
