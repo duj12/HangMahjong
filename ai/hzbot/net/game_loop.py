@@ -394,67 +394,68 @@ class GamePlayer:
             self._needs_resync = True  # 碰被拒 → 本地手牌可能漂移，安排重同步
 
     async def _try_chi_in_window(self, action: dict, key):
-        """轮询权威快照，等服务端进入 response_chi 且本座有响应权再提交吃。
+        """吃：先立刻提交一次（无碰窗口时吃窗口即时开→当场成功），失败再等窗重试。
 
-        **吃只吃上家**：response_chi 里本座在 responding_seats（服务端才开给上家）才提交。
-        提交前用刚拉的权威快照 _sync 对齐本地手牌，并从权威手牌重算可吃组合——
-        不再拿可能已漂移的本地手牌硬提交（否则服务端按真手牌判 409）。
-        中途被碰走/窗口推进即放弃（不产生 409）。
+        - 服务端碰(1s)→吃(1s)窗口固定走满；无碰候选时吃窗口≈立刻开，立刻提交最能命中。
+        - 若碰窗口存在：本座(上家)也常在 response_peng 的 responding → 先显式 pass，
+          到 response_chi 再提交吃（静默会被自动 pass 记"已响应"→吃变重复提交 409）。
+        - 吃窗口内失败就再试几次（每次都从权威快照对齐手牌/重算组合，杜绝漂移硬提交）。
         """
         import asyncio
         import time
         from hzbot.strategy.claim import chi_consumes
 
         tile = action.get("tile", "")
-        deadline = time.monotonic() + 1.6
-        n_poll = 0
+
+        def _payload(hand):
+            want = [c for c in (action.get("tiles") or []) if c in hand]
+            if len(want) != 2:
+                opts = chi_consumes(tile, hand)
+                want = list(opts[0]) if opts else []
+            return want, {"action": "chi", "tile": tile, "tiles": want} if len(want) == 2 \
+                else None
+
+        deadline = time.monotonic() + 2.4
         peng_passed = False
-        seen_peng = False
+
+        # 第 0 拍：立刻试一次（很多场景吃窗口即时开）
+        ok = await self._submit({"action": "chi", "tile": tile,
+                                 "tiles": action.get("tiles") or []})
+        if ok:
+            log.info("[%s] %s claim chi(立即) %s", self.cfg.role, self.gid, tile)
+            return
+        if time.monotonic() >= deadline:
+            return
+
         while time.monotonic() < deadline:
-            n_poll += 1
             try:
                 b = await self._full_snapshot()
-            except Exception:  # noqa: BLE001 —— 拉快照失败按放弃处理
+            except Exception:  # noqa: BLE001
                 return
             phase = getattr(b, "phase", None)
             resp = list(getattr(b, "responding_seats", None) or [])
             if phase == "response_peng":
                 if self.seat in resp and not peng_passed:
                     peng_passed = True
-                    log.info("[%s] %s chi-wait: 碰窗口我属 responding=%s，先显式 pass（不吃碰，等吃窗口）",
-                             self.cfg.role, self.gid, resp)
                     await self._submit({"action": "pass", "tile": ""})
-                if not seen_peng:
-                    seen_peng = True
-                    log.info("[%s] %s chi-wait peng phase seat=%s responding=%s tile=%s (want chi)",
-                             self.cfg.role, self.gid, self.seat, resp, tile)
+                await asyncio.sleep(0.05)
+                continue
             if phase == "response_chi" and self.seat in resp:
-                self._sync(b)                       # 对齐权威手牌，杜绝漂移手牌提交
-                hand = list(b.my_hand or [])
-                want = [c for c in (action.get("tiles") or []) if c in hand]
-                if len(want) != 2:                  # 策略选的付张对不上权威手牌 → 重算
-                    opts = chi_consumes(tile, hand)
-                    if not opts:
-                        log.info("[%s] %s chi-skip 权威手吃不成 tile=%s hand=%s",
-                                 self.cfg.role, self.gid, tile, "".join(hand))
-                        return                      # 权威手牌吃不成 → 放弃（不 409）
-                    want = list(opts[0])
-                payload = {"action": "chi", "tile": tile, "tiles": want}
-                log.info("[%s] %s chi-attempt seat=%s responding=%s tile=%s want=%s"
-                         " hand=%s melds=%d phase=%s polls=%d",
-                         self.cfg.role, self.gid, self.seat, resp,
-                         tile, want, "".join(hand), len(self.melds), phase, n_poll)
-                ok = await self._submit(payload)
-                if ok:
-                    log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
-                else:
-                    self._needs_resync = True
+                self._sync(b)
+                want, payload = _payload(list(b.my_hand or []))
+                if payload is None:
+                    return
+                # 窗口内小重试：409 多为贴边界，隔 0.06s 再试，命中即走
+                for _ in range(3):
+                    ok = await self._submit(payload)
+                    if ok:
+                        log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
+                        return
+                    await asyncio.sleep(0.06)
+                self._needs_resync = True
                 return
-            if phase not in ("response_peng", "response_chi"):
-                log.info("[%s] %s chi-giveup phase=%s seat=%s responding=%s tile=%s polls=%d",
-                         self.cfg.role, self.gid, phase, self.seat, resp, tile, n_poll)
-                return                          # 窗口已关/已推进（含被碰走）→ 放弃
-            await asyncio.sleep(0.05)
+            # 非窗口（已 draw / 被碰走）→ 放弃
+            return
 
     async def _hu_verify(self):
         """提交 hu 前的权威复核：拉全量快照对齐手牌，确认"轮到我可自摸胡"且权威手成胡。
