@@ -49,20 +49,25 @@ def _finish(c: list[int], jokers: int, need_sets: int, need_pair: int) -> bool:
             rem = c[:]; rem[i] -= take
             if _try(rem, used, 1, 0):
                 return True
-    # 3) 顺子（仅 万/筒/条，且须在同一花色块内——锚 i 的 i+2 不能跨到下一花色，
-    #    否则会把 e.g. 9w 当 8w 的 i+2 去吞相邻花色的 1b，误拼出假顺子导致假阳性胡）
-    if need_sets and suit_of(i) is not None and i % 9 <= 6:
-        need = [0, 1, 2]
-        used = 0
-        rem = c[:]
-        for d in need:
-            j = i + d
-            if rem[j] > 0:
-                rem[j] -= 1
-            else:
-                used += 1
-        if used <= jokers and _try(rem, used, 1, 0):
-            return True
+    # 3) 顺子（仅 万/筒/条，且须在同一花色块内——窗口不能跨到下一花色，
+    #    否则会把 e.g. 9w 当 8w 的 i+2 去吞相邻花色的 1b，误拼出假顺子导致假阳性胡）。
+    #    锚点 i 是当前最小真牌；真牌也可充当顺子的 高/中/低 张——当它是 中/高 张时，
+    #    低位缺的牌由白补（例如真 8w9w + 白=7w 成 789w）。旧版只试"从 i 起顺"，漏掉
+    #    "白补低位顺子" 的所有胡/听（假阴性）。逐窗口穷举 i 在窗口内的位置即可。
+    if need_sets and suit_of(i) is not None:
+        lo, hi = (i // 9) * 9, (i // 9) * 9 + 8
+        # 窗口起点 s 取 [i-2 .. i]，保证窗口含锚点 i 且不越花色/越界
+        for s in range(max(lo, i - 2), min(hi - 2, i) + 1):
+            used = 0
+            rem = c[:]
+            for d in range(3):
+                p = s + d
+                if rem[p] > 0:
+                    rem[p] -= 1
+                else:
+                    used += 1
+            if used <= jokers and _try(rem, used, 1, 0):
+                return True
     return False
 
 
