@@ -18,10 +18,27 @@
 - **离线 A/B（n=140，mortal 双臂 vs smart3，1 局/s）**：
   `smart4 −0.11(CI −2.06~1.83)`、`smart4p −0.22(−1.40~0.96)`、`smart3 +0.17(−1.06~1.39)`。
   **当前近似下 mortal 未跑赢 smart3**；CI 全宽、方向略负，样本不够下结论。
+- **四方 A/B（n=400，2026-09-06 更晚，含 hu 假阳修复 1de9e57）**：
+  `smart4 +0.81(−0.59~2.21)` > `smart +0.58(−0.77~1.93)` > `smart3 −0.39(−1.20~0.42)` > `hz −0.99(−1.77~−0.22)`。
+  hz 明确垫底；smart4/smart/smart3 之间 CI 重叠，点估计随样本翻动（上把 n=140 smart3 反超）——
+  **家族内差距需 n≥1000 或换判别指标才能定论**（8 次 libriichi panic 已由 worker 隔离不影响结果）。
 - 门控：默认只咨询「全场尚无副露/杠」的干净局面（HZ_MORTAL_GATE=loose 放开）——libriichi 0.1.1
   对该合成流在副露/杠态偶发 Rust panic（calc.rs:492），已用 worker 子进程隔离 + 死亡重启，对局不崩。
 - 单测：`tests/test_mortal_encode.py`（纯）+ `test_mortal_smart4.py`（smart4==smart3 回退等价 +
   模型可选项）。149→161 全绿（hzbot env），2 模型项在 hzbot-mortal env 跑。
+
+### smart4 · net(真服) 接线 + 胡/吃判定核查（2026-09-06，live 待续）
+- **net 已能真正用 mortal**：`GamePlayer` 录自视角记录流（局初 13 张且无中途重同步才启用，
+  中途快照/409 → 降级 smart3），`_decide` 给 needs_trace 策略挂 mjai_trace/initial/dealer；
+  `main.POLICIES` 惰性注册 smart4/smart4p。真服验证：1 局内 smart4 rank 13 次、0 panic、
+  正常出/碰/胡。
+- **真服胡 bug（已修，未提交）**：服务器快照 `melds` 是**按座序 list**，`Board` 只解析 dict
+  → `my_melds` 恒 []：副露后 `_hu_verify` 误判"权威手非胡"→ 副露后自摸胡全漏。
+  修 = `state.Board` list/dict 双形态解析。真服 hu 提交服务器回 `{'ok':True}` 且能真正收分
+  （diag 桌 +70），但仍有**引擎假阳**：ok:True 但服务器不结束本局（引擎认胡/服务器不认）——
+  下一步：给 hu 提交记手牌/melds，收集这些手离线 diff。
+- 吃(chi)：真服 409 INVALID_ACTION 仍频（~55% 命中，架构性；无新逻辑回归；recorder 只增不改）。
+- 单测 164 绿。
 
 
 ### E 追番门（判胡点弃胡切白=财飘）+ chi 纪律收紧（2026-09-05）

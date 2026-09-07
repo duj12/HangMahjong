@@ -23,14 +23,26 @@ class Board:
         self.god: dict = self.raw.get("god") or {}
 
     # ---- 我的信息 ----
+    def _melds_raw(self):
+        """服务端副露为按座序 list（[[seat0]…[seat3]]）；兼容旧 dict{seat:list}。"""
+        m = self.raw.get("melds")
+        if isinstance(m, list):
+            return m
+        if isinstance(m, dict):
+            return m
+        return []
+
     @property
     def my_hand(self) -> list[str]:
         return list(self.raw.get("my_hand") or [])
 
     @property
     def my_melds(self) -> list[dict]:
-        """我的副露：{kind: chi|peng|gang, tiles:[...]}（kind 未知时含 data.kind 细分）。"""
-        return list((self.raw.get("melds") or {}).get(self.seat, []) if isinstance(self.raw.get("melds"), dict) else [])
+        """我的副露：{kind: chi|peng|gang, tiles:[...]}。服务端 list/dict 两种形态都解析。"""
+        m = self._melds_raw()
+        if isinstance(m, list):
+            return list(m[self.seat]) if 0 <= self.seat < len(m) else []
+        return list(m.get(self.seat, []))
 
     @property
     def baotou(self) -> bool:
@@ -46,10 +58,10 @@ class Board:
 
     # ---- 公开信息 ----
     def melds_of(self, seat: int) -> list[dict]:
-        m = self.raw.get("melds")
-        if isinstance(m, dict):
-            return list(m.get(seat, []))
-        return []
+        m = self._melds_raw()
+        if isinstance(m, list):
+            return list(m[seat]) if 0 <= seat < len(m) else []
+        return list(m.get(seat, []))
 
     def discards_of(self, seat: int) -> list[str]:
         d = self.raw.get("discards")

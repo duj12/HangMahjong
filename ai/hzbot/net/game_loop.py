@@ -20,6 +20,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import sys
 from collections import Counter
 
 from hzbot.engine.hu import win_from_state
@@ -84,6 +86,14 @@ class GamePlayer:
         self._needs_resync = False   # 碰/动作被 409 → 下一轮前快照重同步本地手牌
         self._pub: Counter = Counter()   # 已亮出的牌（各家打出+副露），用于“绝张”判断
         self.end_scores: list[int] | None = None
+        # ---- smart4(mortal) net 自视角记录流（只增不改；拿不准就降级 smart3）----
+        self._tr: list = []              # record 序列（见 hzbot.mortal.encode）
+        self._tr_ok = False              # 本轮能否安全重构（局初干净同步且无中途重同步）
+        self._dealer = -1                # 本局庄位（Board.dealer）
+        self._initial13: list[str] = []  # 本座局初 13 张（13 张时才能重构；14 张的庄不重构）
+        self._last_disc_actor = -1       # 最近一次 tile_discarded 的出牌者（副露 target 用）
+        self._last_disc_tile = ""
+        self._last_self_draw: str | None = None   # 本座最近一次摸的牌（摸切判定）
 
     # ---- 基础 ----
     async def _poll(self, seq: int):
@@ -151,8 +161,32 @@ class GamePlayer:
             self.catch_discarder = -1
             self._claimed.clear()
             self._pub.clear()
-            log.debug("[%s] %s 第 %s 局，暗 %d 副露 %d",
-                      self.cfg.role, self.gid, board.round_no, len(self.hand), len(self.melds))
+            # 局初干净快照才启用 mortal 记录流：无副露且暗牌 13 张（庄家 14 张的“首摸”不在事件
+            # 流里，无法自洽重构 → 不启用，该局 smart4 自动 = smart3）。
+            self._dealer = board.dealer if board.dealer >= 0 else self.seat
+            self._last_disc_actor = -1
+            self._last_disc_tile = ""
+            self._last_self_draw = None
+            if not (board.my_melds or []) and len(self.hand) == 13:
+                self._initial13 = list(self.hand)
+                self._tr = []
+                self._tr_ok = True
+            else:
+                self._initial13 = []
+                self._tr = []
+                self._tr_ok = False
+            log.debug("[%s] %s 第 %s 局，暗 %d 副露 %d (mortal_trace_ok=%s)",
+                      self.cfg.role, self.gid, board.round_no, len(self.hand),
+                      len(self.melds), self._tr_ok)
+            if os.environ.get("HZ_MORTAL_DEBUG"):
+                sys.stderr.write(
+                    f"[mortal-net] {self.cfg.role} {self.gid} r{board.round_no} "
+                    f"new_round dealer={self._dealer} hand={len(self.hand)} "
+                    f"melds={len(self.melds)} tr_ok={self._tr_ok}\n")
+                sys.stderr.flush()
+        else:
+            # 中途任何快照重同步（409/chi 窗口对齐）→ 事件流可能已与权威漂移 → 本局不再咨询 mortal
+            self._tr_ok = False
         return new_round
 
     def _is_dealer_turn(self, board: Board) -> bool:
@@ -165,6 +199,42 @@ class GamePlayer:
             self.hand.remove(tile)
         except ValueError:
             pass
+
+    # ---- smart4(mortal) 自视角记录 ----
+    def _rec_draw_self(self, tile: str):
+        if self._tr_ok:
+            self._tr.append(("draw", self.seat, parse([tile])[0]))
+
+    def _rec_discard(self, seat: int, tile: str, tsumogiri: bool):
+        if self._tr_ok:
+            self._tr.append(("discard", seat, parse([tile])[0], bool(tsumogiri)))
+
+    def _rec_meld_ev(self, ev):
+        """把副露广播（自己/他家）录进记录流；target=最近一张同牌出牌者。"""
+        if not self._tr_ok:
+            return
+        seat = ev.get("seat", -1)
+        etype, tile = ev.get("type"), ev.get("tile")
+        data = ev.get("data") or {}
+        if not tile:
+            return
+        if etype == "peng":
+            self._tr.append(("peng", seat, self._last_disc_actor, parse([tile])[0]))
+        elif etype == "chi":
+            consumed = [x for x in (data.get("tiles") or []) if x != tile]
+            self._tr.append(("chi", seat, self._last_disc_actor, parse([tile])[0],
+                             tuple(parse(consumed))))
+        elif etype == "gang":
+            kind = data.get("kind", "ming")
+            tid = parse([tile])[0]
+            if kind == "an":
+                self._tr.append(("gang_an", seat, tid))
+            elif kind == "bu":
+                self._tr.append(("gang_bu", seat, tid))
+            else:  # ming
+                self._tr.append(("gang_ming", seat, self._last_disc_actor, tid))
+        if seat == self.seat:
+            self._last_self_draw = None      # 副露后出牌非“摸切”
 
     async def _apply_events(self, evs):
         self._pending_draw = False
@@ -193,10 +263,16 @@ class GamePlayer:
                 if seat == self.seat and tile:
                     self.hand.append(tile)
                     self.last_drawn = tile
+                    self._last_self_draw = tile
                     self._pending_draw = True
+                    self._rec_draw_self(tile)
             elif etype == "tile_discarded":
                 if tile:
                     self._pub[tile] += 1  # 这张已亮出
+                tsumogiri = (seat == self.seat and tile and tile == self._last_self_draw)
+                self._rec_discard(seat, tile, tsumogiri)
+                self._last_disc_actor = seat
+                self._last_disc_tile = tile or ""
                 if tile == _BAI_CODE:
                     self.catch_discarder = seat
                 elif self.catch_discarder == seat:
@@ -206,10 +282,12 @@ class GamePlayer:
                         self._remove_one(tile)
                     self._pending_draw = False
                     self._need_discard = False
+                    self._last_self_draw = None
                 else:
                     # 他人出牌：考虑吃/碰/明杠
                     await self._try_claim(ev)
             elif etype in ("chi", "peng", "gang"):
+                self._rec_meld_ev(ev)
                 self._reveal_meld(ev)   # 各家副露都会亮牌（影响绝张判断）
                 if seat == self.seat:
                     self._book_meld(ev)
@@ -376,9 +454,13 @@ class GamePlayer:
             action = {"action": "chi", "tile": tile, "tiles": consumes}
             # 吃窗口在碰/杠窗口之后才由服务端开启；事件即回会过早 → 轮询等 response_chi
             # 且本座在 responding_seats 才提交；窗口关/被别人碰走即放弃（不再 409）。
-            log.info("[%s] %s want-chi ev_seat=%s myseat=%s up=%s tile=%s consumes=%s",
+            log.info("[%s] %s want-chi ev_seat=%s myseat=%s up=%s tile=%s consumes=%s "
+                     "手=%s 副露=%s",
                      self.cfg.role, self.gid, seat, self.seat, ctx.up_player,
-                     tile, consumes)
+                     tile, consumes,
+                     "".join(ids2codes(sorted(parse(self.hand)))),
+                     ";".join(f"{m.get('kind')}:{''.join(m.get('tiles') or [])}"
+                              for m in self.melds) or "-")
             self._claimed.add(key)
             await self._try_chi_in_window(action, key)
             return
@@ -481,16 +563,30 @@ class GamePlayer:
     async def _decide(self, turn: _Turn, _retried: bool = False, _force_discard: bool = False):
         if not hasattr(turn, "pub_counts"):
             turn.pub_counts = list(self._pub)   # 供 smart 等策略读公开计数
+        # smart4(mortal)：挂上自视角记录流/局初手牌/庄位（其余策略不读，无开销）
+        turn.seat = self.seat
+        turn.dealer = self._dealer
+        turn.round_no = self.round_no
+        if getattr(self.policy, "needs_trace", False):
+            turn.mjai_trace = tuple(self._tr) if self._tr_ok else None
+            turn.mjai_initial = list(self._initial13) if self._tr_ok else None
         action = self._plan_action(turn, _force_discard)
         if action is None:
             return
+        if action.get("action") in ("discard", "hu", "gang"):
+            log.info("[diag] %s %s 决策=%s 手=%s 副露=%s", self.cfg.role, self.gid,
+                     action, "".join(ids2codes(sorted(parse(turn.my_hand)))),
+                     ";".join(f"{m.get('kind')}:{''.join(m.get('tiles') or [])}"
+                              for m in turn.melds) or "-")
         if action["action"] == "hu":
             verified = await self._hu_verify()
             if isinstance(verified, dict):
                 action = verified                  # 权威手确认成胡 → 提交
             elif verified == "not_win":
-                log.info("[%s] %s 本地判胡但权威手非胡 → 按权威手正常决策",
-                         self.cfg.role, self.gid)
+                log.warning("[%s] %s 本地判胡但权威手非胡 → 按权威手正常决策 "
+                            "hand=%s drawn=%s melds=%s",
+                            self.cfg.role, self.gid, self.hand, self.last_drawn,
+                            self.melds)
                 catch = bool((getattr(turn, "catch_play", False)))
                 await self._decide(_Turn(list(self.hand), self.last_drawn, catch,
                                          self.melds), _retried=True)
@@ -565,7 +661,10 @@ class GamePlayer:
         from hzbot.net.http import ApiError
 
         try:
-            await self.client.post(f"/api/games/{self.gid}/action", action)
+            resp = await self.client.post(f"/api/games/{self.gid}/action", action)
+            if action.get("action") == "hu":
+                log.warning("[%s] %s hu 提交响应: %s", self.cfg.role, self.gid,
+                            str(resp)[:200])
             log.info("[%s] %s 提交 %s", self.cfg.role, self.gid, action)
             return True
         except ApiError as e:

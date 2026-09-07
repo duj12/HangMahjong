@@ -24,12 +24,15 @@ from hzbot.strategy.smart import (SmartPolicy, SmartPolicyControl, SmartV3Policy
                                   SmartV4Policy, SmartV4PolicyNet)
 
 REGISTRY = {
-    "hz": HzPolicy,
-    "smart": SmartPolicy,             # v2 弃牌（A/B 基线）+ P3b 副露/杠
+    # 统一命名：smart1(原 hz)/smart2(原 smart)/smart3/smart4(+mortal)；旧名 hz/smart 为别名
+    "smart1": HzPolicy,
+    "smart2": SmartPolicy,            # v2 弃牌（A/B 基线）+ P3b 副露/杠
     "smart3": SmartV3Policy,          # 迭代 v3：存量化进张弃牌 + P3b 副露/杠
-    "smartctl": SmartPolicyControl,   # smart 弃牌 + 旧口径 碰/明杠/杠（P3b A/B 对照）
-    "smart4": SmartV4Policy,          # P4/mortal：smart3 + v4 网作同向听池内弃牌顾问（离线）
-    "smart4p": SmartV4PolicyNet,      # P4/mortal：smart3 + policy 小网顾问（离线对照）
+    "hz": HzPolicy,                   # 旧名别名
+    "smart": SmartPolicy,             # 旧名别名
+    "smartctl": SmartPolicyControl,   # smart2 弃牌 + 旧口径 碰/明杠/杠（P3b A/B 对照）
+    "smart4": SmartV4Policy,          # smart3 + v4 网作同向听池内弃牌顾问（离线/真服）
+    "smart4p": SmartV4PolicyNet,      # smart3 + policy 小网顾问（离线对照）
     "mc": MCPolicy,                   # P4 触发态蒙特卡罗（已听/将听+墙浅），慢、仅供消融
     "baseline": BaselinePolicy,
     "random": RandomPolicy,

@@ -42,7 +42,7 @@ def _pub_counts(board):
 
 
 class SmartPolicy(Policy):
-    name = "smart"
+    name = "smart2"   # 原 "smart"（v2 弃牌基线）；旧名 smart 由注册别名保留
     hu_on_win = True
     claims = True
     gangs = True
@@ -119,17 +119,30 @@ def _mortal_pick_callback(board, variant: str):
     的干净局面——那是立直 obs 最标准、弃牌效率顾问最适用的位置；其余状态回退 smart3。
     设 HZ_MORTAL_GATE=loose 可放开（调试/观测用）。
     """
+    import sys
+
+    dbg = os.environ.get("HZ_MORTAL_DEBUG")
+
+    def _note(msg):
+        if dbg:
+            sys.stderr.write(f"[mortal-cb] {msg}\n")
+            sys.stderr.flush()
+
     trace = getattr(board, "mjai_trace", None)
     initial = getattr(board, "mjai_initial", None)
     if not trace or initial is None:
+        _note(f"skip: no trace/initial (variant={variant}) hand={getattr(board,'my_hand',None)}")
         return None
     from hzbot.mortal import available  # 惰性：纯 hzbot env 无 torch/riichi 也能 import
 
     if not available():
+        _note("skip: mortal unavailable")
         return None
     if os.environ.get("HZ_MORTAL_GATE", "strict") != "loose":
         if any(r[0] in ("peng", "chi", "gang_an", "gang_bu", "gang_ming") for r in trace):
+            _note("skip: gate(meld in trace)")
             return None
+    _note(f"consult variant={variant} n_events={len(trace)} pool?")
 
     def pick(pool_tiles):
         try:
@@ -512,3 +525,6 @@ def _pick_discard_v2(ids, melds, pub, hold=None, ctx=None):
 
 # 兼容旧名：外部/旧测试 import smart._pick_discard 时指向旧(v2)行为基线
 _pick_discard = _pick_discard_v2
+
+# 兼容别名：smart2（v2 弃牌基线）= SmartPolicy；旧名/类名继续可用
+Smart2Policy = SmartPolicy

@@ -1,4 +1,4 @@
-# 杭麻 AI 策略说明（策略族：hz 旧 MVP / smart / smart3 / smartctl）
+# 杭麻 AI 策略说明（策略族：smart1(原hz) / smart2(原smart) / smart3(v3) / smart4(v4+mortal) / smartctl）
 
 > 本文梳理当前打法定调：规则口径、牌效地基、判胡、弃牌、副露/杠决策分层与代码入口。
 > 面向"杭麻竞技"（M=10、每场 16 局、底分 1、YouCaiBiKao=false；只自摸）。
@@ -35,24 +35,47 @@
   不再补"虚拟白"→ **杠上花/补杠胡能判出**。
 - 判胡时机：仅本座刚摸牌后（自摸制）；兜底 409 → 快照重同步回退出牌。
 - 判胡不强制自动胡（指南口径）：摸牌后可 hu 也可弃胡——**smart3 走 decide_hu EV 追番门**
-  （能胡且"切白后仍任意即胡"、墙深 → 弃胡切白进财飘，`drift`×2/飘）；smart/smartctl/hz
-  保持"能胡就胡"（decide_hu 默认 hu）。net 侧接线在 P5 真服（超时服务端自动胡兜底）。
+  （能胡且"切白后仍任意即胡"、墙深 → 弃胡切白进财飘，`drift`×2/飘）；smart2/smartctl/smart1 保持"能胡就胡"（decide_hu 默认 hu）。net 侧接线在 P5 真服（超时服务端自动胡兜底）。
 
-## 3. 策略族与选择
+## 3. 策略族与选择（弃牌三档：v2 / v3 / v4）
 
 | 名称 | 代码 | 弃牌 | 副露/杠 |
 |---|---|---|---|
-| hz | `strategy/hz.py`(+discard/seven 旧启发式) | 结构分（旧 MVP，锦标赛兜底） | 旧口径 |
-| smart | `strategy/smart.py::SmartPolicy`(efficiency=v2) | v2：min 向听 → 门控进张(候选≤6 且无白) → 结构分 | P3b `value_claim/value_gang` |
-| smart3 | `strategy/smart.py::SmartV3Policy`(v3) | **v3：min 向听 → 精确存量加权 ukeire 最大**（带白也走，候选多时结构预筛封顶） | P3b 同上 |
-| smartctl | `SmartPolicyControl` | v2 同 smart | **旧口径**（A/B 对照臂，隔离副露收益） |
+| smart1(原 hz) | `strategy/hz.py`(+discard/seven 旧启发式) | 结构分（旧 MVP，锦标赛兜底） | 旧口径 |
+| smart2(原 smart) | `strategy/smart.py::SmartPolicy`(efficiency=v2) | **v2**：min 向听 → 门控进张(候选≤6 且无白) → 旧结构分 | P3b `value_claim/value_gang` |
+| smart3 | `strategy/smart.py::SmartV3Policy`(v3) | **v3**：min 向听 → 精确存量加权 ukeire 最大（带白也走，候选多时结构预筛封顶） | P3b 同上 |
+| smart4 | `strategy/smart.py::SmartV4Policy`(v4) | **v4 = v3 池 + mortal 顾问重排**（见下） | P3b 同上（=smart3） |
+| smart4p | `SmartV4PolicyNet` | 同 v4，但咨询 policy/mortal.pth（AWR policy 小网） | P3b 同上 |
+| smartctl | `SmartPolicyControl` | v2 同 smart2 | **旧口径**（A/B 对照臂，隔离副露收益） |
 
 弃牌硬约束：永不出财神；抓打圈只打刚摸；`protected_tiles` 保护"捏着的杠张"，无其它可打才解禁。
 
-- v2 与 v3 主排序差异只在"非听态同向听候选"的取舍：v2 门控（含白/候选>6 就退回结构分），
-  v3 一律用精确 ukeire(存量加权 win+advance) 选进张最大者，`_struct_score` 计入邻牌存量(4-可见-自持)。
-- 决策对拍：v3 在 180+ 随机手上 **0 次劣于 v2**（按弃后手真实 ukeire 计）；大样本 A/B 方向 smart3>smart，
-  但 CI 尚未显著分开（见 PROGRESS），待继续堆样本。
+### 三档弃牌判定的差别（同为"先求 min 向听，再在 同向听 候选里取舍"）
+
+- **v2（smart2，原 smart）＝旧口径平手**：非听态同向听 → `_advance_sum`（门控）＋旧结构分
+  `_struct_score_v2`（只算**自持邻牌**、不含牌山存量）。候选>6 或含白时退回结构分。
+  它不对"路线（普通/七对）"做系统取舍，平手结果随门控/结构分漂移——可能落到**保七对支线**。
+- **v3（smart3）＝纯最大进张**：非听态同向听一律用 `_eff_total`＝精确存量加权 ukeire
+  （`ukeire` 的 win+advance 权重，扣除可见/自持），`_struct_score` 计入邻牌**存量**（4-可见-自持）。
+  候选过多先用含存量结构分预筛封顶（无白 8/有白 3）再取 eff 最大。**倾向"面子手一向听"**
+  ——当一手"面子 1 向听 vs 七对 1 向听"并存时，v3 无脑倒向有效张多的面子路（七对路常因
+  摸牌更窄而输给面子路，见下例；需要"好七对优先"时可另配取向，目前没有）。
+- **v4（smart4）＝v3 池 + mortal 顾问**：弃牌骨架与 v3 **逐字一致**（含 tenpai 分支、
+  保护张、财神排除），唯一分歧在**非听态同向听池内的最终弃张**：先把当前手按财神具体化
+  成真牌、合成自视角 mjai 事件流喂 mortal（v4 网 / smart4p 为 policy 网），在池内取模型
+  argmax；任何异常/无依赖/脏局 → 回退 = v3。**门控**：只在"全场尚无副露/杠的干净局面"
+  （`HZ_MORTAL_GATE=loose` 放开）咨询——那是立直 obs 最标准、弃牌顾问最适用的位置。
+  net 路径（game_loop）已接 trace，真服可真正咨询；sim 与 net 行为同源。无 torch/riichi 的
+  环境（hzbot）smart4 恒 = smart3。
+
+**v2 vs v3 的典型分歧（例，334456699b + 567t + 南南，14 张门清）**
+所有弃张 best 都是 1（两条路线并存）：v2 弃 5t（保七对 1 向听，面子退 2），v3 弃 3b/9b
+（保面子 1 向听，七对退 2）。按有效张数：弃 3b/9b 路 = 17 张(6 种) > 弃 5t 七对路 = 13 张
+(4 种) → v3 的面子路更强，v2 的"保七对"是旧平手副作用而非策略意图。
+
+- 决策对拍：v3 在 180+ 随机手上 **0 次劣于 v2**（按弃后手真实 ukeire 计）；离线 A/B 方向
+  smart3≥smart2（CI 未显著分开）；**真服测试房多次复现 smart2>smart4>smart3**（CI 宽、样本小），
+  疑与白板判胡假阴性（已修，见 hu 白补顺子低位）、决策耗时/代打、真服计分口径有关，待更多验证。
 
 ## 4. P3b 副露/杠（strategy/claim.py，sim 与 net 共用 decide_claim/decide_gang）
 
@@ -84,8 +107,8 @@
 
 ## 6. 回归与跑法（conda env hzbot，`cd ai`）
 
-- 全量单测：`python -m unittest discover -s tests`（约 149 项）。
-- 三方 A/B：`python -m hzbot.eval.bench --n 1000 --seats smart3 smart smart hz --jobs 8`。
+- 全量单测：`python -m unittest discover -s tests`（约 164 项）。
+- 三方 A/B：`python -m hzbot.eval.bench --n 1000 --seats smart3 smart2 smart2 smart1 --jobs 8`。
 - 结算离线自检：`python -m tools.fan_calc_probe --offline`。
 - 真服测试房：`tokens_test.json`（已 gitignore）；`selfplay --tokens tokens_test.json --policies 青龙=smart3 ...`。
 

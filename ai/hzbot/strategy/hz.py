@@ -1,5 +1,6 @@
-"""hz —— MVP 主策略：判胡即胡；出牌用保财神的启发式；暂不吃碰杠（M3 后迭代加入）。
+"""smart1（原 hz）—— v1/MVP 主策略：判胡即胡；出牌用保财神的启发式（非向听感知）。
 
+改名：hz → smart1（与 smart2/smart3/smart4 同族命名）；`HzPolicy` 保留为兼容别名。
 规则要点（影响决策）：
 - 只自摸可胡：仅当「本座摸牌后（drawn_tile 非空）且 14 张结构成胡」才提交 hu。
 - 抓打圈（god.catch_play）：只能打刚摸的牌（含主动出白后的那圈）。
@@ -14,8 +15,8 @@ from hzbot.strategy.discard import pick_discard
 from hzbot.strategy.seven import pick_discard_seven, seven_committed
 
 
-class HzPolicy(Policy):
-    name = "hz"
+class Smart1Policy(Policy):
+    name = "smart1"
     claims = True   # 他人出牌吃/碰/明杠
     gangs = True    # 自家回合暗杠/补杠（加速+杠上花链）
 
@@ -38,3 +39,7 @@ class HzPolicy(Policy):
             return None
         # 碰/吃/明杠窗口：MVP 不 claim（窗口固定走满，服务端自动推进）
         return None
+
+
+# 兼容别名：旧代码/历史 import HzPolicy 仍可用
+HzPolicy = Smart1Policy

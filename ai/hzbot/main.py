@@ -25,20 +25,29 @@ from hzbot.strategy.smart import SmartPolicy, SmartV3Policy
 POLICIES: dict[str, type[Policy]] = {
     "baseline": BaselinePolicy,
     "random": RandomPolicy,
+    # 策略族统一命名：smart1(原 hz) / smart2(原 smart) / smart3 / smart4(+mortal)
+    "smart1": HzPolicy,
+    "smart2": SmartPolicy,
+    "smart3": SmartV3Policy,
+    # 旧名兼容别名
     "hz": HzPolicy,
     "smart": SmartPolicy,
-    "smart3": SmartV3Policy,
+    # smart4 / smart4p（mortal 弃牌顾问）走 _build_policy 惰性 import——需要 torch/riichi
 }
 
 log = logging.getLogger("hzbot.main")
 
 
 def _build_policy(name: str) -> Policy:
+    if name in ("smart4", "smart4p"):
+        from hzbot.strategy.smart import SmartV4Policy, SmartV4PolicyNet  # 惰性
+
+        return (SmartV4PolicyNet if name == "smart4p" else SmartV4Policy)()
     if name not in POLICIES:
-        raise SystemExit(f"未知策略: {name}（可选 {list(POLICIES)}）")
+        raise SystemExit(f"未知策略: {name}（可选 {list(POLICIES) + ['smart4', 'smart4p']}）")
     pol = POLICIES[name]()
-    # 线上真服 chi 载荷未对拍前，可用 HZ_NO_CHI=1 临时关掉 smart/smart3 的吃（避免每吃 409）。
-    if name in ("smart", "smart3") and os.environ.get("HZ_NO_CHI"):
+    # 线上真服 chi 载荷未对拍前，可用 HZ_NO_CHI=1 临时关掉 smart2/smart3 的吃（避免每吃 409）。
+    if name in ("smart", "smart2", "smart3") and os.environ.get("HZ_NO_CHI"):
         pol.enable_chi = False
     return pol
 
