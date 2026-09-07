@@ -23,6 +23,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from collections import Counter
 
 from hzbot.engine.hu import win_from_state
@@ -99,6 +100,10 @@ class GamePlayer:
         self._wall_rem = 0                # 最近快照的墙余量（判胡 EV/追爆头用）
         self._baotou = False              # 最近快照是否爆头听（pending_baotou 近似）
         self._reset_kyoku = False         # round_ended 后需在下一快照重建本局 trace（一桌多局）
+        self._pending_since = None        # 我方摸牌待行动时刻（探测代打/超时）
+        self._plan_start = None           # 决策线程开始时刻
+        self._plan_ms = 0.0               # 最近一次决策耗时(ms)
+        self._last_act = None             # 最近一次成功提交的动作（代打现场用）
 
     # ---- 基础 ----
     async def _poll(self, seq: int):
@@ -289,15 +294,28 @@ class GamePlayer:
                     self.last_drawn = tile
                     self._last_self_draw = tile
                     self._pending_draw = True
+                    self._pending_since = time.monotonic()   # 本轮摸牌待行动起点
                     self._rec_draw_self(tile)
             elif etype == "tile_discarded":
                 if tile:
                     self._pub[tile] += 1  # 这张已亮出
                 if seat == self.seat and not self._await_self_discard:
-                    # 没提交过弃牌却被服务端“打出”我们的牌 → 代打（响应超时）
-                    log.warning("[%s] %s 疑似服务端代打：我方未提交却被打出 %s", self.cfg.role,
-                                self.gid, tile)
-                self._await_self_discard = False
+                    # 没提交过弃牌却被服务端“打出”我们的牌 → 代打（响应超时）。打现场：
+                    now = time.monotonic()
+                    wait_ms = int((now - self._pending_since) * 1000) if self._pending_since else -1
+                    plan_ms = self._plan_ms
+                    in_plan = (self._plan_start is not None)
+                    log.warning("[%s] %s 疑似服务端代打：我方未提交却被打出 %s "
+                                "(距摸牌 %.0fms; 决策耗时 %.0fms; 决策线程在跑=%s; last=%s)",
+                                self.cfg.role, self.gid, tile,
+                                wait_ms if wait_ms >= 0 else float("nan"),
+                                plan_ms, in_plan,
+                                getattr(self, "_last_act", None))
+                    self._pending_since = None
+                    self._plan_start = None
+                if seat == self.seat:
+                    self._pending_since = None
+                    self._await_self_discard = False
                 tsumogiri = (seat == self.seat and tile and tile == self._last_self_draw)
                 self._rec_discard(seat, tile, tsumogiri)
                 self._last_disc_actor = seat
@@ -729,6 +747,8 @@ class GamePlayer:
             resp = await self.client.post(f"/api/games/{self.gid}/action", action)
             if action.get("action") == "discard":
                 self._await_self_discard = True   # 我方弃牌已提交，等对应 tile_discarded 事件
+                self._pending_since = None        # 已行动，不再计入待行动时长
+                self._last_act = f"discard:{action.get('tile')}"
             if action.get("action") == "hu":
                 log.warning("[%s] %s hu 提交响应: %s", self.cfg.role, self.gid,
                             str(resp)[:200])
