@@ -94,6 +94,7 @@ class GamePlayer:
         self._last_disc_actor = -1       # 最近一次 tile_discarded 的出牌者（副露 target 用）
         self._last_disc_tile = ""
         self._last_self_draw: str | None = None   # 本座最近一次摸的牌（摸切判定）
+        self._await_self_discard = False  # 我方刚提交过弃牌？用于探测“服务端代打”
 
     # ---- 基础 ----
     async def _poll(self, seq: int):
@@ -269,6 +270,11 @@ class GamePlayer:
             elif etype == "tile_discarded":
                 if tile:
                     self._pub[tile] += 1  # 这张已亮出
+                if seat == self.seat and not self._await_self_discard:
+                    # 没提交过弃牌却被服务端“打出”我们的牌 → 代打（响应超时）
+                    log.warning("[%s] %s 疑似服务端代打：我方未提交却被打出 %s", self.cfg.role,
+                                self.gid, tile)
+                self._await_self_discard = False
                 tsumogiri = (seat == self.seat and tile and tile == self._last_self_draw)
                 self._rec_discard(seat, tile, tsumogiri)
                 self._last_disc_actor = seat
@@ -574,10 +580,12 @@ class GamePlayer:
         if action is None:
             return
         if action.get("action") in ("discard", "hu", "gang"):
-            log.info("[diag] %s %s 决策=%s 手=%s 副露=%s", self.cfg.role, self.gid,
+            vis = self._visible34()
+            pub = ",".join(f"{ids2codes([i])[0]}:{n}" for i, n in enumerate(vis) if n)
+            log.info("[diag] %s %s 决策=%s 手=%s 副露=%s 可见={%s}", self.cfg.role, self.gid,
                      action, "".join(ids2codes(sorted(parse(turn.my_hand)))),
                      ";".join(f"{m.get('kind')}:{''.join(m.get('tiles') or [])}"
-                              for m in turn.melds) or "-")
+                              for m in turn.melds) or "-", pub)
         if action["action"] == "hu":
             verified = await self._hu_verify()
             if isinstance(verified, dict):
@@ -638,7 +646,8 @@ class GamePlayer:
     def _plan_action(self, turn: _Turn, _force_discard: bool = False) -> dict | None:
         hand_ids = parse(turn.my_hand)
         if not _force_discard:
-            if turn.drawn_tile is not None and getattr(self.policy, "hu_on_win", True):
+            # 摸白补成胡是允许的自摸胡（胡张可为白）→ 照常判胡
+            if (turn.drawn_tile is not None and getattr(self.policy, "hu_on_win", True)):
                 if win_from_state(hand_ids, turn.melds):
                     return {"action": "hu", "tile": turn.drawn_tile}
             if turn.drawn_tile is not None:
@@ -662,6 +671,8 @@ class GamePlayer:
 
         try:
             resp = await self.client.post(f"/api/games/{self.gid}/action", action)
+            if action.get("action") == "discard":
+                self._await_self_discard = True   # 我方弃牌已提交，等对应 tile_discarded 事件
             if action.get("action") == "hu":
                 log.warning("[%s] %s hu 提交响应: %s", self.cfg.role, self.gid,
                             str(resp)[:200])

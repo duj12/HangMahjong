@@ -100,15 +100,22 @@ class SmartV3Policy(SmartPolicy):
     enable_chase = os.environ.get("HZ_NO_CHASE") != "1"
 
     def decide_hu(self, ctx):
-        """判胡点：能胡但 ev 判"弃胡切白(财飘)明显跑赢现番" → pass 打白；否则恒胡。"""
+        """判胡点：① 财飘(切白×2，若仍任意即胡) ② 追爆头(弃一张改任意即胡，HZ_NO_BAOTOU=1 关)
+        都不满足 → 恒胡。"""
         if not getattr(self, "enable_chase", True):
             return "hu"
-        from hzbot.strategy.ev import chase
+        from hzbot.strategy.ev import chase, chase_baotou
 
         r = chase(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
-                  visible=ctx.visible, wall_remaining=ctx.wall_remaining,
-                  tail=ctx.tail)
-        return r or "hu"
+                  visible=ctx.visible, wall_remaining=ctx.wall_remaining, tail=ctx.tail)
+        if r:
+            return r
+        if os.environ.get("HZ_NO_BAOTOU") != "1":
+            r = chase_baotou(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
+                             wall_remaining=ctx.wall_remaining, tail=ctx.tail)
+            if r:
+                return r
+        return "hu"
 
 
 def _mortal_pick_callback(board, variant: str):

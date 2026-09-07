@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from hzbot.engine.eval_hand import win_any_draw
+from hzbot.engine.hu import is_chiitoi_ids
 from hzbot.engine.scoring import FanFactors, compute_fan_tally
 from hzbot.engine.tiles import BAI
 
@@ -71,4 +72,43 @@ def chase(
     target = f_base * ff.drift_coef * ff.baotou_coef
     if target * cfg.p_anywin > f_now * cfg.hu_margin:
         return {"action": "pass", "discard": BAI}
+    return None
+
+
+def chase_baotou(
+    conc14_ids,
+    melds,
+    *,
+    pending_baotou: bool,
+    wall_remaining: int = 0,
+    tail: int = 0,
+    cfg: EvConfig | None = None,
+):
+    """判胡点爆头追番（STRATEGY §4 B）：普通平胡若能"弃一张非白 → 任意即胡(爆头听)"，则弃胡追爆头。
+
+    返回 {"action":"pass","discard":d}（拒胡、弃 d，等下一旬自摸爆头×2）或 None（胡）。
+
+    保守约束：
+    - 已在爆头圈(pending_baotou) 的胡 → 不追（那本身就是爆头胡；摸白财飘走 chase）。
+    - 当前是七对胡 → 不追（七对直接胡）。
+    - 手里需有白（任意即胡一般要靠白富余）且墙够深（wall-tail ≥ min_wall_after_tail）。
+    - 只认"弃后 win_any_draw 成立"的真·任意即胡；弃张取非白、按牌序取第一个稳定可复现。
+    """
+    ids = list(conc14_ids)
+    melds = list(melds or [])
+    if pending_baotou or BAI not in ids:
+        return None
+    cfg = cfg or EvConfig()
+    if wall_remaining - tail < cfg.min_wall_after_tail:
+        return None
+    if not melds and is_chiitoi_ids(ids):
+        return None                      # 七对胡不放弃
+    m = len(melds)
+    for d in sorted(set(x for x in ids if x != BAI)):
+        after = list(ids)
+        after.remove(d)
+        if len(after) != 13 - 3 * m:
+            continue
+        if win_any_draw(after, melds):   # 弃 d 后任意即胡 → 追爆头
+            return {"action": "pass", "discard": d}
     return None
