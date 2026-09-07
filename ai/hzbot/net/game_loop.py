@@ -191,8 +191,13 @@ class GamePlayer:
                     f"melds={len(self.melds)} tr_ok={self._tr_ok}\n")
                 sys.stderr.flush()
         else:
-            # 中途任何快照重同步（409/chi 窗口对齐）→ 事件流可能已与权威漂移 → 本局不再咨询 mortal
-            self._tr_ok = False
+            # 中途快照对齐（吃窗口重试/hu 复核/409）不一定代表漂移：仅当本地记账与权威手牌
+            # 不一致（真漂移）才停用 trace，避免“一吃一碰就整局 no-trace”误杀 mortal 咨询。
+            same = (sorted(str(x) for x in self.hand)
+                    == sorted(str(x) for x in (board.my_hand or []))
+                    and len(self.melds) == len(board.my_melds or []))
+            if not same:
+                self._tr_ok = False
         self._wall_rem = int(board.wall_remaining or 0)
         self._baotou = bool(board.baotou)
         return begin
