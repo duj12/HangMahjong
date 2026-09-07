@@ -98,6 +98,44 @@ class SmartV3Policy(SmartPolicy):
     name = "smart3"
     efficiency = "v3"
     enable_chase = os.environ.get("HZ_NO_CHASE") != "1"
+    # 副露改听（持白·听牌·吃/碰待牌→仍听朝爆头收敛）后要强制切的最窄进张张
+    _forced_discard = None
+
+    def decide(self, board):
+        d = self._forced_discard
+        if d is not None:
+            self._forced_discard = None
+            if d in board.my_hand:
+                return {"action": "discard", "tile": d}
+        return super().decide(board)
+
+    def decide_claim(self, ctx):
+        """持白·听牌时，他人打出我的待牌 → 用 chi/peng 做成面子改听，保持听牌追爆头。
+
+        其余情况/护七对/禁吃等仍走父类 P3b 保守口径。
+        """
+        base_guard_ok = True
+        if not ctx.catch_play:
+            ids = parse(ctx.conc)
+            # 已是好七对听 → 不拆（保七对）
+            if not ctx.melds:
+                from hzbot.strategy.seven import seven_committed
+
+                if seven_committed(ids):
+                    base_guard_ok = False
+            if base_guard_ok:
+                from hzbot.strategy.claim import claim_reform
+
+                try:
+                    act, dcode = claim_reform(ctx)
+                except Exception:  # noqa: BLE001 副露改听异常一律回退父类口径
+                    act = dcode = None
+                if act:
+                    if act.get("action") == "chi" and not getattr(self, "enable_chi", True):
+                        return None
+                    self._forced_discard = dcode
+                    return act
+        return super().decide_claim(ctx)
 
     def decide_hu(self, ctx):
         """判胡点：① 财飘(切白×2，若仍任意即胡) ② 追爆头(弃一张改任意即胡，HZ_NO_BAOTOU=1 关)

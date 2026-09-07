@@ -406,3 +406,114 @@ def protected_tiles(conc_codes, melds) -> set[int]:
             if best_pick != i:
                 prot.add(i)
     return prot
+
+
+def claim_reform(ctx):
+    """持白·听牌·他人打出我的待牌 → 副露(chi/peng)把它做成面子，改听朝爆头收敛。
+
+    返回 (act_dict|None, discard_code|None)：act 为要提交的吃/碰；discard_code 为该副露后
+    应切掉的“进张面最窄搭子”张（副露后由 decide 强制打出）。硬约束：
+      - 当前暗牌须听牌且含白；被提出张 ∈ 我方听口；
+      - 副露后切一张仍听牌、且手里仍留 ≥1 白；
+      - 切法：在所有“切后仍听”的弃张里，选所在搭子进张面最窄的（孤立/窄口优先）。
+    不满足 → (None, None)。
+    """
+    from hzbot.engine.eval_hand import tenpai_waits
+    from hzbot.engine.tiles import BAI, ids2codes, parse
+
+    if ctx.catch_play:
+        return None, None
+    ids = parse(list(ctx.conc))          # 13-3M 暗牌（含白，不含被提出张）
+    melds = list(ctx.melds)
+    if BAI not in ids or len(melds) >= 4:
+        return None, None
+    waits = set(tenpai_waits(ids, melds))
+    if ctx.tile not in waits:
+        return None, None
+    tcode = ids2codes([ctx.tile])[0]
+    m_after = len(melds) + 1
+
+    def _newness(discard_ok_ids):
+        """在所有能保持听牌的弃张里，选进张面最窄（孤立/窄口优先）的那张。"""
+        best_d, best_sc = None, None
+        for d in sorted(discard_ok_ids):
+            c = counts(parse(list(ctx.conc)))
+            # 用“弃后仍听且至少剩1白”之外的形态并不需要此函数
+            if d == BAI:
+                continue
+            nb = 0
+            if c[d] >= 2:
+                nb += 6
+            if suit_of(d) is not None:
+                lo2, hi2 = _SUITS[suit_of(d)]
+                for k in (d - 2, d - 1, d + 1, d + 2):
+                    if lo2 <= k <= hi2 and c[k] > 0:
+                        nb += 2
+            # 越小=进张面越窄（搭子越没潜力）→ 越先切
+            if best_sc is None or nb < best_sc:
+                best_sc, best_d = nb, d
+        return best_d
+
+    # ---- peng：待牌成对子（对碰） ----
+    if ids.count(ctx.tile) >= 2:
+        rem = list(ids)
+        for _ in range(2):
+            rem.remove(ctx.tile)
+        keep_tenpai = []
+        for d in sorted(set(rem)):
+            if d == BAI:
+                continue
+            H = list(rem)
+            H.remove(d)
+            if BAI in H and tenpai_waits(H, melds + [{"kind": "peng", "tiles": [tcode] * 3}]):
+                keep_tenpai.append(d)
+        if keep_tenpai:
+            d = _newness_after(list(rem), keep_tenpai)
+            if d is not None:
+                return {"action": "peng", "tile": tcode}, ids2codes([d])[0]
+
+    # ---- chi：仅上家；待牌能凑顺（付张2张） ----
+    if ctx.up_player and ctx.chi_count < 2:
+        for (c1, c2) in chi_consumes(tcode, ctx.conc):
+            rem = list(ids)
+            for cc in (c1, c2):
+                rem.remove(parse([cc])[0])
+            keep_tenpai = []
+            for d in sorted(set(rem)):
+                if d == BAI:
+                    continue
+                H = list(rem)
+                H.remove(d)
+                if BAI in H and tenpai_waits(
+                        H, melds + [{"kind": "chi", "tiles": sorted([tcode, c1, c2])}]):
+                    keep_tenpai.append(d)
+            if keep_tenpai:
+                d = _newness_after(list(rem), keep_tenpai)
+                if d is not None:
+                    return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]},
+                            ids2codes([d])[0])
+    return None, None
+
+
+def _newness_after(rem_ids, candidates):
+    """candidates 里切“进张面最窄”的搭子（保留听牌）：对子(只等自己) < 坎张/边张 < 两面。"""
+    from hzbot.engine.tiles import suit_of
+
+    c = counts(rem_ids)
+
+    def _width(d):
+        if c[d] >= 2:                      # 对子：只等同张，进张最窄 → 最先切
+            return 2
+        s = suit_of(d)
+        if s is None:                      # 孤张字牌
+            return 1
+        lo2, hi2 = _SUITS[s]
+        nb = (1 if lo2 <= d - 1 <= hi2 and c[d - 1] > 0 else 0) + \
+             (1 if lo2 <= d + 1 <= hi2 and c[d + 1] > 0 else 0)
+        return 6 - 2 * nb                  # 无邻孤张→6 最该切；单邻(嵌/边)→4；双邻(两面)→2
+    best_d, best_sc = None, None
+    for d in candidates:
+        w = _width(d)
+        if best_sc is None or w < best_sc:
+            best_sc, best_d = w, d
+    return best_d
