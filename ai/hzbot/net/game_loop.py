@@ -97,6 +97,7 @@ class GamePlayer:
         self._await_self_discard = False  # 我方刚提交过弃牌？用于探测“服务端代打”
         self._wall_rem = 0                # 最近快照的墙余量（判胡 EV/追爆头用）
         self._baotou = False              # 最近快照是否爆头听（pending_baotou 近似）
+        self._reset_kyoku = False         # round_ended 后需在下一快照重建本局 trace（一桌多局）
 
     # ---- 基础 ----
     async def _poll(self, seq: int):
@@ -154,13 +155,15 @@ class GamePlayer:
         if board.seat >= 0:
             self.seat = board.seat
         new_round = board.round_no != self.round_no
+        begin = new_round or self._reset_kyoku   # 真服一桌多局：round_ended 后下一局也要重建 trace
+        self._reset_kyoku = False
         self.round_no = board.round_no
         self.hand = list(board.my_hand)
         self.melds = board.my_melds or []
         self.last_drawn = board.drawn_tile or None
         self._pending_draw = False
         self._need_discard = False
-        if new_round:
+        if begin:
             self.catch_discarder = -1
             self._claimed.clear()
             self._pub.clear()
@@ -192,7 +195,7 @@ class GamePlayer:
             self._tr_ok = False
         self._wall_rem = int(board.wall_remaining or 0)
         self._baotou = bool(board.baotou)
-        return new_round
+        return begin
 
     def _is_dealer_turn(self, board: Board) -> bool:
         return (board.phase == "draw" and board.turn == self.seat
@@ -255,6 +258,16 @@ class GamePlayer:
                 continue
             if etype == "round_ended":
                 data = ev.get("data") or {}
+                # 一桌多局：本局结束 → 清本地记账并标记“下一快照重建 trace”
+                self._reset_kyoku = True
+                self._tr = []
+                self._tr_ok = False
+                self.hand = []
+                self.melds = []
+                self.catch_discarder = -1
+                self._claimed.clear()
+                self._pub.clear()
+                self.last_drawn = None
                 if data.get("draw") is False and data.get("winner") == self.seat:
                     det = [str(x) for x in (data.get("detail") or [])]
                     st = self.policy.stats
