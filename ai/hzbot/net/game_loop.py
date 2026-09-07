@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -623,7 +624,8 @@ class GamePlayer:
         if getattr(self.policy, "needs_trace", False):
             turn.mjai_trace = tuple(self._tr) if self._tr_ok else None
             turn.mjai_initial = list(self._initial13) if self._tr_ok else None
-        action = self._plan_action(turn, _force_discard)
+        # 出牌决策(可能含 mortal 咨询等阻塞同步逻辑)放线程执行：本桌等待不冻结主循环/其它桌
+        action = await asyncio.to_thread(self._plan_action, turn, _force_discard)
         if action is None:
             return
         if action.get("action") in ("discard", "hu", "gang"):
@@ -636,7 +638,7 @@ class GamePlayer:
         if action["action"] == "hu":
             verified = await self._hu_verify()
             if isinstance(verified, dict):
-                decline = self._decide_hu_decline()
+                decline = await asyncio.to_thread(self._decide_hu_decline)
                 if decline:
                     # 拒胡追爆头/财飘：改弃那张（仍在窗口内），放弃本次胡
                     log.info("[%s] %s 拒胡(decide_hu) → 弃 %s", self.cfg.role, self.gid, decline)

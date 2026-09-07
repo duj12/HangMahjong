@@ -91,7 +91,9 @@ class TestRoomLoop(TournamentBot):
 
         async def _one(gid):
             try:
-                await GamePlayer(self.client, gid, self.policy, self.cfg).run()
+                # 每桌独立 policy 实例：决策(可能含 mortal 咨询)可在线程并发，互不共享状态
+                pol = type(self.policy)()
+                await GamePlayer(self.client, gid, pol, self.cfg).run()
             except Exception as e:  # noqa: BLE001 —— 单桌异常不拖垮其它桌
                 log.error("[%s] %s 异常退出: %r", self.cfg.role, gid, e)
 
