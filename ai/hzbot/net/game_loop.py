@@ -95,6 +95,8 @@ class GamePlayer:
         self._last_disc_tile = ""
         self._last_self_draw: str | None = None   # 本座最近一次摸的牌（摸切判定）
         self._await_self_discard = False  # 我方刚提交过弃牌？用于探测“服务端代打”
+        self._wall_rem = 0                # 最近快照的墙余量（判胡 EV/追爆头用）
+        self._baotou = False              # 最近快照是否爆头听（pending_baotou 近似）
 
     # ---- 基础 ----
     async def _poll(self, seq: int):
@@ -188,6 +190,8 @@ class GamePlayer:
         else:
             # 中途任何快照重同步（409/chi 窗口对齐）→ 事件流可能已与权威漂移 → 本局不再咨询 mortal
             self._tr_ok = False
+        self._wall_rem = int(board.wall_remaining or 0)
+        self._baotou = bool(board.baotou)
         return new_round
 
     def _is_dealer_turn(self, board: Board) -> bool:
@@ -566,6 +570,33 @@ class GamePlayer:
         return {"action": "hu", "tile": b.drawn_tile}
 
     # ---- 决策 ----
+    def _decide_hu_decline(self):
+        """问 decide_hu（V3/V4 财飘+追爆头）：返回要弃的牌码（拒胡）或 None（照常胡）。
+
+        用权威复核后的本地手（self.hand 含刚摸）/副露/baotou/墙余量近似构造 HuCtx。
+        """
+        fn = getattr(self.policy, "decide_hu", None)
+        if fn is None:
+            return None
+        from hzbot.strategy.base import HuCtx
+
+        try:
+            ctx = HuCtx(conc14=tuple(parse(self.hand)),
+                        melds=tuple(dict(m) for m in self.melds),
+                        pending_baotou=self._baotou,
+                        visible=tuple(self._visible34()),
+                        wall_remaining=self._wall_rem, tail=0)
+            r = fn(ctx)
+        except Exception:  # noqa: BLE001 拒胡异常一律兜底照胡
+            return None
+        if isinstance(r, dict) and r.get("action") == "pass":
+            d = r.get("discard")
+            if isinstance(d, int):
+                d = ids2codes([d])[0]
+            if d in self.hand:
+                return d
+        return None
+
     async def _decide(self, turn: _Turn, _retried: bool = False, _force_discard: bool = False):
         if not hasattr(turn, "pub_counts"):
             turn.pub_counts = list(self._pub)   # 供 smart 等策略读公开计数
@@ -589,6 +620,12 @@ class GamePlayer:
         if action["action"] == "hu":
             verified = await self._hu_verify()
             if isinstance(verified, dict):
+                decline = self._decide_hu_decline()
+                if decline:
+                    # 拒胡追爆头/财飘：改弃那张（仍在窗口内），放弃本次胡
+                    log.info("[%s] %s 拒胡(decide_hu) → 弃 %s", self.cfg.role, self.gid, decline)
+                    if await self._submit({"action": "discard", "tile": decline}):
+                        return
                 action = verified                  # 权威手确认成胡 → 提交
             elif verified == "not_win":
                 log.warning("[%s] %s 本地判胡但权威手非胡 → 按权威手正常决策 "
