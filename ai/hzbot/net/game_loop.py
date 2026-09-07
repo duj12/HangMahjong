@@ -526,9 +526,10 @@ class GamePlayer:
             return want, {"action": "chi", "tile": tile, "tiles": want} if len(want) == 2 \
                 else None
 
-        deadline = time.monotonic() + 2.6
+        # 低频封顶轮询（最多 ~8 次全量快照），避免高并发下吃窗轮询挤占出牌提交（吃可丢、弃牌不能丢）
+        max_polls = 8
         peng_passed = False
-        while time.monotonic() < deadline:
+        for _ in range(max_polls):
             try:
                 b = await self._full_snapshot()
             except Exception:  # noqa: BLE001
@@ -540,7 +541,7 @@ class GamePlayer:
                 if self.seat in resp and not peng_passed:
                     peng_passed = True
                     await self._submit({"action": "pass", "tile": ""})
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.08)
                 continue
             if phase == "response_chi" and self.seat in resp:
                 if bdisc != tile:
@@ -551,7 +552,7 @@ class GamePlayer:
                 want, payload = _payload(list(b.my_hand or []))
                 if payload is None:
                     return
-                for _ in range(4):
+                for _ in range(3):
                     ok = await self._submit(payload)
                     if ok:
                         log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
