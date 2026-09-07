@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from hzbot.engine.eval_hand import win_any_draw
 from hzbot.engine.hu import is_chiitoi_ids
 from hzbot.engine.scoring import FanFactors, compute_fan_tally
-from hzbot.engine.tiles import BAI
+from hzbot.engine.tiles import BAI, counts
 
 
 @dataclass
@@ -104,11 +104,50 @@ def chase_baotou(
     if not melds and is_chiitoi_ids(ids):
         return None                      # 七对胡不放弃
     m = len(melds)
+    n_white = ids.count(BAI)
+    need = 13 - 3 * m
+
+    def _immediate(after):
+        return win_any_draw(after, melds)
+
+    def _one_draw_to_any(after):
+        """A 能否"再摸一张(真/白) → 最优弃一 → 任意即胡"（双白拆搭→靠再摸收紧到爆头听）。"""
+        if len(after) != need:
+            return False
+        base = counts(after)
+        for t in range(34):
+            if t == BAI:
+                if base[BAI] >= 4:
+                    continue
+                b = after + [BAI]
+            else:
+                if base[t] >= 4:
+                    continue
+                b = after + [t]
+            seen = set()
+            for u in range(34):
+                if u == BAI or u in seen or b.count(u) <= 0:
+                    continue
+                seen.add(u)
+                c = list(b)
+                c.remove(u)
+                if len(c) == need and win_any_draw(c, melds):
+                    return True
+        return False
+
+    # 候选弃张里挑“能最快到任意即胡”的：0=立刻，1=再摸一把
+    best_d, best_k = None, 9
     for d in sorted(set(x for x in ids if x != BAI)):
         after = list(ids)
         after.remove(d)
-        if len(after) != 13 - 3 * m:
+        if len(after) != need:
             continue
-        if win_any_draw(after, melds):   # 弃 d 后任意即胡 → 追爆头
-            return {"action": "pass", "discard": d}
+        k = 0 if _immediate(after) else (1 if _one_draw_to_any(after) else 9)
+        if k < best_k:
+            best_k, best_d = k, d
+    if best_k <= 1 and n_white >= 1:
+        # 单白普通胡通常走不了“非立即”这条；双白才值得为追爆头拆搭(见 STRATEGY §4 B/C)
+        if best_k == 1 and n_white < 2:
+            return None
+        return {"action": "pass", "discard": best_d}
     return None
