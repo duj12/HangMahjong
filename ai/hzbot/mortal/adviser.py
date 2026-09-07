@@ -96,7 +96,12 @@ def _rank_inline(eng, seat: int, events: list, pool: list, *, variant: str,
         return None, {"q": None, "mask": None, "reason": f"{type(ex).__name__}: {ex}"}
 
 
-# ---- worker 子进程管理 ----
+# ---- worker 进程池（默认 10 个，并发推理互不阻塞）----
+_WORKER_POOL: list = []
+_RR = 0
+_READ_TIMEOUT = 20.0
+
+
 class _WorkerHandle:
     __slots__ = ("proc",)
 
@@ -108,34 +113,60 @@ class _WorkerHandle:
             text=True, bufsize=1)
 
 
-def _ensure_worker():
-    global _WORKER
-    if _WORKER is None or _WORKER.proc.poll() is not None:
-        _WORKER = _WorkerHandle()
-    return _WORKER
+def _pool_size() -> int:
+    try:
+        return max(1, min(10, int(os.environ.get("HZ_MORTAL_WORKERS", "10"))))
+    except Exception:  # noqa: BLE001
+        return 10
+
+
+def _worker(i: int):
+    if i >= len(_WORKER_POOL) or _WORKER_POOL[i] is None \
+            or _WORKER_POOL[i].proc.poll() is not None:
+        while len(_WORKER_POOL) <= i:
+            _WORKER_POOL.append(None)
+        _WORKER_POOL[i] = _WorkerHandle()
+    return _WORKER_POOL[i]
+
+
+def _pick_worker() -> int:
+    global _RR
+    with _lock:
+        _RR = (_RR + 1) % _pool_size()
+        return _RR
 
 
 def _ask_worker(model_path: str, variant: str, seat: int, events: list, pool: list):
-    """向 worker 发一次请求；worker 死亡/异常 → (None, reason)。"""
+    """向池里轮询取一个 worker 发请求；worker 死亡/超时/异常 → 重启重试或回退。
+
+    每个 worker 各自缓存引擎，多个桌子并发咨询时各占一条 lane，互不阻塞。
+    """
+    import select  # noqa: PLC0415
+
     req = {"id": 0, "variant": variant, "model_path": model_path, "seat": int(seat),
            "events": events, "pool": list(pool)}
+    i = _pick_worker()
     for attempt in range(2):
-        w = _ensure_worker()
+        w = _worker(i)
         try:
             w.proc.stdin.write(json.dumps(req) + "\n")
             w.proc.stdin.flush()
+            r, _, _ = select.select([w.proc.stdout], [], [], _READ_TIMEOUT)
+            if not r:
+                raise TimeoutError("worker read timeout")
             line = w.proc.stdout.readline()
             if not line:
                 raise BrokenPipeError("worker died")
             resp = json.loads(line)
             return resp.get("top"), {"reason": resp.get("reason")}
         except Exception as ex:  # noqa: BLE001
-            # 尝试重启一次再给一次机会；仍失败则回退
             try:
                 w.proc.kill()
             except Exception:  # noqa: BLE001
                 pass
-            _WORKER = None
+            with _lock:
+                if i < len(_WORKER_POOL):
+                    _WORKER_POOL[i] = None
             if attempt == 1:
                 return None, {"reason": f"worker_fail: {ex}"}
     return None, {"reason": "worker_unavailable"}
