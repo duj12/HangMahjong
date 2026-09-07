@@ -63,10 +63,13 @@ class Client:
                 await asyncio.sleep(wait)
             self._next_slot = max(now, self._next_slot) + PACE_SECONDS
 
-    async def request(self, method: str, path: str, *, body=None, timeout: float | None = None):
+    async def request(self, method: str, path: str, *, body=None, timeout: float | None = None,
+                      urgent: bool = False):
         url = self._client.base_url.join(path)
         for attempt in range(self.max_429_retries + 1):
-            await self._pace()
+            # 动作提交(urgent)跳过排队，避免高并发下被轮询挤超窗代打；429 由下方退避兜底
+            if not urgent:
+                await self._pace()
             try:
                 r = await self._client.request(
                     method, str(url), json=body if body is not None else None, timeout=timeout
@@ -91,5 +94,6 @@ class Client:
     async def get(self, path: str, *, timeout: float | None = None):
         return await self.request("GET", path, timeout=timeout)
 
-    async def post(self, path: str, body=None):
+    async def post(self, path: str, body=None, *, timeout: float | None = None):
+        return await self.request("POST", path, body=body, timeout=timeout, urgent=True)
         return await self.request("POST", path, body=body)
