@@ -98,6 +98,8 @@ class SmartV3Policy(SmartPolicy):
     name = "smart3"
     efficiency = "v3"
     enable_chase = os.environ.get("HZ_NO_CHASE") != "1"
+    # “有爆必爆”追爆头(chase_baotou)开关：HZ_NO_BAOTOU=1 或子类置 False 关闭（消融用）
+    enable_baotou_chase = os.environ.get("HZ_NO_BAOTOU") != "1"
     # 副露改听（持白·听牌·吃/碰待牌→仍听朝爆头收敛）后要强制切的最窄进张张
     _forced_discard = None
 
@@ -148,12 +150,22 @@ class SmartV3Policy(SmartPolicy):
                   visible=ctx.visible, wall_remaining=ctx.wall_remaining, tail=ctx.tail)
         if r:
             return r
-        if os.environ.get("HZ_NO_BAOTOU") != "1":
+        if getattr(self, "enable_baotou_chase", os.environ.get("HZ_NO_BAOTOU") != "1"):
             r = chase_baotou(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
                              wall_remaining=ctx.wall_remaining, tail=ctx.tail)
             if r:
                 return r
         return "hu"
+
+
+class SmartV3NoBaotouChase(SmartV3Policy):
+    """smart3 但关闭“有爆必爆”追爆头(chase_baotou)——离线消融对照臂。
+
+    财飘(chase)仍开；只禁 弃一张改任意即胡 那一路。sim/bench 用 `smart3nb`。
+    """
+
+    name = "smart3nb"
+    enable_baotou_chase = False
 
 
 def _mortal_pick_callback(board, variant: str):

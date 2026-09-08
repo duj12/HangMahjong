@@ -21,13 +21,15 @@ from hzbot.strategy.base import BaselinePolicy, RandomPolicy
 from hzbot.strategy.hz import HzPolicy
 from hzbot.strategy.mc import MCPolicy
 from hzbot.strategy.smart import (SmartPolicy, SmartPolicyControl, SmartV3Policy,
-                                  SmartV4Policy, SmartV4PolicyNet)
+                                  SmartV3NoBaotouChase, SmartV4Policy,
+                                  SmartV4PolicyNet)
 
 REGISTRY = {
     # 统一命名：smart1(原 hz)/smart2(原 smart)/smart3/smart4(+mortal)；旧名 hz/smart 为别名
     "smart1": HzPolicy,
     "smart2": SmartPolicy,            # v2 弃牌（A/B 基线）+ P3b 副露/杠
     "smart3": SmartV3Policy,          # 迭代 v3：存量化进张弃牌 + P3b 副露/杠
+    "smart3nb": SmartV3NoBaotouChase,  # smart3 关“有爆必爆”追爆头（消融对照）
     "hz": HzPolicy,                   # 旧名别名
     "smart": SmartPolicy,             # 旧名别名
     "smartctl": SmartPolicyControl,   # smart2 弃牌 + 旧口径 碰/明杠/杠（P3b A/B 对照）
