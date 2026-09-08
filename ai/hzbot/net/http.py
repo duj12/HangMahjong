@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 
 import httpx
@@ -14,8 +15,8 @@ import httpx
 log = logging.getLogger("hzbot.http")
 
 # 每令牌 state 轮询上限 v11 起 16/s（指南 §2.3）。留余量节流到 ~10/s，
-# 兼顾 M=10~16 多桌时的窗口响应速度。
-PACE_SECONDS = 0.10
+# 兼顾 M=10~16 多桌时的窗口响应速度。HZ_PACE 可调——诊断“压负载看停顿是否负载诱发”。
+PACE_SECONDS = float(os.environ.get("HZ_PACE", "0.10"))
 
 
 class ApiError(Exception):
