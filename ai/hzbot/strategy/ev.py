@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from hzbot.engine.eval_hand import win_any_draw
 from hzbot.engine.hu import is_chiitoi_ids
 from hzbot.engine.scoring import FanFactors, compute_fan_tally
-from hzbot.engine.tiles import BAI, counts, suit_of
+from hzbot.engine.tiles import BAI, counts, ids2codes, parse, suit_of
 
 _SUITS_LOHI = ((0, 8), (9, 17), (18, 26))
 
@@ -48,6 +48,67 @@ class EvConfig:
     min_wall_after_tail: int = 10     # 墙-tail 少于该值不追（末盘弃胡风险大）
     hu_margin: float = 1.15           # 要明显跑赢现番才弃胡
     p_anywin: float = 0.9             # 切白后任意即胡 → 下一自摸必胡，P≈0.9
+
+
+def anywin_discard(ids, melds):
+    """出牌回合：能否弃一张非白 → 立即任意即胡(爆头听)？能则返回该张 id，否则 None。"""
+    for d in sorted(set(x for x in ids if x != BAI)):
+        a = list(ids)
+        a.remove(d)
+        if win_any_draw(a, melds):
+            return d
+    return None
+
+
+def find_gang_baotou(conc_codes, melds, allow_bu: bool = True):
+    """“杠爆先杠”：是否存在 补杠/暗杠，使抽掉杠张后手仍任意即胡(win_any_draw)？
+
+    命中 = 杠后补摸**必胡**（杠上花 + 爆头 = 杠爆，比“现在直接胡/拒胡追爆头”都大），
+    应优先杠。返回 (kind: gang_bu|gang_an, tile_code) 或 None。
+    conc_codes：自家回合摸后手牌（码串）；melds：副露 dict（tiles 为码串）。
+    """
+    from collections import Counter
+
+    if not conc_codes:
+        return None
+    try:
+        ids = parse(list(conc_codes))
+    except Exception:  # noqa: BLE001 畸形输入（个别测试手牌）→ 不杠
+        return None
+    ml = list(melds or [])
+    if BAI not in ids:
+        return None
+    # 廉价预筛：没有可杠候选就不跑昂贵的 win_any_draw
+    bu_cands = []
+    if allow_bu:
+        bu_cands = [m for m in ml
+                    if m.get("kind") == "peng"
+                    and (m.get("tiles") or [""])[0] not in ("", "白")
+                    and ids.count(parse([(m.get("tiles") or [""])[0]])[0]) >= 1]
+    an_cands = [ti for ti, n in Counter(ids).items() if ti != BAI and n >= 4]
+    if not bu_cands and not an_cands:
+        return None
+    # 补杠：碰 X 且手里有第 4 张 X（抓打圈禁补杠时 allow_bu=False）
+    for md in bu_cands:
+        t = (md.get("tiles") or [""])[0]
+        ti = parse([t])[0]
+        rem = list(ids)
+        rem.remove(ti)
+        # 补杠 = 该碰升格为 gang_bu（不另计一副）
+        ml_after = [m for m in ml
+                    if not (m.get("kind") == "peng" and (m.get("tiles") or [""])[0] == t)] \
+            + [{"kind": "gang_bu", "tiles": [t] * 4}]
+        if win_any_draw(rem, ml_after):
+            return ("gang_bu", t)
+    # 暗杠：手里 4 张（抓打圈内仍允许暗杠）
+    for ti in an_cands:
+        t = ids2codes([ti])[0]
+        rem = list(ids)
+        for _ in range(4):
+            rem.remove(ti)
+        if win_any_draw(rem, ml + [{"kind": "gang_an", "tiles": [t] * 4}]):
+            return ("gang_an", t)
+    return None
 
 
 def chase(

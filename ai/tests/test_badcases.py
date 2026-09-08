@@ -14,7 +14,7 @@ import types
 import unittest
 
 from hzbot.engine.tiles import ids2codes, parse
-from hzbot.strategy.ev import chase, chase_baotou
+from hzbot.strategy.ev import chase, chase_baotou, find_gang_baotou
 from hzbot.strategy.claim import claim_reform
 
 
@@ -100,6 +100,28 @@ class ClaimBadcaseTest(unittest.TestCase):
         act, d = claim_reform(self._ctx(hand, _M2_W, "北"))
         self.assertEqual(act["action"], "peng")
         self.assertEqual(d, "7t")          # 弃 7t → 剩西西白白 = 任意即胡(爆头听)
+
+
+class GangBaotouTest(unittest.TestCase):
+    """杠爆先杠：摸到可杠(补杠/暗杠)且抽掉后仍任意即胡(补摸必胡=杠上花+爆头) → 应杠而非胡。"""
+
+    _MELD = [{"kind": "peng", "tiles": ["南"] * 3}, {"kind": "peng", "tiles": ["8b"] * 3}]
+
+    def test_bu_gang_baotou_found(self):
+        # 现场：南南南+888b(碰)，手里第 4 张 8b；摸白成胡但补杠8b=杠爆必成
+        conc = ["2w", "3w", "4w", "5b", "6b", "8b", "白", "白"]
+        self.assertEqual(find_gang_baotou(conc, self._MELD), ("gang_bu", "8b"))
+
+    def test_catch_play_forbids_bu_gang(self):
+        # 别家抓打圈里禁补杠（只许暗杠）→ 该 8b 补杠杠爆不可用
+        conc = ["2w", "3w", "4w", "5b", "6b", "8b", "白", "白"]
+        self.assertIsNone(find_gang_baotou(conc, self._MELD, allow_bu=False))
+
+    def test_no_gang_no_baotou(self):
+        # 无碰可补杠/无四张 → None（不会误杠）
+        conc = ["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
+                "1b", "2b", "3b", "白", "白"]
+        self.assertIsNone(find_gang_baotou(conc, []))
 
 
 class CatchPlayForceHuTest(unittest.TestCase):

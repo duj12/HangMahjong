@@ -781,6 +781,13 @@ class GamePlayer:
     def _plan_action(self, turn: _Turn, _force_discard: bool = False) -> dict | None:
         hand_ids = parse(turn.my_hand)
         if not _force_discard:
+            # 杠爆先杠：有补杠/暗杠且抽掉后仍任意即胡(补摸必胡=杠上花+爆头) → 先杠，胜于直接胡/拒胡追爆头
+            if (turn.drawn_tile is not None and getattr(self.policy, "gangs", False)):
+                from hzbot.strategy.ev import find_gang_baotou  # noqa: PLC0415
+
+                g = find_gang_baotou(turn.my_hand, turn.melds, allow_bu=not turn.catch_play)
+                if g and (g[0] == "gang_an" or not turn.catch_play):
+                    return {"action": "gang", "tile": g[1]}
             # 摸白补成胡是允许的自摸胡（胡张可为白）→ 照常判胡
             if (turn.drawn_tile is not None and getattr(self.policy, "hu_on_win", True)):
                 if win_from_state(hand_ids, turn.melds):

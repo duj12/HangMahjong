@@ -412,6 +412,22 @@ class _Game:
         # win_any_draw 判"摸任意 34 种都胡"（含副露：爆头不要求门清，用户口径；杠后补摸同理）。
         seat.pending_baotou = (BAI_CODE in pre and win_any_draw(pre, seat.melds))
         seat.conc.append(self._draw(seat_idx))
+        # 杠爆先杠：有 补杠/暗杠 且抽掉后仍任意即胡(补摸必胡=杠上花+爆头) → 先杠（胜于直接胡/追爆头）
+        if getattr(seat.policy, "gangs", False):
+            from hzbot.strategy.ev import find_gang_baotou  # noqa: PLC0415
+
+            restricted = self.catch_active and self.catch_discarder != seat_idx
+            g = find_gang_baotou(seat.conc, seat.melds, allow_bu=not restricted)
+            if g and (g[0] == "gang_an" or not restricted):
+                kind, code = g
+                self._do_gang(seat_idx, code, kind, 4 if kind == "gang_an" else 1)
+                seat.gang_draw = True
+                seat.pending_baotou = (BAI_CODE in seat.conc
+                                       and win_any_draw(seat.conc, seat.melds))
+                seat.conc.append(self._draw(seat_idx))
+                if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
+                    return ("win", seat_idx)
+                return "action"
         if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
             d = self._ask_hu(seat_idx)
             if d == "win":
