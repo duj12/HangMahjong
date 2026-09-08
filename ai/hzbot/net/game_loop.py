@@ -313,12 +313,17 @@ class GamePlayer:
                     wait_ms = int((now - self._pending_since) * 1000) if self._pending_since else -1
                     plan_ms = self._plan_ms
                     in_plan = (self._plan_start is not None)
+                    hand_now = "".join(ids2codes(sorted(parse(self.hand))))
+                    # 近似“该胡没胡”：若代打张补回本地手即成胡（本地可胡但没来得及提交）
+                    pre = list(self.hand) + ([tile] if tile else [])
+                    would_hu = win_from_state(parse(pre), self.melds)
                     log.warning("[%s] %s 疑似服务端代打：我方未提交却被打出 %s "
-                                "(距摸牌 %.0fms; 决策耗时 %.0fms; 决策线程在跑=%s; last=%s)",
+                                "(距摸牌 %.0fms; 决策耗时 %.0fms; 决策线程在跑=%s; last=%s; "
+                                "手=%s; 若含代打张可胡=%s)",
                                 self.cfg.role, self.gid, tile,
                                 wait_ms if wait_ms >= 0 else float("nan"),
                                 plan_ms, in_plan,
-                                getattr(self, "_last_act", None))
+                                getattr(self, "_last_act", None), hand_now, would_hu)
                     self._pending_since = None
                     self._plan_start = None
                 if seat == self.seat:
