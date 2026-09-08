@@ -32,6 +32,7 @@ class EvConfig:
     min_wall_after_tail: int = 10     # 墙-tail 少于该值不追（末盘弃胡风险大）
     hu_margin: float = 1.15           # 要明显跑赢现番才弃胡
     p_anywin: float = 0.9             # 切白后任意即胡 → 下一自摸必胡，P≈0.9
+    seven_chase_max_fan: int = 2      # 七对追爆头上限：现番>该值(豪华/白多高番)不弃胡追
 
 
 def chase(
@@ -90,9 +91,11 @@ def chase_baotou(
 
     保守约束：
     - 已在爆头圈(pending_baotou) 的胡 → 不追（那本身就是爆头胡；摸白财飘走 chase）。
-    - 当前是七对胡 → 不追（七对直接胡）。
     - 手里需有白（任意即胡一般要靠白富余）且墙够深（wall-tail ≥ min_wall_after_tail）。
     - 只认"弃后 win_any_draw 成立"的真·任意即胡；弃张取非白、按牌序取第一个稳定可复现。
+    - 七对(白补单成对、fan=基础2)若弃一张可**立即**任意即胡 且 ≥2白 且现番低(≤seven_chase_max_fan)
+      → 也追爆头（如 7788w8b116799t白白 摸6t 本可七对2番，弃8b/7t 即任意即胡等下巡爆头）；
+      高番/豪华七对仍不追（弃了可能不如直接胡）。
     """
     ids = list(conc14_ids)
     melds = list(melds or [])
@@ -101,8 +104,7 @@ def chase_baotou(
     cfg = cfg or EvConfig()
     if wall_remaining - tail < cfg.min_wall_after_tail:
         return None
-    if not melds and is_chiitoi_ids(ids):
-        return None                      # 七对胡不放弃
+    is_chiitoi = (not melds) and is_chiitoi_ids(ids)
     m = len(melds)
     n_white = ids.count(BAI)
     need = 13 - 3 * m
@@ -149,5 +151,15 @@ def chase_baotou(
         # 单白普通胡通常走不了“非立即”这条；双白才值得为追爆头拆搭(见 STRATEGY §4 B/C)
         if best_k == 1 and n_white < 2:
             return None
+        if is_chiitoi:
+            # 七对(白补单成对、fan=基础2) 弃一张孤张 → 立即任意即胡 → 追爆头大赚；
+            # 但只在「立即(best_k==0)+≥2白+现番低(非豪华/白多高番)」时才弃胡——
+            # 高番七对弃了可能不如直接胡，保持保守不追。
+            if best_k != 0 or n_white < 2:
+                return None
+            f_now = compute_fan_tally(ids, melds, seat_baotou=False, seat_drift=0,
+                                      seat_is_dealer=False).fan
+            if f_now > cfg.seven_chase_max_fan:
+                return None
         return {"action": "pass", "discard": best_d}
     return None

@@ -14,13 +14,17 @@ from hzbot.engine.scoring import FanFactors
 from hzbot.engine.tiles import BAI, ids2codes, parse
 from hzbot.sim import game as G
 from hzbot.sim.wall import TAIL_TILES, Wall
-from hzbot.strategy.ev import EvConfig, chase
+from hzbot.strategy.ev import EvConfig, chase, chase_baotou
 
 # 4 面子 + 2 白（= 白对成将）的门清 14 胡；切一张白剩 4 面子 + 1 白 = 爆头
 _WIN_2BAI = parse("1w2w3w4w5w6w7w8w9w1b2b3b白白")
 # 4 面子 + 1t白对（白是唯一将的一半）：切白即退听（白承载听）
 _WIN_BAI_ESSENTIAL = parse("1w2w3w4w5w6w7w8w9w1b2b3b1t白")
 _PLAIN = parse("1w2w3w4w5w6w7w8w9w1b2b3b1t1t")      # 无白
+# 现场：7788w8b116t799t白白 摸 6t → 白补两单的七对(fan2)；弃 8b/7t 即任意即胡
+_WIN7_WHITE_PATCH = parse("7w7w8w8w8b1t1t6t6t7t9t9t白白")
+# 高番七对参照：5 自然对 + 4 白（豪华，fan>2）
+_WIN7_RICH = parse("1w1w2w2w3w3w4w4w5w5w白白白白")
 _Z = (0,) * 34
 
 
@@ -54,6 +58,27 @@ class EvChaseTest(unittest.TestCase):
         # fan-calc 若校准为"飘不额外翻"(coef=1) → 两白切白不跑赢现番 → hu
         ff = FanFactors(drift_coef=1)
         self.assertIsNone(self._c(_WIN_2BAI, wall=60, tail=20, pending=True, ff=ff))
+
+
+class EvChaseBaotouSevenTest(unittest.TestCase):
+    """chase_baotou：低番基础七对（白补单成对、fan=2）可弃胡追爆头；
+    豪华/高番七对与墙浅仍保守直接胡。"""
+
+    def _cb(self, hand, *, wall=60, tail=30, cfg=None):
+        return chase_baotou(hand, [], pending_baotou=False,
+                            wall_remaining=wall, tail=tail, cfg=cfg)
+
+    def test_low_seven_pairs_chase_baotou(self):
+        # 现场：7788w8b116t799t白白 摸 6t = 白补两单的七对(fan2)；弃 8b 立即任意即胡 → 追爆头
+        r = self._cb(_WIN7_WHITE_PATCH)
+        self.assertEqual(r, {"action": "pass", "discard": parse("8b")[0]})
+
+    def test_low_seven_pairs_shallow_wall_hu(self):
+        self.assertIsNone(self._cb(_WIN7_WHITE_PATCH, wall=5, tail=0))
+
+    def test_rich_seven_pairs_still_hu(self):
+        # 高番七对（5自然对+4白，fan>2）→ 保守不弃胡追爆头
+        self.assertIsNone(self._cb(_WIN7_RICH, wall=60, tail=30))
 
 
 class _PassHuStub:
