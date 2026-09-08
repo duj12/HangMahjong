@@ -133,6 +133,8 @@ class TestRoomLoop(TournamentBot):
                 return
             elif status == "registering":
                 await self._register_and_ready(t)
+                # 别死循环打 register/ready POST（多人未齐前每轮一次即够，空转等推进）
+                await asyncio.sleep(1.0)
             elif status == "stage_open":
                 if t.get("qualified"):
                     await self._try_ready(t, "资格确认")
