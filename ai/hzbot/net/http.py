@@ -50,6 +50,33 @@ class Client:
         )
         self._pace_lock = asyncio.Lock()
         self._next_slot = 0.0  # 令牌桶：均匀节流 ≤ 1/PACE_SECONDS
+        # ---- 每秒请求剖面（429/代打归因用；每 5s 一行）----
+        self._attempt_t = []     # 最近请求尝试的 monotonic 时刻
+        self._stat_at = 0.0      # 上次统计时刻
+        self._n_get = 0
+        self._n_post = 0
+        self._n_429 = 0
+        self._n_seq0 = 0
+
+    def _tick_request(self, method: str, path: str):
+        now = time.monotonic()
+        self._attempt_t.append(now)
+        # 只留 5s 窗口
+        cutoff = now - 5.0
+        while self._attempt_t and self._attempt_t[0] < cutoff:
+            self._attempt_t.pop(0)
+        if method == "POST":
+            self._n_post += 1
+        else:
+            self._n_get += 1
+            if "seq=0" in path:
+                self._n_seq0 += 1
+        if now - self._stat_at >= 5.0:
+            n1 = sum(1 for t in self._attempt_t if t > now - 1.0)
+            log.info("[req] rps1s=%d rps5s=%.1f GET=%d seq0=%d POST=%d 429=%d",
+                     n1, len(self._attempt_t) / 5.0, self._n_get,
+                     self._n_seq0, self._n_post, self._n_429)
+            self._stat_at = now
 
     async def close(self):
         await self._client.aclose()
@@ -67,6 +94,7 @@ class Client:
                       urgent: bool = False):
         url = self._client.base_url.join(path)
         for attempt in range(self.max_429_retries + 1):
+            self._tick_request(method, path)
             # 动作提交(urgent)跳过排队，避免高并发下被轮询挤超窗代打；429 由下方退避兜底
             if not urgent:
                 await self._pace()
@@ -77,6 +105,7 @@ class Client:
             except httpx.HTTPError as e:
                 raise ApiError(0, {"error": "NETWORK", "message": str(e)}) from e
             if r.status_code == 429:
+                self._n_429 += 1
                 retry_after = float(r.headers.get("retry-after", 1))
                 log.warning("429 RATE_LIMITED on %s %s (attempt %d); backoff %.1fs",
                             method, path, attempt + 1, retry_after)

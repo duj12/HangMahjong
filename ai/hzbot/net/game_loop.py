@@ -107,6 +107,7 @@ class GamePlayer:
         self._last_act = None             # 最近一次成功提交的动作（代打现场用）
         self._want_chi = None             # 想吃但等 response_chi：{tile,key,deadline,passed_peng}
         self._window_busy = False         # 窗口快照判定 single-flight
+        self._last_wc = 0.0               # 最近一次吃窗查快照时刻（SSE 高频帧节流）
         self._wake_seq = 0                # 最近 SSE notify seq（调试用）
 
     # ---- 基础 ----
@@ -118,14 +119,39 @@ class GamePlayer:
         self.cursor = res.get("seq", self.cursor)
         return Board(res.get("snapshot") or {})
 
+    async def _peek_snapshot(self) -> Board:
+        """只读快照：不推进轮询 cursor。辅助查窗等探针专用——推进 cursor 会把
+        “自己摸牌”等新事件吞掉（事件 seq ≤ 快照 seq 后不再增量投递 → 代打）。"""
+        res = await self.client.get(f"/api/games/{self.gid}/state?seq=0", timeout=20.0)
+        return Board(res.get("snapshot") or {})
+
+    async def _decide_snapshot_turn(self, b: Board) -> bool:
+        """快照揭示“轮到我出牌/庄家开牌”却未走 tile_drawn 事件 → 补一次决策。
+
+        吞牌场景：中途 seq=0 快照把 cursor 跳到最新后，自己的摸牌事件不会再增量投递，
+        若不加此兜底就永远不发起出牌、3s 后服务端代打。守卫：仅 draw 相位、手≥13、
+        且不在等我方弃牌回执(_await_self_discard)时触发，避免重复提交。
+        """
+        if not (self.seat >= 0 and b.phase == "draw" and b.turn == self.seat):
+            return False
+        if self._await_self_discard:
+            return False
+        hand = list(b.my_hand) if b.my_hand else list(self.hand)
+        if len(hand) < 13:
+            return False
+        catch = bool((b.god or {}).get("catch_play"))
+        log.info("[%s] %s 快照揭示轮到我(摸牌被吞) → 补决策 手=%d drawn=%s",
+                 self.cfg.role, self.gid, len(self.hand), b.drawn_tile)
+        await self._decide(_Turn(list(self.hand), b.drawn_tile or None, catch, self.melds))
+        return True
+
     # ---- 主循环（事件即回）----
     async def run(self):
         self.policy.on_game_start(self.gid, self.cfg)
         log.info("[%s] 进入比赛 %s", self.cfg.role, self.gid)
         board = await self._full_snapshot()
         self._sync(board)
-        if self._is_dealer_turn(board):
-            await self._decide(_Turn(self.hand, None, False, self.melds))
+        await self._decide_snapshot_turn(board)   # 初始：若已是我的回合（含庄家开牌）即决策
         notify_task = asyncio.create_task(self._notify_loop())
         closed_at = None   # 上批真实内容的处理起点（测“处理→决策→再武装”的摄入闭环时长）
         try:
@@ -142,6 +168,7 @@ class GamePlayer:
                     try:
                         b = await self._full_snapshot()
                         self._sync(b)
+                        await self._decide_snapshot_turn(b)   # 重同步后若正轮到我 → 补决策
                     except Exception:  # noqa: BLE001
                         pass
                 res = await self._poll(self.cursor)
@@ -165,13 +192,12 @@ class GamePlayer:
                 if res.get("snapshot"):
                     self.cursor = res.get("seq", self.cursor)
                     b = Board(res["snapshot"])
-                    was_new = self._sync(b)
-                    if was_new and self._is_dealer_turn(b):
-                        await self._decide(_Turn(self.hand, None, False, self.melds))
+                    self._sync(b)
+                    await self._decide_snapshot_turn(b)   # 吞牌兜底：快照轮到我即决策
                 else:
                     await self._apply_events(res.get("events") or [])
-                if self._want_chi is not None:
-                    await self._window_check()   # 主轮询兜底：SSE 之外也尝试取窗
+                # ② 吃窗只由 SSE/notify 侧驱动（_window_check 移到 notify 任务）——主循环批处理
+                #    尾部不再查窗，摄入闭环不再被吃窗快照占用；吃可丢、出牌窗口不能丢。
         except GameOverSignal:
             notify_task.cancel()
             self.policy.on_game_end(self.gid, {"scores": self.end_scores})
@@ -567,8 +593,15 @@ class GamePlayer:
                 await asyncio.sleep(1.0)
 
     async def _window_check(self):
-        """有“想吃”待定时，拉一次权威快照判窗：response_chi→提交；response_peng→先 pass。"""
+        """有“想吃”待定时，拉一次**只读**快照判窗：response_chi→提交；response_peng→先 pass。
+
+        只由 SSE/notify 任务调用（②）：吃窗=可选动作，绝不占用主循环摄入/出牌窗口；
+        用 `_peek_snapshot`（不推进 cursor）→ 不会吞掉“自己摸牌”事件。
+        """
         if self._window_busy or self._want_chi is None:
+            return
+        now = time.monotonic()
+        if now - self._last_wc < 0.12:      # 节流：SSE 高频帧不逐个拉快照（压 429/占用）
             return
         self._window_busy = True
         try:
@@ -576,8 +609,9 @@ class GamePlayer:
             if time.monotonic() > want["deadline"]:
                 self._want_chi = None
                 return
+            self._last_wc = now
             try:
-                b = await self._full_snapshot()
+                b = await self._peek_snapshot()
             except Exception:  # noqa: BLE001
                 return
             phase = getattr(b, "phase", None)
@@ -592,7 +626,8 @@ class GamePlayer:
                 if bdisc != want["tile"]:
                     self._want_chi = None            # 不是目标张/已被占 → 放弃
                     return
-                self._sync(b)
+                # 不 self._sync(b)：只读快照别与主循环事件记账竞态；吃成后由 chi 事件
+                # 走 _book_meld 更新本地手并触发弃牌（cursor 未动 → 事件照常投递）
                 from hzbot.strategy.claim import chi_consumes  # noqa: PLC0415
                 hand = list(b.my_hand or [])
                 cons = [c for c in (want.get("consumes") or []) if c in hand]
