@@ -434,13 +434,9 @@ def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None):
                 return t
     if best == 0:
         return max(keep, key=lambda kv: _wait_quality(kv[1], melds, pub))[0]
-    # 非听态同向听：一律在候选里取“精确存量加权有效张(_eff_total)”最大者（严格最大进张）。
-    # 候选过多时先用含存量的结构分预筛封顶控成本：无财神预算 8、带财神 3（ukesire 较贵）。
-    has_bai = any(BAI in kv[1] for kv in keep)
-    cap = 3 if has_bai else 8
-    pool = keep if len(keep) <= cap else sorted(
-        keep, key=lambda kv: _struct_score(kv[1], pub), reverse=True)[:cap]
-    return max(pool, key=lambda kv: (_eff_total(kv[1], melds, pub),
+    # 非听态同向听：对全部候选直接算精确存量加权有效张(_eff_total)，取全局最大者。
+    # 不做 struct 预筛 cap——它会裁掉真正 max-eff 的弃法（带白多候选手）。
+    return max(keep, key=lambda kv: (_eff_total(kv[1], melds, pub),
                                      _struct_score(kv[1], pub)))[0]
 
 
@@ -488,11 +484,9 @@ def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None):
             for t, _ in keep:
                 if t == pick:
                     return t
-    has_bai = any(BAI in kv[1] for kv in keep)
-    cap = 3 if has_bai else 8
-    pool = keep if len(keep) <= cap else sorted(
-        keep, key=lambda kv: _struct_score(kv[1], pub), reverse=True)[:cap]
-    return max(pool, key=lambda kv: (_eff_total(kv[1], melds, pub),
+    # 非听态同向听：对全部候选直接算精确存量加权有效张(_eff_total)，取全局最大者。
+    # （不做 struct 预筛 cap——它会把真正 max-eff 的弃法提前裁掉，见带白多候选手。）
+    return max(keep, key=lambda kv: (_eff_total(kv[1], melds, pub),
                                      _struct_score(kv[1], pub)))[0]
 
 
