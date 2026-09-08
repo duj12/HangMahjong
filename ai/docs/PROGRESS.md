@@ -1,9 +1,24 @@
 # 杭州麻将 AI 提升 — 项目进度 (PROGRESS)
 
-> 更新：2026-09-05。目标：先补基础牌效 → 蒙特卡罗 → 多 AI 对战 RL（开发计划见
+> 更新：2026-09-08。目标：先补基础牌效 → 蒙特卡罗 → 多 AI 对战 RL（开发计划见
 > `/Users/mac/.claude/plans/immutable-snuggling-seahorse.md`）。
 
-## 已完成里程碑（均有单测；`hzbot` 环境 161 项全绿 + 2 项模型测试需 `hzbot-mortal` env）
+## 已完成里程碑（均有单测；`hzbot` 环境全绿 + 模型项需 `hzbot-mortal` env）
+
+### smart3 = 官方主推 + net 稳定性系列（2026-09-08，正式参数整场验证）
+- 主推：**smart3(v3)** 上正式（comp `run_comp.sh` 已 `--policy smart3`）；smart2 作 A/B 基线，
+  smart4(mortal) 实验臂。正式参数房验证（出牌3s/碰1s/吃1s · M=10 · 10 场/角色）：**异常 0、
+  代打≈0、吃窗 1s SSE 命中、chi409≈0**；方向 smart3 领先。
+- 高分/稳定性修复链（main）：
+  `6dc1c0c` 每桌决策进线程（互不阻塞）→ `f6f67e6` mortal worker 池(10)+MPS →
+  `dc81b17` 吃窗轮询降频 → `a1f16ff` 动作提交(POST)跳过共享节流 → `20a50f5` SSE(/notify)
+  事件驱动吃窗（等 response_chi 才提交，不主动轮询撞窗）→ `b1dc4c4` 恢复被误删 _hu_verify。
+- 策略：`860a82e` v3 去掉 struct 预筛 cap，非听态同向听直接按总 `_eff_total` 全局取最大
+  （修复“带白多候选预筛裁掉 max-eff 弃法”）；`1d6ee16` 双白普通胡追爆头；`c215c83` 持白听牌
+  副露改听（claim_reform）；`b5fe47d` 判胡点追爆头 + 代打/可见探针；`471cf75` hu 白补顺子低位。
+- 遗留：net decide_hu 已接（真服拒胡生效）；smart4 真服咨询覆盖已修好（每局重建+仅漂移停用 trace）；
+  v4 相对 v3 收益待大样本确认。
+
 
 ### smart4 · mortal 弃牌顾问（2026-09-06，离线 A/B 初评）
 - 目标：立直 mortal 模型作「同向听池内弃牌顾问」接入 → 新策略 **smart4**（v4 网）/ **smart4p**

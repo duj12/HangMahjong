@@ -1,5 +1,9 @@
 # 杭麻 AI 策略说明（策略族：smart1(原hz) / smart2(原smart) / smart3(v3) / smart4(v4+mortal) / smartctl）
 
+> **当前主推：smart3(v3)**（2026-09-08 起）。在正式参数房（出牌3s/碰1s/吃1s · M=10）整场验证：
+> 无异常退出、代打≈0、吃窗 1s 命中（SSE 事件驱动）。smart2 保留为 A/B 基线；smart4(mortal) 为实验臂。
+> comp/正式参赛已切 `--policy smart3`。
+
 > 本文梳理当前打法定调：规则口径、牌效地基、判胡、弃牌、副露/杠决策分层与代码入口。
 > 面向"杭麻竞技"（M=10、每场 16 局、底分 1、YouCaiBiKao=false；只自摸）。
 
