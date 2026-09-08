@@ -222,5 +222,57 @@ class SimHookTest(unittest.TestCase):
         self.assertEqual((a.winner, a.delta, a.winner_detail), (b.winner, b.delta, b.winner_detail))
 
 
+class ChiWhiteDriftTest(unittest.TestCase):
+    """爆头圈 上家打 2/5/8b → V3 吃并弃白飘（保持任意即胡），sim 记一飘。"""
+
+    HAND = None
+
+    @staticmethod
+    def _codes(s):
+        import re as _re
+        from hzbot.engine.tiles import ids2codes
+
+        toks = _re.findall(r"[1-9][wbt]|白", s)
+        return [x for x in toks]
+
+    def setUp(self):
+        self.HAND = self._codes("2w3w4w1b2b3b3b4b5b6b7b白白")   # 任意即胡(爆头)、2 白
+
+    def _ctx(self, tile_code):
+        import types
+        return types.SimpleNamespace(conc=tuple(self.HAND), melds=(), tile=parse([tile_code])[0],
+                                     catch_play=False, up_player=True, chi_count=0)
+
+    def test_claim_reform_prefers_white_drift(self):
+        from hzbot.strategy.claim import claim_reform
+
+        for t in ("2b", "5b", "8b"):
+            act, d = claim_reform(self._ctx(t))
+            self.assertIsNotNone(act, t)
+            self.assertEqual(act["action"], "chi", t)
+            self.assertEqual(d, "白", t)          # 弃白保爆头=财飘优先，而不是弃 3w
+
+    def test_sim_claim_white_drift_credits(self):
+        from hzbot.strategy.smart import SmartV3Policy
+
+        g = S._Game(random.Random(3), [HzPolicy(), SmartV3Policy(), HzPolicy(), HzPolicy()],
+                    0, 1, 20)
+        g.seats[0].conc = ["2b"] + ["1w"] * 12
+        g.seats[1].conc = list(self.HAND)
+        g.seats[2].conc = ["2w"] * 13
+        g.seats[3].conc = ["3b"] * 13
+        g._discard(0, "2b")
+        r = g._resolve_claims()
+        self.assertIsNotNone(r)
+        seat, act = r
+        self.assertEqual(seat, 1)
+        self.assertEqual(act["action"], "chi")
+        g._apply_chi(seat, act["consumes"])
+        disc = g._choose_discard(seat)
+        self.assertEqual(disc, "白")               # 吃完切白飘
+        g._discard(seat, disc)
+        self.assertEqual(g.seats[seat].drift, 1)   # sim 记一飘
+
+
 if __name__ == "__main__":
     unittest.main()

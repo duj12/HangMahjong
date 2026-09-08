@@ -254,6 +254,10 @@ class _Game:
             self.catch_discarder = seat_idx
         elif self.catch_discarder == seat_idx:
             self.catch_discarder = -1
+        # 爆头圈出白 = 财飘（用户口径，任意回合统一）：切这张白后手仍“摸任意即胡”才记一飘
+        # （判胡点弃胡切白、副露后切白、普通打白 都走这里；非任意即胡的打白不记，白搭）。
+        if tile_code == BAI_CODE and win_any_draw(seat.conc, seat.melds):
+            seat.drift += 1
 
     def _do_gang(self, seat_idx: int, code: str, kind: str, n: int):
         """从手牌移除 n 张同牌并上杠；补杠需把原 peng 升格为 gang。"""
@@ -390,14 +394,7 @@ class _Game:
             if isinstance(code, int):
                 code = ids2codes([code])[0]
             if isinstance(code, str) and code in seat.conc:
-                if code == BAI_CODE:
-                    # 飘的前提（用户口径）：切白后仍"摸任意即胡"(win_any_draw) 才记一次飘；
-                    # 否则切白下一张未必胡 = 白搭，只是普通打白，不记飘。
-                    after = list(seat.conc)
-                    after.remove(BAI_CODE)
-                    if win_any_draw(after, seat.melds):
-                        seat.drift += 1
-                self._discard(seat_idx, code)
+                self._discard(seat_idx, code)   # 飘记账统一在 _discard（爆头圈切白=飘）
                 return "discarded"
             return "action"
         return "win"

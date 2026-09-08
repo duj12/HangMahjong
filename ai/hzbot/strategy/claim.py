@@ -412,10 +412,13 @@ def claim_reform(ctx):
     """持白·听牌·他人打出我的待牌 → 副露(chi/peng)把它做成面子，改听朝爆头收敛。
 
     返回 (act_dict|None, discard_code|None)：act 为要提交的吃/碰；discard_code 为该副露后
-    应切掉的“进张面最窄搭子”张（副露后由 decide 强制打出）。硬约束：
+    应切掉的张（副露后由 decide 强制打出）。
+    **白富余飘优先**：若吃完/碰完弃 1 张白仍“任意即胡(爆头)”（=爆头圈出白=财飘）→ 优先
+    弃白记飘（discard_code="白"）。硬约束：
       - 当前暗牌须听牌且含白；被提出张 ∈ 我方听口；
       - 副露后切一张仍听牌、且手里仍留 ≥1 白；
-      - 切法：在所有“切后仍听”的弃张里，选所在搭子进张面最窄的（孤立/窄口优先）。
+      - 切法：在所有“切后仍听”的弃张里，选所在搭子进张面最窄的（孤立/窄口优先）；
+        但能弃白保爆头的组合优先于“弃最窄非白”。
     不满足 → (None, None)。
     """
     from hzbot.engine.eval_hand import tenpai_waits
@@ -459,6 +462,12 @@ def claim_reform(ctx):
         rem = list(ids)
         for _ in range(2):
             rem.remove(ctx.tile)
+        # 白富余飘优先：碰后弃 1 白仍“任意即胡(爆头)”→ 碰并切白记飘
+        if rem.count(BAI) >= 1:
+            _wa = list(rem)
+            _wa.remove(BAI)
+            if win_any_draw(_wa, melds + [{"kind": "peng", "tiles": [tcode] * 3}]):
+                return {"action": "peng", "tile": tcode}, "白"
         keep_tenpai = []
         for d in sorted(set(rem)):
             if d == BAI:
@@ -478,6 +487,12 @@ def claim_reform(ctx):
             rem = list(ids)
             for cc in (c1, c2):
                 rem.remove(parse([cc])[0])
+            # 白富余飘优先：吃后弃 1 白仍“任意即胡(爆头)”→ 吃并切白记飘
+            if rem.count(BAI) >= 1:
+                _wa = list(rem)
+                _wa.remove(BAI)
+                if win_any_draw(_wa, melds + [{"kind": "chi", "tiles": sorted([tcode, c1, c2])}]):
+                    return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]}, "白")
             keep_tenpai = []
             for d in sorted(set(rem)):
                 if d == BAI:
