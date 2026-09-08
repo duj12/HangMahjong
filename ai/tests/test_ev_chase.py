@@ -56,10 +56,11 @@ class EvChaseTest(unittest.TestCase):
         cfg = EvConfig(min_wall_after_tail=50, hu_margin=3.0, p_anywin=0.5)
         self.assertIsNone(self._c(_WIN_2BAI, wall=60, tail=20, cfg=cfg))
 
-    def test_drift_coef_lowered_to_1_no_pass(self):
-        # fan-calc 若校准为"飘不额外翻"(coef=1) → 两白切白不跑赢现番 → hu
-        ff = FanFactors(drift_coef=1)
-        self.assertIsNone(self._c(_WIN_2BAI, wall=60, tail=20, pending=True, ff=ff))
+    def test_no_ev_gate_drift_when_structural(self):
+        # 无脑飘：结构性可飘(切白后仍任意即胡)且墙够 → 无条件弃胡切白；fan/drift 因子不再决定
+        ff = FanFactors(drift_coef=1, baotou_coef=1)
+        self.assertEqual(self._c(_WIN_2BAI, wall=60, tail=20, pending=True, ff=ff),
+                         {"action": "pass", "discard": BAI})
 
 
 class EvChaseBaotouSevenTest(unittest.TestCase):

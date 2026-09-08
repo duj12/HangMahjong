@@ -45,9 +45,10 @@ def chase(
     factors: FanFactors | None = None,
     cfg: EvConfig | None = None,
 ):
-    """判胡点 EV 决策：返回 {"action":"pass","discard":BAI}（弃胡切白飘）或 None（hu）。
+    """判胡点财飘（用户口径：**摸到可飘就无脑飘，不加 EV 门**）。
 
-    仅当"切一张白后 13-3M 仍任意即胡(爆头)"才可能飘（用户口径：切白后不保任意即胡=白搭）。
+    只要"切一张白后 13-3M 仍任意即胡(爆头)"就弃胡切白飘（返回 {"action":"pass","discard":BAI}）；
+    唯一不飘 = 切白后不保任意即胡(白搭) 或 墙太浅没摸牌机会(wall-tail<min_wall_after_tail)。
     conc14_ids：摸后 14-3M 暗牌 id（含刚摸那张，含白）。melds：副露 dict 列表。
     """
     ids = list(conc14_ids)
@@ -55,24 +56,15 @@ def chase(
     if BAI not in ids:
         return None
     cfg = cfg or EvConfig()
-    ff = factors or FanFactors()
     if wall_remaining - tail < cfg.min_wall_after_tail:
         return None
-
-    f_now = compute_fan_tally(ids, melds, seat_baotou=pending_baotou,
-                              seat_drift=0, seat_is_dealer=False, factors=ff).fan
-    f_base = compute_fan_tally(ids, melds, seat_baotou=False,
-                               seat_drift=0, seat_is_dealer=False, factors=ff).fan
 
     after = ids[:]
     after.remove(BAI)                     # 切一张白
     if not win_any_draw(after, melds):
         return None                       # 切白后不是任意即胡 → 不飘（飘的前提不满足）
-    # 切白后仍任意即胡：下一自摸 = 爆头(×2) × 飘(×2)
-    target = f_base * ff.drift_coef * ff.baotou_coef
-    if target * cfg.p_anywin > f_now * cfg.hu_margin:
-        return {"action": "pass", "discard": BAI}
-    return None
+    # 切白后仍任意即胡：有飘必飘——无脑弃胡切白，等下一自摸 = 爆头 × 飘（不再比较 fan/margin）
+    return {"action": "pass", "discard": BAI}
 
 
 def chase_baotou(
