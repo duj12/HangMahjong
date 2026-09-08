@@ -96,4 +96,20 @@ class Client:
 
     async def post(self, path: str, body=None, *, timeout: float | None = None):
         return await self.request("POST", path, body=body, timeout=timeout, urgent=True)
-        return await self.request("POST", path, body=body)
+
+    async def sse_frames(self, path: str):
+        """消费 /api/games/{id}/notify 的 SSE 流，逐帧 yield（dict 或原样 payload）。"""
+        url = self._client.base_url.join(path)
+        async with self._client.stream("GET", str(url), timeout=None) as resp:
+            async for line in resp.aiter_lines():
+                line = line.strip()
+                if not line.startswith("data:"):
+                    continue                       # ':' keepalive / 空行忽略
+                payload = line[5:].strip()
+                if not payload:
+                    continue
+                try:
+                    import json  # noqa: PLC0415
+                    yield json.loads(payload)
+                except Exception:  # noqa: BLE001
+                    yield payload

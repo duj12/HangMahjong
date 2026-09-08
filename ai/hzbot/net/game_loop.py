@@ -104,6 +104,9 @@ class GamePlayer:
         self._plan_start = None           # 决策线程开始时刻
         self._plan_ms = 0.0               # 最近一次决策耗时(ms)
         self._last_act = None             # 最近一次成功提交的动作（代打现场用）
+        self._want_chi = None             # 想吃但等 response_chi：{tile,key,deadline,passed_peng}
+        self._window_busy = False         # 窗口快照判定 single-flight
+        self._wake_seq = 0                # 最近 SSE notify seq（调试用）
 
     # ---- 基础 ----
     async def _poll(self, seq: int):
@@ -122,6 +125,7 @@ class GamePlayer:
         self._sync(board)
         if self._is_dealer_turn(board):
             await self._decide(_Turn(self.hand, None, False, self.melds))
+        notify_task = asyncio.create_task(self._notify_loop())
         try:
             while True:
                 if self._needs_resync:
@@ -141,6 +145,7 @@ class GamePlayer:
                              self.cfg.role, self.gid, self.seat, net, self.end_scores)
                     self.policy.on_game_end(self.gid, {"scores": self.end_scores,
                                                        "net": net})
+                    notify_task.cancel()
                     return
                 if res.get("pending"):
                     continue
@@ -152,7 +157,10 @@ class GamePlayer:
                         await self._decide(_Turn(self.hand, None, False, self.melds))
                 else:
                     await self._apply_events(res.get("events") or [])
+                if self._want_chi is not None:
+                    await self._window_check()   # 主轮询兜底：SSE 之外也尝试取窗
         except GameOverSignal:
+            notify_task.cancel()
             self.policy.on_game_end(self.gid, {"scores": self.end_scores})
             return
 
@@ -509,7 +517,9 @@ class GamePlayer:
                      ";".join(f"{m.get('kind')}:{''.join(m.get('tiles') or [])}"
                               for m in self.melds) or "-")
             self._claimed.add(key)
-            await self._try_chi_in_window(action, key)
+            # 等 SSE 唤醒 + response_chi 再提交（吃窗在碰窗后开启；见 _notify_loop/_try_take_chi）
+            self._want_chi = {"tile": tile, "key": key, "deadline": time.monotonic() + 2.0,
+                              "passed_peng": False}
             return
         elif a == "gang_ming":
             action = {"action": "gang", "tile": tile}
@@ -522,32 +532,32 @@ class GamePlayer:
         else:
             self._needs_resync = True  # 碰被拒 → 本地手牌可能漂移，安排重同步
 
-    async def _try_chi_in_window(self, action: dict, key):
-        """吃：只在权威快照确证“response_chi 且本座在窗且 server last_discard=目标张”时提交。
+    # ---- SSE notify + 窗口事件驱动：吃等 response_chi 才提交，不再主动轮询找窗 ----
+    async def _notify_loop(self):
+        """订阅 /api/games/{id}/notify：每次状态变更收到 seq 即醒来检查响应窗口。
 
-        去掉“碰窗未走就盲发”的必然 409；每步从权威快照对齐手牌/重算付张；窗口内 409 短重试。
-        - 碰(1s)→吃(1s)窗固定；本座在上家常在 response_peng 的 responding → 先显式 pass，
-          到 response_chi 再提交吃（静默会被自动 pass 记"已响应"→吃变重复提交 409）。
-        - 任一 409 会打快照诊断（phase/responding/last_discard/目标），便于定位为何没吃上。
+        SSE 断开无害：短暂等待后自动重连；主轮询仍负责收事件兜底。
         """
-        import asyncio
-        import time
-        from hzbot.strategy.claim import chi_consumes
+        while True:
+            try:
+                async for frame in self.client.sse_frames(f"/api/games/{self.gid}/notify"):
+                    if isinstance(frame, dict):
+                        self._wake_seq = frame.get("seq", self._wake_seq)
+                    if self._want_chi is not None:
+                        await self._window_check()
+            except Exception:  # noqa: BLE001 SSE 断开/网络抖动：退避后重连
+                await asyncio.sleep(1.0)
 
-        tile = action.get("tile", "")
-
-        def _payload(hand):
-            want = [c for c in (action.get("tiles") or []) if c in hand]
-            if len(want) != 2:
-                opts = chi_consumes(tile, hand)
-                want = list(opts[0]) if opts else []
-            return want, {"action": "chi", "tile": tile, "tiles": want} if len(want) == 2 \
-                else None
-
-        # 低频封顶轮询（最多 ~8 次全量快照），避免高并发下吃窗轮询挤占出牌提交（吃可丢、弃牌不能丢）
-        max_polls = 8
-        peng_passed = False
-        for _ in range(max_polls):
+    async def _window_check(self):
+        """有“想吃”待定时，拉一次权威快照判窗：response_chi→提交；response_peng→先 pass。"""
+        if self._window_busy or self._want_chi is None:
+            return
+        self._window_busy = True
+        try:
+            want = self._want_chi
+            if time.monotonic() > want["deadline"]:
+                self._want_chi = None
+                return
             try:
                 b = await self._full_snapshot()
             except Exception:  # noqa: BLE001
@@ -556,36 +566,40 @@ class GamePlayer:
             resp = list(getattr(b, "responding_seats", None) or [])
             bdisc = getattr(b, "last_discard", None)
             if phase == "response_peng":
-                if self.seat in resp and not peng_passed:
-                    peng_passed = True
+                if self.seat in resp and not want["passed_peng"]:
+                    want["passed_peng"] = True
                     await self._submit({"action": "pass", "tile": ""})
-                await asyncio.sleep(0.08)
-                continue
+                return                               # 碰窗走满后 SSE 再唤醒
             if phase == "response_chi" and self.seat in resp:
-                if bdisc != tile:
-                    log.info("[%s] %s 吃窗口但不是目标张 disc=%s want=%s → 放弃",
-                             self.cfg.role, self.gid, bdisc, tile)
+                if bdisc != want["tile"]:
+                    self._want_chi = None            # 不是目标张/已被占 → 放弃
                     return
                 self._sync(b)
-                want, payload = _payload(list(b.my_hand or []))
-                if payload is None:
+                from hzbot.strategy.claim import chi_consumes  # noqa: PLC0415
+                hand = list(b.my_hand or [])
+                cons = [c for c in (want.get("consumes") or []) if c in hand]
+                if len(cons) != 2:
+                    opts = chi_consumes(want["tile"], hand)
+                    cons = list(opts[0]) if opts else []
+                if len(cons) != 2:
+                    self._want_chi = None
                     return
-                for _ in range(3):
-                    ok = await self._submit(payload)
-                    if ok:
+                payload = {"action": "chi", "tile": want["tile"], "tiles": cons}
+                for _ in range(2):
+                    if await self._submit(payload):
+                        self._want_chi = None
                         log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
                         return
-                    log.warning("[%s] %s chi 窗口内409 尝试; phase=%s resp=%s disc=%s want=%s",
-                                self.cfg.role, self.gid, phase, resp, bdisc, tile)
                     await asyncio.sleep(0.05)
+                self._want_chi = None
                 self._needs_resync = True
                 return
-            # 非吃窗（已被碰走/已进 draw/其它响应）→ 放弃本次吃
-            log.info("[%s] %s 非吃窗 phase=%s resp=%s disc=%s → 放弃吃 %s",
-                     self.cfg.role, self.gid, phase, resp, bdisc, tile)
-            return
+            if phase not in ("response_peng", "response_chi"):
+                self._want_chi = None                # 已进 draw/别家碰走 → 放弃
+        finally:
+            self._window_busy = False
 
-    async def _hu_verify(self):
+
         """提交 hu 前的权威复核：拉全量快照对齐手牌，确认"轮到我可自摸胡"且权威手成胡。
 
         返回：hu 动作 dict | "not_win"(我可胡时刻但权威手非胡) | "no_moment"(非我可胡时刻)。
