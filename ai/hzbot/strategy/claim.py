@@ -468,6 +468,13 @@ def claim_reform(ctx):
             _wa.remove(BAI)
             if win_any_draw(_wa, melds + [{"kind": "peng", "tiles": [tcode] * 3}]):
                 return {"action": "peng", "tile": tcode}, "白"
+        # ② 弃一张非白 → 立即任意即胡(爆头听)：副露后进爆头听，下一摸任意即胡（有爆必爆接到副露回合）
+        _peng_meld = {"kind": "peng", "tiles": [tcode] * 3}
+        for d in sorted(set(x for x in rem if x != BAI)):
+            _aa = list(rem)
+            _aa.remove(d)
+            if win_any_draw(_aa, melds + [_peng_meld]):
+                return {"action": "peng", "tile": tcode}, ids2codes([d])[0]
         keep_tenpai = []
         for d in sorted(set(rem)):
             if d == BAI:
@@ -493,6 +500,14 @@ def claim_reform(ctx):
                 _wa.remove(BAI)
                 if win_any_draw(_wa, melds + [{"kind": "chi", "tiles": sorted([tcode, c1, c2])}]):
                     return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]}, "白")
+            # ② 弃一张非白 → 立即任意即胡(爆头听)：副露后进爆头听，下一摸任意即胡
+            _chi_meld = {"kind": "chi", "tiles": sorted([tcode, c1, c2])}
+            for d in sorted(set(x for x in rem if x != BAI)):
+                _aa = list(rem)
+                _aa.remove(d)
+                if win_any_draw(_aa, melds + [_chi_meld]):
+                    return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]},
+                            ids2codes([d])[0])
             keep_tenpai = []
             for d in sorted(set(rem)):
                 if d == BAI:

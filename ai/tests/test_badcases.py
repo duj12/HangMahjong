@@ -1,0 +1,106 @@
+"""追番 badcase 样例回归集 —— 每个样例都是真实复盘/决策拍板过的牌型。
+
+目的：以后任何改动都回归这些用例，确保不破坏：
+  正常胡牌 / 财飘(切白飘) / 有爆必爆(追爆头) / 追七对爆头 / 单白七对爆头 /
+  副露白富余飘 / 副露后弃孤张进爆头听 / k1 双白拒胡的“弃张选择(切字牌保两面)”。
+
+跑法（纳入全量 unittest 自动执行）：
+  python -m unittest tests.test_badcases
+"""
+from __future__ import annotations
+
+import re
+import types
+import unittest
+
+from hzbot.engine.tiles import ids2codes, parse
+from hzbot.strategy.ev import chase, chase_baotou
+from hzbot.strategy.claim import claim_reform
+
+
+def L(s):
+    """紧凑码串 -> id 列表（含字牌）。"""
+    return parse(re.findall(r"[1-9][wbt]|东|南|西|北|中|发|白", s))
+
+
+def C(s):
+    """紧凑码串 -> 码串列表（副露/ctx 用）。"""
+    return ids2codes(L(s))
+
+
+_WALL = 60
+_TAIL = 30
+# 常见 meld 容器
+_M2_W = [{"kind": "chi", "tiles": ["1w", "2w", "3w"]}, {"kind": "chi", "tiles": ["6w", "7w", "8w"]}]
+
+
+class HuBadcaseTest(unittest.TestCase):
+    """判胡点（chase/chase_baotou）与直接胡的样例。"""
+
+    # 1) 正常胡牌：无白平胡 → 直接 hu（ev 两函数都 None）
+    def test_normal_hu_no_white(self):
+        h = L("1w2w3w4w5w6w7w8w9w1b2b3b1t1t")     # 无白 4面子+将
+        self.assertIsNone(chase(h, [], pending_baotou=False, wall_remaining=_WALL, tail=_TAIL))
+        self.assertIsNone(chase_baotou(h, [], pending_baotou=False, wall_remaining=_WALL, tail=_TAIL))
+
+    # 2) 财飘：4 面子 + 2 白，切白后仍任意即胡 → 无脑切白飘
+    def test_drift_two_white_cut(self):
+        h = L("1w2w3w4w5w6w7w8w9w1b2b3b白白")
+        self.assertEqual(chase(h, [], pending_baotou=False, wall_remaining=_WALL, tail=_TAIL),
+                         {"action": "pass", "discard": parse(["白"])[0]})
+
+    # 4) 有爆必爆 · 普通平胡成功样例（1d6ee16 文档）111w45689b3378t白白 → 拒胡拆差搭追爆头
+    #    （弃张具体是谁交给 §4E“切法”，这里只锁“仍会拒胡”；保两面/切字牌的判据由 test_chase_k1_* 锁）
+    def test_chase_baotou_plain_success(self):
+        h = L("1w1w1w4b5b6b8b9b3t3t7t8t白白")
+        r = chase_baotou(h, [], pending_baotou=False, wall_remaining=_WALL, tail=_TAIL)
+        self.assertIsNotNone(r)
+        self.assertEqual(r["action"], "pass")
+        self.assertIn(r["discard"], (parse([x])[0] for x in ("8b", "9b", "3t")))
+
+    # 5) 追七对爆头：7788w8b116t799t白白 摸 6t（白补两单）→ 弃 8b 进任意即胡
+    def test_chase_seven_pairs_baotou(self):
+        h = L("7w7w8w8w8b1t1t6t6t7t9t9t白白")
+        r = chase_baotou(h, [], pending_baotou=False, wall_remaining=_WALL, tail=_TAIL)
+        self.assertEqual(r, {"action": "pass", "discard": parse(["8b"])[0]})
+
+    # 6) 单白七对（6自然对+孤张+白）→ 弃孤张 7t 进任意即胡
+    def test_chase_single_white_seven(self):
+        h = L("1w1w2w2w3w3w4w4w5w5w6w6w7t白")
+        r = chase_baotou(h, [], pending_baotou=False, wall_remaining=_WALL, tail=_TAIL)
+        self.assertEqual(r, {"action": "pass", "discard": parse(["7t"])[0]})
+
+    # 7) k1 双白拒胡的“弃张选择”：6t7t西西北北白白 + 2 chi —— 切字牌(西/北)保 67 两面，不拆 6t/7t
+    def test_chase_k1_cut_honor_keep_two_sided(self):
+        h = L("6t7t西西北北白白")
+        r = chase_baotou(h, _M2_W, pending_baotou=False, wall_remaining=_WALL, tail=_TAIL)
+        self.assertIsNotNone(r)
+        self.assertIn(r["discard"], (parse(["西"])[0], parse(["北"])[0]))
+
+
+class ClaimBadcaseTest(unittest.TestCase):
+    """副露窗口样例。"""
+
+    def _ctx(self, hand_codes, melds, tile_code, *, up=False):
+        return types.SimpleNamespace(conc=tuple(hand_codes), melds=list(melds),
+                                     tile=parse([tile_code])[0], catch_play=False,
+                                     up_player=up, chi_count=0)
+
+    # 9) 副露白富余飘：234w12334567b白白 上家打 2b → 吃 + 弃白（保持任意即胡=飘）
+    def test_claim_white_drift_prefer(self):
+        hand = C("2w3w4w1b2b3b3b4b5b6b7b白白")
+        for t in ("2b", "5b", "8b"):
+            act, d = claim_reform(self._ctx(hand, [], t, up=True))
+            self.assertEqual(act["action"], "chi", t)
+            self.assertEqual(d, "白", t)
+
+    # 8) 碰北后该弃孤张 7t 进爆头听，不再弃西西：7t西西 北北白白 + 2chi 碰北
+    def test_claim_after_meld_cut_to_baotou(self):
+        hand = C("7t西西北北白白")
+        act, d = claim_reform(self._ctx(hand, _M2_W, "北"))
+        self.assertEqual(act["action"], "peng")
+        self.assertEqual(d, "7t")          # 弃 7t → 剩西西白白 = 任意即胡(爆头听)
+
+
+if __name__ == "__main__":
+    unittest.main()

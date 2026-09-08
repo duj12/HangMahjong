@@ -18,7 +18,28 @@ from dataclasses import dataclass
 from hzbot.engine.eval_hand import win_any_draw
 from hzbot.engine.hu import is_chiitoi_ids
 from hzbot.engine.scoring import FanFactors, compute_fan_tally
-from hzbot.engine.tiles import BAI, counts
+from hzbot.engine.tiles import BAI, counts, suit_of
+
+_SUITS_LOHI = ((0, 8), (9, 17), (18, 26))
+
+
+def _most_expendable(cands, ids):
+    """弃张平手时挑“最该切”的（§4 E 口径：切孤张/字牌、保留两面活搭）。
+
+    目的：追爆头弃胡时别再把两面（如 67t）当 id 最小拆了——字牌先切，其次同花色邻张越少
+    （孤张/边张）越先切，尽量保留进张面广的搭子。返回弃张 id（cands 里必有）。
+    """
+    c = counts(ids)
+
+    def key(d):
+        s = suit_of(d)
+        if s is None:                      # 字牌：无邻，最可弃
+            return (0, d)
+        lo, hi = _SUITS_LOHI[s]
+        nb = (1 if lo <= d - 1 <= hi and c[d - 1] else 0) + \
+             (1 if lo <= d + 1 <= hi and c[d + 1] else 0)
+        return (1 + nb, d)                 # 孤张(1) < 单邻边张(2) < 两面(3)；同档按 id 兜底
+    return min(cands, key=key)
 
 
 @dataclass
@@ -95,9 +116,6 @@ def chase_baotou(
     n_white = ids.count(BAI)
     need = 13 - 3 * m
 
-    def _immediate(after):
-        return win_any_draw(after, melds)
-
     def _one_draw_to_any(after):
         """A 能否"再摸一张(真/白) → 最优弃一 → 任意即胡"（双白拆搭→靠再摸收紧到爆头听）。"""
         if len(after) != need:
@@ -124,18 +142,21 @@ def chase_baotou(
         return False
 
     # 候选弃张里挑“能最快到任意即胡”的：0=立刻(有爆必爆)，1=再摸一把(仅普通双白旧扩展)
-    best_d, best_k = None, 9
+    best_k, cands = 9, []
     for d in sorted(set(x for x in ids if x != BAI)):
         after = list(ids)
         after.remove(d)
         if len(after) != need:
             continue
-        k = 0 if _immediate(after) else (1 if _one_draw_to_any(after) else 9)
+        k = 0 if win_any_draw(after, melds) else (1 if _one_draw_to_any(after) else 9)
         if k < best_k:
-            best_k, best_d = k, d
+            best_k, cands = k, [d]
+        elif k == best_k:
+            cands.append(d)
     if best_k == 0:
-        return {"action": "pass", "discard": best_d}   # 有爆必爆：任意牌型，弃一张即任意即胡
+        return {"action": "pass", "discard": _most_expendable(cands, ids)}   # 有爆必爆：任意牌型
     if best_k == 1 and not is_chiitoi and n_white >= 2:
-        # 旧扩展：普通平胡“双白拆搭、再摸一把收紧到爆头听”才追；七对/单白不做这种投机
-        return {"action": "pass", "discard": best_d}
+        # 旧扩展：普通平胡“双白拆搭、再摸一把收紧到爆头听”才追；
+        # 弃张选“最该切”的：字牌孤张/边张先切，保留两面活搭（§4 E 口径），不再按 id 平手。
+        return {"action": "pass", "discard": _most_expendable(cands, ids)}
     return None
