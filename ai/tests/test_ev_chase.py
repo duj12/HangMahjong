@@ -21,9 +21,11 @@ _WIN_2BAI = parse("1w2w3w4w5w6w7w8w9w1b2b3b白白")
 # 4 面子 + 1t白对（白是唯一将的一半）：切白即退听（白承载听）
 _WIN_BAI_ESSENTIAL = parse("1w2w3w4w5w6w7w8w9w1b2b3b1t白")
 _PLAIN = parse("1w2w3w4w5w6w7w8w9w1b2b3b1t1t")      # 无白
-# 现场：7788w8b116t799t白白 摸 6t → 白补两单的七对(fan2)；弃 8b/7t 即任意即胡
+# 现场：7788w8b116t799t白白 摸 6t → 白补两单的七对；弃 8b/7t 即任意即胡
 _WIN7_WHITE_PATCH = parse("7w7w8w8w8b1t1t6t6t7t9t9t白白")
-# 高番七对参照：5 自然对 + 4 白（豪华，fan>2）
+# 单白七对：6 自然对 + 7t 孤张 + 1 白（白补 7t 成对）；弃 7t 即“6对+1白”任意即胡
+_WIN7_ONE_WHITE = parse("1w1w2w2w3w3w4w4w5w5w6w6w7t白")
+# 高番七对参照：5 自然对 + 4 白（豪华，无“弃一张即任意即胡”）
 _WIN7_RICH = parse("1w1w2w2w3w3w4w4w5w5w白白白白")
 _Z = (0,) * 34
 
@@ -61,24 +63,30 @@ class EvChaseTest(unittest.TestCase):
 
 
 class EvChaseBaotouSevenTest(unittest.TestCase):
-    """chase_baotou：低番基础七对（白补单成对、fan=2）可弃胡追爆头；
-    豪华/高番七对与墙浅仍保守直接胡。"""
+    """chase_baotou “有爆必爆”：任意牌型(含七对/白补对)，弃一张能**立即**任意即胡就追爆头；
+    唯一不追 = 墙太浅没有摸牌机会；无立即爆头机会则直接胡。"""
 
     def _cb(self, hand, *, wall=60, tail=30, cfg=None):
         return chase_baotou(hand, [], pending_baotou=False,
                             wall_remaining=wall, tail=tail, cfg=cfg)
 
-    def test_low_seven_pairs_chase_baotou(self):
-        # 现场：7788w8b116t799t白白 摸 6t = 白补两单的七对(fan2)；弃 8b 立即任意即胡 → 追爆头
+    def test_two_white_seven_pairs_chase_baotou(self):
+        # 现场：7788w8b116t799t白白 摸 6t = 白补两单的七对；弃 8b 立即任意即胡 → 追爆头
         r = self._cb(_WIN7_WHITE_PATCH)
         self.assertEqual(r, {"action": "pass", "discard": parse("8b")[0]})
 
-    def test_low_seven_pairs_shallow_wall_hu(self):
-        self.assertIsNone(self._cb(_WIN7_WHITE_PATCH, wall=5, tail=0))
+    def test_one_white_seven_pairs_chase_baotou(self):
+        # 单白七对：弃 7t 剩 6自然对+1白 → 任意即胡 → 也追（不要求 ≥2 白）
+        r = self._cb(_WIN7_ONE_WHITE)
+        self.assertEqual(r, {"action": "pass", "discard": parse("7t")[0]})
 
-    def test_rich_seven_pairs_still_hu(self):
-        # 高番七对（5自然对+4白，fan>2）→ 保守不弃胡追爆头
+    def test_no_immediate_baotou_seven_pairs_hu(self):
+        # 豪华(5自然对+4白)：无“弃一张即任意即胡”→ 直接胡（不是因番被卡）
         self.assertIsNone(self._cb(_WIN7_RICH, wall=60, tail=30))
+
+    def test_shallow_wall_hu(self):
+        # 墙浅=没摸牌机会 → 不追，直接胡
+        self.assertIsNone(self._cb(_WIN7_WHITE_PATCH, wall=5, tail=0))
 
 
 class _PassHuStub:
