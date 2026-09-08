@@ -18,13 +18,14 @@ import sys
 from hzbot.config import PlayerConfig, load_tokens
 from hzbot.net.http import Client
 from hzbot.net.lifecycle import TERMINAL, TournamentBot
-from hzbot.strategy.base import BaselinePolicy, Policy, RandomPolicy
+from hzbot.strategy.base import BaselinePolicy, Policy, RandomPolicy, TsumogiriPolicy
 from hzbot.strategy.hz import HzPolicy
 from hzbot.strategy.smart import SmartPolicy, SmartV3Policy
 
 POLICIES: dict[str, type[Policy]] = {
     "baseline": BaselinePolicy,
     "random": RandomPolicy,
+    "tsumogiri": TsumogiriPolicy,   # 摸切占位（诊断用：单 smart 账号隔离实验）
     # 策略族统一命名：smart1(原 hz) / smart2(原 smart) / smart3 / smart4(+mortal)
     "smart1": HzPolicy,
     "smart2": SmartPolicy,

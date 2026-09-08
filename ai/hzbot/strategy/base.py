@@ -112,6 +112,25 @@ class BaselinePolicy(Policy):
         return None
 
 
+class TsumogiriPolicy(Policy):
+    """极简摸切：刚摸就打（抓打圈同理）、不吃/碰/杠/胡，决策近零。
+
+    网络行为诊断用：给“其余席位”填一个不做任何牌技决策、动作最少的占位 bot，
+    用来隔离观测单个真实 smart 账号 10 并发的表现。
+    """
+
+    name = "tsumogiri"
+    hu_on_win = False
+
+    def decide(self, board: "Board") -> dict | None:
+        if board.drawn_tile:                     # 摸切：摸啥打啥
+            return {"action": "discard", "tile": board.drawn_tile}
+        hand = list(board.my_hand or [])
+        if hand:                                  # 无摸（庄开/副露后）：打最后一张
+            return {"action": "discard", "tile": hand[-1]}
+        return None
+
+
 class RandomPolicy(Policy):
     """基准：出牌随机挑一张（catch_play 只能打刚摸的），窗口过。"""
 
