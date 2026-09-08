@@ -30,6 +30,7 @@ class HuCtx:
     visible: tuple = ()
     wall_remaining: int = 0
     tail: int = 0
+    catch_play: bool = False           # 本座是否处于“别家飘财/打白后的抓打圈”里（被圈者）
 
     @property
     def white_count(self) -> int:

@@ -102,5 +102,30 @@ class ClaimBadcaseTest(unittest.TestCase):
         self.assertEqual(d, "7t")          # 弃 7t → 剩西西白白 = 任意即胡(爆头听)
 
 
+class CatchPlayForceHuTest(unittest.TestCase):
+    """别家飘财后的抓打圈里，摸到能胡必须护（不许无脑飘/追爆头再放飘家跑）。"""
+
+    def _hu(self, hand, *, catch):
+        from hzbot.strategy.base import HuCtx
+        from hzbot.strategy.smart import SmartV3Policy
+
+        ctx = HuCtx(conc14=tuple(L(hand)), melds=(), pending_baotou=False,
+                    visible=(0,) * 34, wall_remaining=_WALL, tail=_TAIL, catch_play=catch)
+        return SmartV3Policy().decide_hu(ctx)
+
+    def test_catch_force_hu_even_driftable(self):
+        # 财飘牌型（平时会切白飘）→ 抓打圈里必须胡
+        self.assertEqual(self._hu("1w2w3w4w5w6w7w8w9w1b2b3b白白", catch=True), "hu")
+
+    def test_catch_force_hu_even_chaseable(self):
+        # 追爆头牌型（平时会拒胡追爆头）→ 抓打圈里必须胡
+        self.assertEqual(self._hu("7w7w8w8w8b1t1t6t6t7t9t9t白白", catch=True), "hu")
+
+    def test_no_catch_still_drift(self):
+        # 非抓打圈 → 照旧无脑切白飘
+        self.assertEqual(self._hu("1w2w3w4w5w6w7w8w9w1b2b3b白白", catch=False),
+                         {"action": "pass", "discard": parse(["白"])[0]})
+
+
 if __name__ == "__main__":
     unittest.main()

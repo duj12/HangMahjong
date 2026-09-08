@@ -141,8 +141,11 @@ class SmartV3Policy(SmartPolicy):
 
     def decide_hu(self, ctx):
         """判胡点：① 财飘(切白×2，若仍任意即胡) ② 追爆头(弃一张改任意即胡，HZ_NO_BAOTOU=1 关)
-        都不满足 → 恒胡。"""
+        都不满足 → 恒胡。**别家飘财后的抓打圈里 → 必须护(胡)，不追**（让飘家继续跑会输大）。"""
         if not getattr(self, "enable_chase", True):
+            return "hu"
+        if getattr(ctx, "catch_play", False):
+            # 别家打白进抓打圈、本座被圈：摸到能胡就护（不许无脑飘/追爆头再放飘家跑）
             return "hu"
         from hzbot.strategy.ev import chase, chase_baotou
 

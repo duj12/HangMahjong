@@ -368,7 +368,8 @@ class _Game:
         return HuCtx(
             conc14=tuple(parse(seat.conc)), melds=tuple(dict(m) for m in seat.melds),
             pending_baotou=seat.pending_baotou, visible=tuple(self.pub),
-            wall_remaining=self.wall.remaining(), tail=self.tail)
+            wall_remaining=self.wall.remaining(), tail=self.tail,
+            catch_play=(self.catch_discarder >= 0 and self.catch_discarder != seat_idx))
 
     def _ask_hu(self, seat_idx: int) -> str:
         """摸后可胡：问策略要"hu"还是弃胡追番(pass)。返回 "win"|"action"|"discarded"。
