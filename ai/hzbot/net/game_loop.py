@@ -619,6 +619,25 @@ class GamePlayer:
             return "not_win"
         return {"action": "hu", "tile": b.drawn_tile}
 
+    async def _hu_verify(self):
+        """提交 hu 前的权威复核：拉全量快照对齐手牌，确认“轮到我可自摸胡”且权威手成胡。
+
+        返回：hu 动作 dict | "not_win"(我可胡时刻但权威手非胡) | "no_moment"(非我可胡时刻)。
+        """
+        try:
+            b = await self._full_snapshot()
+        except Exception:  # noqa: BLE001
+            return "no_moment"
+        self._sync(b)
+        if not (b.phase == "draw" and b.turn == self.seat and b.drawn_tile):
+            return "no_moment"
+        hand = list(b.my_hand or [])
+        if b.drawn_tile not in hand:
+            return "no_moment"
+        if not win_from_state(parse(hand), b.my_melds or []):
+            return "not_win"
+        return {"action": "hu", "tile": b.drawn_tile}
+
     # ---- 决策 ----
     def _decide_hu_decline(self):
         """问 decide_hu（V3/V4 财飘+追爆头）：返回要弃的牌码（拒胡）或 None（照常胡）。
