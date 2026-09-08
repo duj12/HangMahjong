@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import sys
 import time
 from collections import Counter
@@ -126,8 +127,16 @@ class GamePlayer:
         if self._is_dealer_turn(board):
             await self._decide(_Turn(self.hand, None, False, self.melds))
         notify_task = asyncio.create_task(self._notify_loop())
+        closed_at = None   # 上批真实内容的处理起点（测“处理→决策→再武装”的摄入闭环时长）
         try:
             while True:
+                if closed_at is not None:
+                    closed_ms = (time.monotonic() - closed_at) * 1000.0
+                    if closed_ms > 1200:
+                        # 摄入闭环过长=长轮询重新武装偏晚，新事件会积压到窗口外（服务端代打高危）
+                        log.warning("[%s] %s 摄入闭环 %.0fms(>1.2s)——长轮询重武装偏晚，新事件易积压超窗",
+                                    self.cfg.role, self.gid, closed_ms)
+                    closed_at = None
                 if self._needs_resync:
                     self._needs_resync = False
                     try:
@@ -148,7 +157,11 @@ class GamePlayer:
                     notify_task.cancel()
                     return
                 if res.get("pending"):
+                    # 空等(≤30s 无新事件)回来：随机退避再武装——多桌的“~30s 空等到期”若同秒回满
+                    # 长轮询会戳穿每用户限频桶触发连锁 429 → 摄入被拖超窗；错峰即消。
+                    await asyncio.sleep(random.uniform(0.15, 0.9))
                     continue
+                closed_at = time.monotonic()   # 有真实内容：从此计“处理/决策/复核”时长
                 if res.get("snapshot"):
                     self.cursor = res.get("seq", self.cursor)
                     b = Board(res["snapshot"])
@@ -604,45 +617,6 @@ class GamePlayer:
         finally:
             self._window_busy = False
 
-
-        """提交 hu 前的权威复核：拉全量快照对齐手牌，确认"轮到我可自摸胡"且权威手成胡。
-
-        返回：hu 动作 dict | "not_win"(我可胡时刻但权威手非胡) | "no_moment"(非我可胡时刻)。
-        目的：杜绝本地事件漂移导致的假胡提交（真服 409→漏胡）；若复核后仍被拒则属判胡口径差。
-        """
-        try:
-            b = await self._full_snapshot()
-        except Exception:  # noqa: BLE001 —— 拉不到快照不冒险提交
-            return "no_moment"
-        self._sync(b)
-        if not (b.phase == "draw" and b.turn == self.seat and b.drawn_tile):
-            return "no_moment"
-        hand = list(b.my_hand or [])
-        if b.drawn_tile not in hand:
-            return "no_moment"
-        if not win_from_state(parse(hand), b.my_melds or []):
-            return "not_win"
-        return {"action": "hu", "tile": b.drawn_tile}
-
-    async def _hu_verify(self):
-        """提交 hu 前的权威复核：拉全量快照对齐手牌，确认“轮到我可自摸胡”且权威手成胡。
-
-        返回：hu 动作 dict | "not_win"(我可胡时刻但权威手非胡) | "no_moment"(非我可胡时刻)。
-        """
-        try:
-            b = await self._full_snapshot()
-        except Exception:  # noqa: BLE001
-            return "no_moment"
-        self._sync(b)
-        if not (b.phase == "draw" and b.turn == self.seat and b.drawn_tile):
-            return "no_moment"
-        hand = list(b.my_hand or [])
-        if b.drawn_tile not in hand:
-            return "no_moment"
-        if not win_from_state(parse(hand), b.my_melds or []):
-            return "not_win"
-        return {"action": "hu", "tile": b.drawn_tile}
-
     # ---- 决策 ----
     def _decide_hu_decline(self):
         """问 decide_hu（V3/V4 财飘+追爆头）：返回要弃的牌码（拒胡）或 None（照常胡）。
@@ -681,38 +655,42 @@ class GamePlayer:
         if getattr(self.policy, "needs_trace", False):
             turn.mjai_trace = tuple(self._tr) if self._tr_ok else None
             turn.mjai_initial = list(self._initial13) if self._tr_ok else None
-        # 出牌决策(可能含 mortal 咨询等阻塞同步逻辑)放线程执行：本桌等待不冻结主循环/其它桌
-        action = await asyncio.to_thread(self._plan_action, turn, _force_discard)
+        # 出牌决策(可能含 mortal 咨询等阻塞同步逻辑)放线程执行：本桌等待不冻结主循环/其它桌。
+        # 探针计时（_plan_start/_plan_ms 此前从未写入，是死字段——这里真正打点）：
+        self._plan_start = time.monotonic()
+        try:
+            action = await asyncio.to_thread(self._plan_action, turn, _force_discard)
+        finally:
+            self._plan_ms = (time.monotonic() - self._plan_start) * 1000.0
+            self._plan_start = None
         if action is None:
             return
         if action.get("action") in ("discard", "hu", "gang"):
             vis = self._visible34()
             pub = ",".join(f"{ids2codes([i])[0]}:{n}" for i, n in enumerate(vis) if n)
-            log.info("[diag] %s %s 决策=%s 手=%s 副露=%s 可见={%s}", self.cfg.role, self.gid,
+            log.info("[diag] %s %s 决策=%s 手=%s 副露=%s 可见={%s} 决策耗时%.0fms",
+                     self.cfg.role, self.gid,
                      action, "".join(ids2codes(sorted(parse(turn.my_hand)))),
                      ";".join(f"{m.get('kind')}:{''.join(m.get('tiles') or [])}"
-                              for m in turn.melds) or "-", pub)
+                              for m in turn.melds) or "-", pub, self._plan_ms)
         if action["action"] == "hu":
-            verified = await self._hu_verify()
-            if isinstance(verified, dict):
-                decline = await asyncio.to_thread(self._decide_hu_decline)
-                if decline:
-                    # 拒胡追爆头/财飘：改弃那张（仍在窗口内），放弃本次胡
-                    log.info("[%s] %s 拒胡(decide_hu) → 弃 %s", self.cfg.role, self.gid, decline)
-                    if await self._submit({"action": "discard", "tile": decline}):
-                        return
-                action = verified                  # 权威手确认成胡 → 提交
-            elif verified == "not_win":
-                log.warning("[%s] %s 本地判胡但权威手非胡 → 按权威手正常决策 "
-                            "hand=%s drawn=%s melds=%s",
-                            self.cfg.role, self.gid, self.hand, self.last_drawn,
-                            self.melds)
-                catch = bool((getattr(turn, "catch_play", False)))
-                await self._decide(_Turn(list(self.hand), self.last_drawn, catch,
-                                         self.melds), _retried=True)
+            # P2：不再每次预拉全量快照复核（那是 1 条 GET，其 429 退避会把“摸到即胡张”拖超窗被代打、
+            # 错过胡）。假胡交给服务端 409 → 下方“快照重同步 + 权威重判补交”兜底。
+            decline = await asyncio.to_thread(self._decide_hu_decline)
+            if decline:
+                # 拒胡追爆头/财飘：改弃那张（仍在窗口内），放弃本次胡
+                log.info("[%s] %s 拒胡(decide_hu) → 弃 %s", self.cfg.role, self.gid, decline)
+                if await self._submit({"action": "discard", "tile": decline}):
+                    return
+                # 拒胡的弃张也被 409 → 快照兜底按权威手出牌，不反悔回头胡
+                b = await self._full_snapshot()
+                self._sync(b)
+                if b.phase == "draw" and b.turn == self.seat and self.seat >= 0:
+                    catch = bool((b.god or {}).get("catch_play"))
+                    await self._decide(_Turn(list(b.my_hand), b.drawn_tile, catch,
+                                             b.my_melds or []), _retried=True,
+                                       _force_discard=True)
                 return
-            else:
-                return                             # 非我可胡时刻：等权威事件
         if await self._submit(action):
             return
         if _retried:
@@ -725,6 +703,14 @@ class GamePlayer:
             return
         if b.phase == "draw" and b.turn == self.seat and self.seat >= 0:
             catch = bool((b.god or {}).get("catch_play"))
+            if action["action"] == "hu":
+                # hu 被 409（本地漂移/判胡口径差）：权威手真可胡 → 补交一次避免漏胡
+                bh = list(b.my_hand or [])
+                if b.drawn_tile in bh and win_from_state(parse(bh), b.my_melds or []):
+                    log.warning("[%s] %s hu 409 但权威手成胡 → 补交", self.cfg.role, self.gid)
+                    if await self._submit({"action": "hu", "tile": b.drawn_tile}):
+                        return
+                log.warning("[%s] %s hu 409 权威手非胡 → 按权威手出牌", self.cfg.role, self.gid)
             # hu/gang 被 409（口径/墙尾禁杠等）→ 回退为直接出牌，避免重复提交
             force = action["action"] in ("hu", "gang")
             await self._decide(_Turn(list(b.my_hand), b.drawn_tile, catch, b.my_melds or []),
@@ -784,6 +770,11 @@ class GamePlayer:
         try:
             resp = await self.client.post(f"/api/games/{self.gid}/action", action)
             if action.get("action") == "discard":
+                if self._pending_since is not None:
+                    _dt = (time.monotonic() - self._pending_since) * 1000.0
+                    if _dt > 1000:
+                        log.warning("[%s] %s 弃牌提交距摸牌 %.0fms(>1s)——决策/复核吃掉大部分出牌窗口",
+                                    self.cfg.role, self.gid, _dt)
                 self._await_self_discard = True   # 我方弃牌已提交，等对应 tile_discarded 事件
                 self._pending_since = None        # 已行动，不再计入待行动时长
                 self._last_act = f"discard:{action.get('tile')}"
