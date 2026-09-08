@@ -101,6 +101,22 @@ class ClaimBadcaseTest(unittest.TestCase):
         self.assertEqual(act["action"], "peng")
         self.assertEqual(d, "7t")          # 弃 7t → 剩西西白白 = 任意即胡(爆头听)
 
+    # 真服第19局：碰东 + 吃5w(567w) 前手 1b2b3b4t5t6t8t6w7w白 → 吃后该弃孤张 8t 进爆头听
+    # （旧代码弃 2b 拆了 123b → 丢爆头；② 修后弃 8t 留 123b+456t+白 = 任意即胡）
+    def test_claim_chi5w_keep_123b_cut_8t(self):
+        pre = C("1b2b3b4t5t6t8t6w7w白")
+        act, d = claim_reform(self._ctx(pre, [{"kind": "peng", "tiles": ["东"] * 3}],
+                                            "5w", up=True))
+        self.assertEqual(act["action"], "chi")
+        self.assertEqual(d, "8t")
+        # 弃 8t 后 123b+456t+白(单)+碰东+吃567w → 任意即胡
+        from hzbot.strategy.claim import claim_reform as _cr  # noqa
+        from hzbot.engine.eval_hand import win_any_draw
+        after = L("1b2b3b4t5t6t白")
+        melds = [{"kind": "peng", "tiles": ["东"] * 3},
+                 {"kind": "chi", "tiles": ["5w", "6w", "7w"]}]
+        self.assertTrue(win_any_draw(after, melds))
+
 
 class GangBaotouTest(unittest.TestCase):
     """杠爆先杠：摸到可杠(补杠/暗杠)且抽掉后仍任意即胡(补摸必胡=杠上花+爆头) → 应杠而非胡。"""
