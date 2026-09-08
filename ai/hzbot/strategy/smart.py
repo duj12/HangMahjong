@@ -147,6 +147,9 @@ class SmartV3Policy(SmartPolicy):
         if getattr(ctx, "catch_play", False):
             # 别家打白进抓打圈、本座被圈：摸到能胡就护（不许无脑飘/追爆头再放飘家跑）
             return "hu"
+        # §4A：已在爆头听(pending_baotou)，只有“摸到白”才财飘；摸真牌成胡 = 爆头自摸，直接胡
+        if getattr(ctx, "pending_baotou", False) and not getattr(ctx, "drawn_white", False):
+            return "hu"
         from hzbot.strategy.ev import chase, chase_baotou
 
         r = chase(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,

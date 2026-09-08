@@ -31,6 +31,7 @@ class HuCtx:
     wall_remaining: int = 0
     tail: int = 0
     catch_play: bool = False           # 本座是否处于“别家飘财/打白后的抓打圈”里（被圈者）
+    drawn_white: bool = False          # 本次摸到的牌是否为白（财神）
 
     @property
     def white_count(self) -> int:

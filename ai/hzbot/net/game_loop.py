@@ -337,6 +337,10 @@ class GamePlayer:
                     log.info("[%s] %s 我胡 detail=%s", self.cfg.role, self.gid, det)
             elif etype == "tile_drawn":
                 if seat == self.seat and tile:
+                    # 本地算爆头听（摸前）：不依赖服务端 god.baotou（真服偶发没置 True → 摸真牌被追爆头误拒）
+                    if tile != _BAI_CODE:
+                        from hzbot.engine.eval_hand import win_any_draw  # noqa: PLC0415
+                        self._baotou = win_any_draw(parse(self.hand), self.melds)
                     self.hand.append(tile)
                     self.last_drawn = tile
                     self._last_self_draw = tile
@@ -670,7 +674,8 @@ class GamePlayer:
                         visible=tuple(self._visible34()),
                         wall_remaining=self._wall_rem, tail=0,
                         catch_play=(self.catch_discarder >= 0
-                                    and self.catch_discarder != self.seat))
+                                    and self.catch_discarder != self.seat),
+                        drawn_white=(self.last_drawn == _BAI_CODE))
             r = fn(ctx)
         except Exception:  # noqa: BLE001 拒胡异常一律兜底照胡
             return None

@@ -167,7 +167,7 @@ class Smart3DecideHuTest(unittest.TestCase):
 
         p = SmartV3Policy()
         ctx = HuCtx(conc14=tuple(_WIN_2BAI), melds=(), pending_baotou=True,
-                    visible=_Z, wall_remaining=60, tail=20)
+                    visible=_Z, wall_remaining=60, tail=20, drawn_white=True)
         self.assertEqual(p.decide_hu(ctx), {"action": "pass", "discard": BAI})
         p.enable_chase = False
         self.assertEqual(p.decide_hu(ctx), "hu")

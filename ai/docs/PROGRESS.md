@@ -44,6 +44,12 @@
   例：南南南+8b8b8b(碰)、手里第 4 张 8b，摸白成胡但 补杠8b→杠爆 34/34 必成——旧代码 能胡先 hu/
   拒胡追爆头弃 5b，从没先杠。实现 `ev.find_gang_baotou`（补杠把碰升格 gang_bu；抓打圈禁补杠只许
   暗杠；畸形/无候选不误触）+ net `_plan_action` + sim `_draw_and_check` 接“杠爆先杠”。全量 187 绿。
+- **爆头听摸真牌必须胡（2026-09-09，真服 t_f079 b0 第4局）**：朱雀在爆头听连续摸 4b/北/6b/7t/5w/5b
+  每张都 `拒胡→弃<该张>`——net `self._baotou` 只信服务端 `god.baotou`，该局未置 True → `decide_hu`
+  把爆头听当普通听跑 chase_baotou，“弃掉刚摸的牌仍任意即胡”→误拒爆头。修：
+  ① net 每次自摸**本地**用 `win_any_draw(摸前手)` 重算 `_baotou`；
+  ② `HuCtx.drawn_white` 字段 + V3 `decide_hu`：`pending_baotou 且 摸非白 → 直接 hu`（§4A：只有摸白
+  才财飘）。sim `_hu_ctx` 同步。全量 190 绿。
 
 ### net 代打根治（2026-09-08 午后，双房真服定位；进行中）
 - **问题**：真服 M10 并发下周期出现“服务端代打”（出牌 3s 窗没交上动作）。

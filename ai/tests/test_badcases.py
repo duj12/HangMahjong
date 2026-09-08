@@ -165,5 +165,27 @@ class CatchPlayForceHuTest(unittest.TestCase):
                          {"action": "pass", "discard": parse(["白"])[0]})
 
 
+class BaotouDrawMustHuTest(unittest.TestCase):
+    """已在爆头听(pending_baotou)：摸真牌=爆头必须胡；只有摸白才财飘（§4A）。"""
+
+    def _hu(self, hand, *, pending, drawn_white):
+        from hzbot.strategy.base import HuCtx
+        from hzbot.strategy.smart import SmartV3Policy
+
+        ctx = HuCtx(conc14=tuple(L(hand)), melds=(), pending_baotou=pending,
+                    visible=(0,) * 34, wall_remaining=_WALL, tail=_TAIL,
+                    drawn_white=drawn_white)
+        return SmartV3Policy().decide_hu(ctx)
+
+    def test_baotou_draw_real_tile_must_hu(self):
+        # 真服 case：爆头听摸到北（真牌）→ 必须 hu，不许拒胡去追爆头
+        self.assertEqual(self._hu("4b5b6b3t4t5t北白", pending=True, drawn_white=False), "hu")
+
+    def test_baotou_draw_white_still_drift(self):
+        # 爆头听摸到白 → 照旧财飘（切白记飘）
+        self.assertEqual(self._hu("1w2w3w4w5w6w7w8w9w1b2b3b白白", pending=True, drawn_white=True),
+                         {"action": "pass", "discard": parse(["白"])[0]})
+
+
 if __name__ == "__main__":
     unittest.main()
