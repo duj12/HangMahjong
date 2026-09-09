@@ -268,18 +268,9 @@ class _Game:
             self.trace.append(("gang_bu", seat_idx, parse([code])[0]))
         else:                                     # gang_ming：claim 窗口，target=刚才的出牌者
             self.trace.append(("gang_ming", seat_idx, self.last_discarder, parse([code])[0]))
-        if kind == "gang_bu":
-            for i, md in enumerate(seat.melds):
-                if md.get("kind") == "peng" and (md.get("tiles") or [""])[0] == code:
-                    del seat.melds[i]
-                    break
-            seat.melds.append({"kind": "gang_bu", "tiles": [code] * 4})
-            for _ in range(n):
-                seat.conc.remove(code)
-        else:
-            seat.melds.append({"kind": kind, "tiles": [code] * 4})
-            for _ in range(n):
-                seat.conc.remove(code)
+        # 手/副露变更走共享实现（engine.state）：补杠把原 peng 升格为杠
+        from hzbot.engine import state as _state  # noqa: PLC0415
+        _state.apply_gang(seat.conc, seat.melds, code, kind[5:])
         add = {"gang_an": 4, "gang_ming": 3, "gang_bu": 1}[kind]
         self.pub[parse([code])[0]] += add
         self._last_draw[seat_idx] = None          # 杠后非“刚摸即打”语义，摸切由补摸重设
@@ -289,9 +280,8 @@ class _Game:
         seat = self.seats[seat_idx]
         code = self.last_discard
         self.trace.append(("peng", seat_idx, self.last_discarder, parse([code])[0]))
-        seat.melds.append({"kind": "peng", "tiles": [code] * 3})
-        for _ in range(2):
-            seat.conc.remove(code)
+        from hzbot.engine import state as _state  # noqa: PLC0415
+        _state.apply_peng(seat.conc, seat.melds, code)
         self.pub[parse([code])[0]] += 2   # 河牌已 +1，这里补 2
         self._last_draw[seat_idx] = None  # 碰后出牌非“摸切”
 
@@ -301,10 +291,8 @@ class _Game:
         code = self.last_discard
         self.trace.append(("chi", seat_idx, self.last_discarder, parse([code])[0],
                            tuple(parse(consumes))))
-        run = sorted([code] + list(consumes), key=lambda c: parse([c])[0])
-        seat.melds.append({"kind": "chi", "tiles": run})
-        for c in consumes:
-            seat.conc.remove(c)
+        from hzbot.engine import state as _state  # noqa: PLC0415
+        _state.apply_chi(seat.conc, seat.melds, code, consumes)
         for c in consumes:                      # 河牌已 +1，付张各补 1
             self.pub[parse([c])[0]] += 1
         self._last_draw[seat_idx] = None        # 吃后出牌非“摸切”

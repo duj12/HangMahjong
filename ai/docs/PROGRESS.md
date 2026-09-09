@@ -50,6 +50,12 @@
   ① net 每次自摸**本地**用 `win_any_draw(摸前手)` 重算 `_baotou`；
   ② `HuCtx.drawn_white` 字段 + V3 `decide_hu`：`pending_baotou 且 摸非白 → 直接 hu`（§4A：只有摸白
   才财飘）。sim `_hu_ctx` 同步。全量 190 绿。
+- **net 补杠记账漏删 peng（2026-09-09，真服 t_ba94 b0 第24局）**：碰1t→暗杠1w→补杠1t 后本地留
+  peng+gang_bu 两副 → 面子数虚高 → 手/听全错 → 乱拆 2w。修 `_book_meld`(gang_bu 升格删 peng)。
+- **sim/net 记账共享化（2026-09-09）**：新建 `hzbot/engine/state.py`（peng/chi/an/ming/bu 对
+  hand+melds 的纯变更，含补杠升格）——net `_book_meld` 与 sim `_apply_peng/_apply_chi/_do_gang`
+  **都改调它**，消除“同一规则两套实现漂移”这一整类 net bug 的温床。新增 `tests/test_state.py`
+  （5 项共享记账用例）。全量 196 绿。
 
 ### net 代打根治（2026-09-08 午后，双房真服定位；进行中）
 - **问题**：真服 M10 并发下周期出现“服务端代打”（出牌 3s 窗没交上动作）。

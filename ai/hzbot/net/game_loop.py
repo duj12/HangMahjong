@@ -471,36 +471,26 @@ class GamePlayer:
         return True
 
     def _book_meld(self, ev):
-        """本地记账自己的副露事件（权威）。"""
+        """本地记账自己的副露事件（权威）——手/副露变更走共享实现（engine.state），
+        sim/net 同一份，避免“补杠漏删 peng”这类两套实现漂移。"""
+        from hzbot.engine import state as _state  # noqa: PLC0415
+
         etype, tile = ev.get("type"), ev.get("tile")
         data = ev.get("data") or {}
         tiles = data.get("tiles") or []
         if etype == "peng":
             if tile:
-                for _ in range(2):
-                    self._remove_one(tile)
-            self.melds.append({"kind": "peng", "tiles": [tile, tile, tile]})
+                _state.apply_peng(self.hand, self.melds, tile)
             self._need_discard = True
         elif etype == "chi":
             used = [t for t in tiles if t != tile]  # 河牌不来自手
-            for t in used:
-                self._remove_one(t)
-            self.melds.append({"kind": "chi", "tiles": tiles or [tile]})
+            _state.apply_chi(self.hand, self.melds, tile, used,
+                             run_tiles=tiles or [tile])
             self._need_discard = True
         elif etype == "gang":
             kind = data.get("kind", "ming")
-            remove_n = {"an": 4, "bu": 1, "ming": 3}.get(kind, 3)
-            if kind == "bu":
-                # 补杠(加杠) = 原碰升格为杠：删本地原 peng 副露（否则与 gang_bu 重复计一副，
-                # 本地面子数虚高 → 听/胡/进张全算错，会乱拆对子）
-                for i, md in enumerate(self.melds):
-                    if md.get("kind") == "peng" and (md.get("tiles") or [""])[0] == tile:
-                        del self.melds[i]
-                        break
-            for _ in range(remove_n):
-                if tile:
-                    self._remove_one(tile)
-            self.melds.append({"kind": "gang_%s" % kind, "tiles": [tile] * 4})
+            if tile:
+                _state.apply_gang(self.hand, self.melds, tile, kind)
             # 杠后服务端补摸 tile_drawn → 不在此处出牌
             self._need_discard = False
         else:
