@@ -358,7 +358,8 @@ class _Game:
             pending_baotou=seat.pending_baotou, visible=tuple(self.pub),
             wall_remaining=self.wall.remaining(), tail=self.tail,
             catch_play=(self.catch_discarder >= 0 and self.catch_discarder != seat_idx),
-            drawn_white=(bool(seat.conc) and seat.conc[-1] == BAI_CODE))
+            drawn_white=(bool(seat.conc) and seat.conc[-1] == BAI_CODE),
+            is_dealer=(seat_idx == self.dealer))
 
     def _ask_hu(self, seat_idx: int) -> str:
         """摸后可胡：问策略要"hu"还是弃胡追番(pass)。返回 "win"|"action"|"discarded"。

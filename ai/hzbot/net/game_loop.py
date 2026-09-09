@@ -672,7 +672,8 @@ class GamePlayer:
                         wall_remaining=self._wall_rem, tail=0,
                         catch_play=(self.catch_discarder >= 0
                                     and self.catch_discarder != self.seat),
-                        drawn_white=(self.last_drawn == _BAI_CODE))
+                        drawn_white=(self.last_drawn == _BAI_CODE),
+                        is_dealer=(self._dealer == self.seat))
             r = fn(ctx)
         except Exception:  # noqa: BLE001 拒胡异常一律兜底照胡
             return None

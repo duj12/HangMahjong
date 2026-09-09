@@ -213,5 +213,39 @@ class BaotouDrawMustHuTest(unittest.TestCase):
                          {"action": "pass", "discard": parse(["白"])[0]})
 
 
+class DealerNoK1ChaseTest(unittest.TestCase):
+    """庄家判胡点只做确定性(k0/财飘)；k1 投机“双白拆搭等再摸”庄家直接胡。闲家照旧。"""
+
+    def _decide(self, hand, is_dealer):
+        from hzbot.strategy.base import HuCtx
+        from hzbot.strategy.smart import SmartV3Policy
+
+        ctx = HuCtx(conc14=tuple(L(hand)), melds=(), pending_baotou=False,
+                    visible=(0,) * 34, wall_remaining=_WALL, tail=_TAIL,
+                    is_dealer=is_dealer)
+        return SmartV3Policy().decide_hu(ctx)
+
+    # 111w45689b3378t白白：仅 k1（无 k0），非爆头听 → 闲家可拆搭追爆头，庄家直接胡
+    _K1 = "1w1w1w4b5b6b8b9b3t3t7t8t白白"
+
+    def test_k1_only_non_dealer_chases(self):
+        r = self._decide(self._K1, is_dealer=False)
+        self.assertEqual(r["action"], "pass")
+
+    def test_k1_only_dealer_hu(self):
+        self.assertEqual(self._decide(self._K1, is_dealer=True), "hu")
+
+    def test_k0_immediate_dealer_still_chases(self):
+        # 可弃一张立即任意即胡(k0)：庄家也追（确定性）
+        h = "7w7w8w8w8b1t1t6t6t7t9t9t白白"
+        r = self._decide(h, is_dealer=True)
+        self.assertEqual(r["action"], "pass")
+
+    def test_drift_dealer_still_chases(self):
+        # 财飘(切白仍任意即胡) 确定性：庄家也追
+        r = self._decide("1w2w3w4w5w6w7w8w9w1b2b3b白白", is_dealer=True)
+        self.assertEqual(r, {"action": "pass", "discard": parse(["白"])[0]})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -152,6 +152,7 @@ def chase_baotou(
     wall_remaining: int = 0,
     tail: int = 0,
     cfg: EvConfig | None = None,
+    allow_k1: bool = True,
 ):
     """判胡点爆头追番（STRATEGY §4 B）——**有爆必爆**：任意牌型，只要判胡点能"弃一张非白 →
     任意即胡(爆头听)"就弃胡追爆头；唯一不追 = 墙太浅(没摸牌机会/末盘)。
@@ -216,8 +217,9 @@ def chase_baotou(
             cands.append(d)
     if best_k == 0:
         return {"action": "pass", "discard": _most_expendable(cands, ids)}   # 有爆必爆：任意牌型
-    if best_k == 1 and not is_chiitoi and n_white >= 2:
+    if allow_k1 and best_k == 1 and not is_chiitoi and n_white >= 2:
         # 旧扩展：普通平胡“双白拆搭、再摸一把收紧到爆头听”才追；
         # 弃张选“最该切”的：字牌孤张/边张先切，保留两面活搭（§4 E 口径），不再按 id 平手。
+        # 庄家(allow_k1=False)不做这种投机——庄胡×8，自摸能胡就胡，不赌“再摸一把”爆头。
         return {"action": "pass", "discard": _most_expendable(cands, ids)}
     return None

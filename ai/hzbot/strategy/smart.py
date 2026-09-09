@@ -158,7 +158,8 @@ class SmartV3Policy(SmartPolicy):
             return r
         if getattr(self, "enable_baotou_chase", os.environ.get("HZ_NO_BAOTOU") != "1"):
             r = chase_baotou(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
-                             wall_remaining=ctx.wall_remaining, tail=ctx.tail)
+                             wall_remaining=ctx.wall_remaining, tail=ctx.tail,
+                             allow_k1=not getattr(ctx, "is_dealer", False))
             if r:
                 return r
         return "hu"
