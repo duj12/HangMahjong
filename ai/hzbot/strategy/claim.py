@@ -82,6 +82,16 @@ def chi_consumes(discard_code: str, conc_codes) -> list[tuple[str, str]]:
     return out
 
 
+def _is_ryanmen(a: int, b: int) -> bool:
+    """付张两枚是否构成“两面好型”(23~78 顺搭)：邻张、且不在边 (12/89)。
+
+    远态 chi 用它：吃两面会把好型做死、浪费日后自摸/再吃机会 → 远态不吃；
+    愚形(坎张 46/79、边张 12/89)无此顾虑 → 远态也能吃。
+    """
+    lo, hi = sorted((a, b))
+    return hi - lo == 1 and lo % 9 not in (0, 7)
+
+
 # ---- 共用纪律谓词（net 与 sim 同一套口径）----
 
 def left_unseen(conc_codes, visible: tuple, tile: int) -> int:
@@ -267,13 +277,14 @@ def ming_gang_claim(ctx: ClaimCtx) -> dict | None:
 # ---- Smart 决策（P3b 口径）----
 
 def value_claim(ctx: ClaimCtx) -> dict | None:
-    """Smart 副露决策：已听态对成型杠张直接明杠（=补杠口径，博 ×2+杠上花），
-    其余情形先碰/保守吃。
-
-    纪律先行：财神不可碰吃 / 抓打圈不 claim / 吃只上家且 ≤2 摊 / 承诺七对不 open。
-    牌效：**碰/吃后能成爆头(win_any_draw)必收**（含绝张启发式不作废，用户口径）；否则
-    - 吃：**必须严格推进向听(向听-1)且浅态(≤2向听)才吃**——听牌态(0向听)非爆头一律不吃；
-    - 碰：浅态明确推进(向听-1)/已听不破听且质量不降（换听/转爆头）才收；n==2 绝张不碰。
+    """Smart 副露决策（2026-09-10 口径）：
+    - **暗刻(手 3 张) + 别家打第 4 张**：听牌圈(0 向听)→直接明杠（杠后仍听才杠）；**未听→先碰**
+      ——收成明刻、多出的那张留手当普通浮张（先留着不丢，不必当孤张急着切），碰后不退向听(不劣)才碰；
+    - **对子(n==2) + 别家打第 3 张**：远态也碰 —— 明刻=“补杠种子”（之后自摸第 4 张可补杠 ×2+补摸），
+      碰后不退向听(不劣)就收；绝张不碰；
+    - **吃**：严格推进向听(向听-1)才吃；**两面好型(23~78)远态(≥2 向听)不吃**（好型留着自摸/日后吃），
+      愚形(坎张/边张 46/79/12/89)远态也能吃；听牌态(0 向听)非爆头一律不吃。
+    纪律：财神不可碰吃 / 抓打圈不 claim / 吃只上家且 ≤2 摊 / 承诺七对不 open。
     """
     conc_ids = _ids(ctx.conc)
     melds = list(ctx.melds)
@@ -288,25 +299,35 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
     if not melds and seven_committed(conc_ids):
         return None
 
-    # 明杠（claim 窗口杠别人第 4 张）：与补杠同口径——已听且杠后仍听才杠。
-    # （先于碰/副露改听：爆头/财飘态若杠后仍任意即胡，明杠 > 白碰/过，别漏杠上花。）
-    if n >= 3 and ctx.wall_remaining > ctx.tail and _ming_gang_ok(conc_ids, melds, tile):
-        return {"action": "gang_ming", "tile": _code(tile)}
+    s0 = shanten(conc_ids, melds).best
 
-    # 碰（先碰：手里留第 4 张待补杠）。
-    if n >= 2:
+    # ---- 暗刻(n==3，别家打第 4 张)：听牌圈直接明杠；未听先碰（留张浮张） ----
+    if n >= 3:
+        if ctx.wall_remaining > ctx.tail and _ming_gang_ok(conc_ids, melds, tile):
+            return {"action": "gang_ming", "tile": _code(tile)}   # 0向听 & 杠后仍听
+        if s0 >= 1:
+            meld2 = {"kind": "peng", "tiles": [_code(tile)] * 3}
+            s_a, h_a = _open_hand(conc_ids, melds, [tile, tile], meld2)  # 拿 2 留 1 当浮张
+            if h_a is not None and s_a <= s0:          # 碰后不退向听(不劣)才碰
+                return {"action": "peng", "tile": _code(tile)}
+        return None                      # 已听但杠拆听 / 未听但碰后退向听 → 过（不白碰/不白杠）
+
+    # ---- 对子(n==2，别家打第 3 张)：远态也碰 —— 明刻 = 补杠种子 ----
+    if n == 2:
         meld2 = {"kind": "peng", "tiles": [_code(tile)] * 3}
         # 能吃碰去爆头 → 一定碰（先于绝张等启发式，用户口径）
         if _reaches_baotou(conc_ids, melds, [tile, tile], meld2):
             return {"action": "peng", "tile": _code(tile)}
-        if n == 2 and left_unseen(ctx.conc, ctx.visible, tile) <= 0:
-            return None                  # 绝张不碰（非爆头）
+        if left_unseen(ctx.conc, ctx.visible, tile) <= 0:
+            return None                  # 绝张不碰（第 4 张已亮/死，补不了杠）
         s_a, h_a = _open_hand(conc_ids, melds, [tile, tile], meld2)
         if h_a is not None and _accept_open(conc_ids, melds, ctx.visible,
-                                            s_a, h_a, len(melds) + 1):
+                                            s_a, h_a, len(melds) + 1,
+                                            allow_same_shanten=True):
             return {"action": "peng", "tile": _code(tile)}
 
-    # chi（保守：不推进向听的一律不吃——听牌态(0)只有能成爆头才吃）
+    # chi：愚形(坎张 46/79、边张 12/89)远态也能吃(只要严格推进向听)；**两面好型远态(≥2向听)
+    # 不吃**——好型留着自摸/日后吃，别用吃把它做死（用户口径 2026-09-10）。
     if ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None:
         for paid in chi_consumes(_code(tile), ctx.conc):
             pay_ids = [parse([c])[0] for c in paid]
@@ -315,10 +336,12 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
             if _reaches_baotou(conc_ids, melds, pay_ids, meld2):
                 return {"action": "chi", "tile": _code(tile),
                         "consumes": [c for c in paid]}
+            if _is_ryanmen(pay_ids[0], pay_ids[1]) and s0 >= 2:
+                continue                 # 吃两面 = 把两面好型拆死 → 远态不吃
             s_a, h_a = _open_hand(conc_ids, melds, pay_ids, meld2)
             if h_a is not None and _accept_open(
                     conc_ids, melds, ctx.visible, s_a, h_a, len(melds) + 1,
-                    allow_tenpai_retune=False):
+                    allow_tenpai_retune=False):   # 愚形可远态吃；已听(0)非爆头仍不吃
                 return {"action": "chi", "tile": _code(tile),
                         "consumes": [c for c in paid]}
     return None
@@ -326,12 +349,15 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
 
 def _accept_open(conc_ids: list[int], melds, visible: tuple,
                  s_a: int, h_a: list[int], m2: int,
-                 allow_tenpai_retune: bool = True) -> bool:
+                 allow_tenpai_retune: bool = True,
+                 allow_same_shanten: bool = False) -> bool:
     """开副露的接受判据（与“过”相比）：
     - 开后任意摸即胡(win_any_draw 爆头必胡) → 收（含 已听转爆头）。
     - 已听(S0==0)：默认只收“仍是听态 且 质量不降/成爆头”的换听，绝不退听；
       ``allow_tenpai_retune=False``（chi 用）→ 听牌态不再允许同级换听，非爆头一律过。
-    - 未听：只收向听严格下降 且 从浅态(≤2向听)开（远态不吃碰）。
+    - 未听：**严格推进(向听-1)就收、深浅不限**（远态吃/碰推进也吃碰）；同级(不退向听)
+      仅在 ``allow_same_shanten=True`` 时收 —— 那是“对子留料碰/暗刻先碰留浮张”的用户口径，
+      吃与普通碰不收同级。
     """
     if win_any_draw(h_a, melds + [{"kind": "_eval", "tiles": []}]):
         return True
@@ -343,9 +369,11 @@ def _accept_open(conc_ids: list[int], melds, visible: tuple,
             return False
         return (_wait_value(h_a, melds + [{"kind": "_eval", "tiles": []}], visible)
                 >= _wait_value(conc_ids, melds, visible))
-    if s_a >= s0:
+    if s_a > s0:
         return False
-    return s0 <= 2
+    if s_a < s0:
+        return True
+    return allow_same_shanten
 
 
 def value_gang(ctx: GangCtx) -> dict | None:

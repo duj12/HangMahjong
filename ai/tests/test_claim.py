@@ -1,13 +1,14 @@
 """P3b claim/gang 决策层单测（strategy/claim + sim 接线）。
 
-覆盖用户口径：
-- 明杠=补杠口径（n==3 且已听、杠后仍听 → 直接明杠博 ×2/杠上花；否则先碰/过；
-  legacy 无条件明杠=对照）
-- chi 保守：只上家、≤2 摊、绝张不碰
+覆盖用户口径（2026-09-10）：
+- 暗刻(手 3 张)+别家打第 4 张：听牌圈(0向听)→直接明杠；未听→先碰(留 1 张浮张)；
+  legacy 无条件明杠=对照
+- 对子(2 张)+别家打第 3 张：远态也碰(明刻=补杠种子)；绝张不碰
+- 吃：严格推进向听即吃、深浅不限；chi 保守（只上家、≤2 摊）
 - 护七对不 open（碰杀七对）
 - 暗杠分情况（七对/远态捏、已听杠）
 - 补杠等窗口（已听→补杠博杠上花；远态捏 + 弃牌保护第 4 张）
-- sim 接线：已听杠张 resolve 为 gang_ming；Smart 整局确定性
+- sim 接线：听圈杠张 resolve 为 gang_ming；Smart 整局确定性
 """
 from __future__ import annotations
 
@@ -65,20 +66,55 @@ class ClaimValueTest(unittest.TestCase):
         act = value_claim(_claim(_NEAR_3X5B, "5b"))
         self.assertEqual(act, {"action": "gang_ming", "tile": "5b"})
 
-    def test_ming_gang_blocked_when_kong_breaks_tenpai(self):
-        # 0 向听但杠张跨"顺+对"复用（456b+55 里的三张 5b）→ 明杠会拆听 → 不杠，退回碰判断
+    def test_kong_breaks_tenpai_then_no_claim(self):
+        # 0 向听但杠张跨"顺+对"复用（456b+55 里的三张 5b）→ 明杠会拆听、碰也拆 → 过（不白碰）
         hand = ["4b", "5b", "6b", "5b", "5b", "1w", "2w", "3w",
                 "7w", "8w", "9w", "3b", "4b"]
-        act = value_claim(_claim(hand, "5b"))
-        self.assertIsNotNone(act)
-        self.assertNotEqual(act["action"], "gang_ming")
+        self.assertIsNone(value_claim(_claim(hand, "5b")))
 
-    def test_ming_gang_blocked_when_not_tenpai(self):
-        # 非听(1 向听) n==3 → 已听 gate 拦：不杠（可退回先碰/过）
+    def test_nontenpai_independent_trip_claims_peng(self):
+        # 未听(1 向听)、独立死刻 + 别家打第 4 张 → **先碰**(收明刻、多出那张留手当浮张)，不直接明杠
         hand = ["5b"] * 3 + ["1w", "2w", "3w", "4w", "5w", "6w", "东", "东", "北", "9t"]
         act = value_claim(_claim(hand, "5b"))
-        if act is not None:
-            self.assertNotEqual(act["action"], "gang_ming")
+        self.assertEqual(act, {"action": "peng", "tile": "5b"})
+
+    def test_far_independent_trip_claims_peng(self):
+        # 2 向听、555b 独立死刻 → 先碰（浮张留着，不退向听即可收）
+        hand = ["5b"] * 3 + ["1w", "2w", "3w", "4w", "5w", "6w", "东", "北", "中", "发"]
+        act = value_claim(_claim(hand, "5b"))
+        self.assertEqual(act, {"action": "peng", "tile": "5b"})
+
+    def test_far_pair_peng_any_shanten(self):
+        # 远态(≥3 向听)对子也碰——碰成明刻=补杠种子（远态不设浅态上限）
+        h3 = ["2w", "2w", "4b", "5b", "6b", "7w", "8w", "9w", "东", "北", "中", "1t", "9t"]
+        h4 = ["2w", "2w", "1b", "3b", "5b", "7b", "9b", "1t", "3t", "5t", "东", "北", "中"]
+        for h in (h3, h4):
+            act = value_claim(_claim(h, "2w"))
+            self.assertEqual(act, {"action": "peng", "tile": "2w"}, h)
+
+    def test_far_penchan_chi_taken(self):
+        # 远态(3 向听)愚形(边张 12→123)也能吃：只要严格推进向听(向听-1)
+        hand = ["1w", "2w", "2t", "3t", "3t", "1t", "4b", "3b", "9b", "6t", "5w", "4w", "北"]
+        act = value_claim(_claim(hand, "3w", up=True))
+        self.assertEqual(act["action"], "chi")
+        self.assertEqual(act["consumes"], ["1w", "2w"])
+
+    def test_far_kanchan_chi_taken(self):
+        # 远态(3 向听)愚形(坎张 79→789)也能吃
+        hand = ["7b", "4b", "3t", "5t", "西", "2t", "1w", "7t", "西", "4b", "北", "7w", "9w"]
+        act = value_claim(_claim(hand, "8w", up=True))
+        self.assertEqual(act["action"], "chi")
+
+    def test_far_ryanmen_chi_blocked(self):
+        # 远态(3 向听)两面好型(34→345)不吃——好型留着自摸/日后吃，别拆死
+        hand = ["南", "6t", "9b", "3t", "1w", "7t", "2w", "4t", "4b", "8b", "8b", "3w", "4w"]
+        self.assertIsNone(value_claim(_claim(hand, "5w", up=True)))
+
+    def test_near_ryanmen_chi_taken(self):
+        # 近态(1 向听)两面好型可以吃(推进进听)
+        hand = ["8t", "3t", "9t", "1t", "2t", "2w", "7t", "6b", "6b", "1w", "1b", "3w", "4w"]
+        act = value_claim(_claim(hand, "5w", up=True))
+        self.assertEqual(act["action"], "chi")
 
     def test_chi_only_from_up_player(self):
         self.assertEqual(value_claim(_claim(_CHI_1SHANTEN, "3w", up=True))["action"], "chi")
