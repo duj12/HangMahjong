@@ -113,7 +113,7 @@ class GamePlayer:
         self._wake_seq = 0                # 最近 SSE notify seq（调试用）
         # SSE 窗直 claim（碰/明杠）：事件摄入常被 429 拖 >1s 而 miss 1s 碰窗 —— notify 时直接
         # 瞄快照、response_peng 窗内立刻提交（transport-only，决策仍走共享 decide_claim）。
-        self._sse_claim = os.environ.get("HZ_SSE_CLAIM") != "0"   # HZ_SSE_CLAIM=0 关
+        self._sse_claim = os.environ.get("HZ_SSE_CLAIM") == "1"   # 默认关：全量 seq0 peek 太烧 GET/令牌桶
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
         self._last_pcw = 0.0              # 最近一次 SSE 碰/杠窗查快照时刻（节流）
 
