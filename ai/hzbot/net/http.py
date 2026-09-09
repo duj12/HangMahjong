@@ -14,9 +14,11 @@ import httpx
 
 log = logging.getLogger("hzbot.http")
 
-# 每令牌 state 轮询上限 v11 起 16/s（指南 §2.3）。留余量节流到 ~10/s，
-# 兼顾 M=10~16 多桌时的窗口响应速度。HZ_PACE 可调——诊断“压负载看停顿是否负载诱发”。
-PACE_SECONDS = float(os.environ.get("HZ_PACE", "0.10"))
+# 每令牌请求上限 = 服务端 per-user 16/s（指南 §2.3，state 轮询与 action 同桶、跨对局聚合；
+# notify SSE 不占额度）。这里做全请求(GET+POST)令牌桶，默认 15/s 贴近上限留 1/s 余量防 429；
+# 突发容量 +BURST 吸收"多桌同时出牌/应答窗"的秒内尖峰。HZ_TOTAL_RPS/HZ_TOTAL_BURST 可调。
+TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "15"))
+TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "3"))
 
 
 class ApiError(Exception):
@@ -49,8 +51,9 @@ class Client:
             headers={"Authorization": f"Bearer {token}"},
             follow_redirects=False,
         )
-        self._pace_lock = asyncio.Lock()
-        self._next_slot = 0.0  # 令牌桶：均匀节流 ≤ 1/PACE_SECONDS
+        self._tok_lock = asyncio.Lock()
+        self._tokens = TOTAL_BURST           # 令牌桶：全请求(GET+POST)共享，容量=BURST
+        self._tok_last = 0.0
         # ---- 每秒请求剖面（429/代打归因用；每 5s 一行）----
         self._attempt_t = []     # 最近请求尝试的 monotonic 时刻
         self._stat_at = 0.0      # 上次统计时刻
@@ -58,6 +61,22 @@ class Client:
         self._n_post = 0
         self._n_429 = 0
         self._n_seq0 = 0
+
+    async def _acquire(self, urgent: bool):
+        """全请求令牌桶：GET 排满节奏；urgent(POST 动作)等 ≤0.10s 即放行(宁可偶发 429 也别误 1s 窗)。"""
+        max_wait = 0.10 if urgent else None
+        t0 = time.monotonic()
+        while True:
+            async with self._tok_lock:
+                now = time.monotonic()
+                self._tokens = min(TOTAL_BURST, self._tokens + (now - self._tok_last) * TOTAL_RPS)
+                self._tok_last = now
+                if self._tokens >= 1.0:
+                    self._tokens -= 1.0
+                    return
+            if max_wait is not None and (time.monotonic() - t0) >= max_wait:
+                return                     # urgent 超时放行（bucket 见底仍发）
+            await asyncio.sleep(0.02)
 
     def _tick_request(self, method: str, path: str):
         now = time.monotonic()
@@ -82,23 +101,14 @@ class Client:
     async def close(self):
         await self._client.aclose()
 
-    async def _pace(self):
-        """把本客户端的请求起始均匀错开，避免 M 桌同时追赶触发 429。"""
-        async with self._pace_lock:
-            now = time.monotonic()
-            wait = self._next_slot - now
-            if wait > 0:
-                await asyncio.sleep(wait)
-            self._next_slot = max(now, self._next_slot) + PACE_SECONDS
-
     async def request(self, method: str, path: str, *, body=None, timeout: float | None = None,
                       urgent: bool = False):
         url = self._client.base_url.join(path)
+        # 全请求(GET+POST)走共享令牌桶，保证 10 桌多进程也绝不秒内突穿 per-user 16/s；
+        # urgent(POST 动作)最多等 0.10s 即放行，429 由下方退避兜底。
+        await self._acquire(urgent)
         for attempt in range(self.max_429_retries + 1):
             self._tick_request(method, path)
-            # 动作提交(urgent)跳过排队，避免高并发下被轮询挤超窗代打；429 由下方退避兜底
-            if not urgent:
-                await self._pace()
             try:
                 r = await self._client.request(
                     method, str(url), json=body if body is not None else None, timeout=timeout
