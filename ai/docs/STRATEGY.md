@@ -118,7 +118,11 @@ net 侧 `pending_baotou` **本地**按摸前手算（不再依赖服务端 god.b
 
 ## 5. P3b 副露/杠（strategy/claim.py，sim 与 net 共用 decide_claim/decide_gang）
 
-- 明杠 → **先碰**：对手打第 4 张而手有 3 张时碰成明刻、捏第 4 张待补杠，**永不明杠**。
+- 明杠（claim 窗口，对手打第 4 张、手有 3 张）：**判据 = 与补杠同一口径**——非抓打圈、墙深够、
+  **已听(0 向听) 且 杠后(手 3 张全上 + 记 1 组杠面子)仍听才杠**（`_ming_gang_ok`，value_claim 顶
+  层 + V3 decide_claim 先于副露改听）。爆头/财飘圈杠后仍任意即胡 → 杠上补摸必胡（杠上花×爆头）。
+  否则（非听 / 杠张跨 顺+对 复用会拆听）才退回“先碰留第 4 张”或过。记账走共享
+  `engine.state.apply_gang(kind=ming)`（删手 3 + 只挂 1 副 gang_ming），无重复计副。
 - 暗杠分情况：承诺七对不杠；弃张即"任意摸即胡"不杠；已听 → 杠；1 向听死重（拆第 4 张不比捏差）→ 杠；
   其余捏。
 - 补杠等窗口：仅已听才补杠博杠上花，**且须"抽掉第 4 张仍听"**（不拆听，判据在 value_gang）；否则捏，
@@ -136,7 +140,7 @@ net 侧 `pending_baotou` **本地**按摸前手算（不再依赖服务端 god.b
 | 时机 | 引擎询问 | 返回值 |
 |---|---|---|
 | 自家回合出牌 | `Policy.decide(board)` | `{action:discard, tile}`（摸后可胡由引擎先判） |
-| 他人出牌窗口 | `Policy.decide_claim(ctx)` | peng/chi/过；`gang_ming` 仅旧口径走 legacy |
+| 他人出牌窗口 | `Policy.decide_claim(ctx)` | 明杠（已听+杠后仍听，=补杠口径）/ peng/chi/过；legacy 无条件明杠 |
 | 自家回合杠 | `Policy.decide_gang(ctx)` | `{kind:gang_an/gang_bu, tile}` 或 None |
 
 - sim：`sim/game.py` 副露窗口 gather+优先级(碰/杠>吃、座序最近先)；杠链走 decide_gang；快照续跑可用。

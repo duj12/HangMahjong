@@ -228,10 +228,47 @@ def _reaches_baotou(conc_ids: list[int], melds, paid: list[int],
     return False
 
 
+def _ming_gang_ok(conc_ids: list[int], melds: list[dict], tile: int) -> bool:
+    """claim 窗口“明杠别人第 4 张”的判据 —— 与自家回合补杠(value_gang gang_bu)同口径：
+
+    **已听(0 向听) 才杠，且杠后(把手中 3 张全上、记 1 组杠面子)仍听才杠** —— 即杠张必须是
+    已成面子/不承载听牌，收这根 ×2 杠番 + 杠上补摸才不拆听。爆头/财飘态(任意即胡 ⊂ 0 向听)
+    自动满足：杠后仍任意即胡 → 杠上补摸必胡(杠上花×爆头)。
+    第二句同时拦“杠张其实承载听牌(跨 顺+对 复用，如 456+55 里的三张 5b)”——那种杠会拆听。
+    """
+    if conc_ids.count(tile) < 3:
+        return False
+    if shanten(conc_ids, melds).best != 0:          # 已听才杠（同补杠 S_keep==0）
+        return False
+    base = list(conc_ids)
+    for _ in range(3):
+        base.remove(tile)
+    melds2 = list(melds) + [{"kind": "gang_ming", "tiles": [ids2codes([tile])[0]] * 4}]
+    return shanten(base, melds2).best == 0          # 杠后仍听（同“抽掉第 4 张仍听”）
+
+
+def ming_gang_claim(ctx: ClaimCtx) -> dict | None:
+    """他人出牌窗口的明杠决策：持 ≥3 张、非抓打圈、墙底外、已听且杠后仍听 → gang_ming。
+
+    无 → None（交回碰/吃/过判断）。net/sim 共用（legacy 仍无条件明杠=对照）。
+    """
+    if ctx.catch_play or ctx.tile == BAI or len(ctx.melds) >= 4:
+        return None
+    if ctx.wall_remaining <= ctx.tail:              # 牌底禁杠（net 传 1/0 恒过，服务端兜底 409）
+        return None
+    ids = _ids(ctx.conc)
+    if ids.count(ctx.tile) < 3:
+        return None
+    if not _ming_gang_ok(ids, list(ctx.melds), ctx.tile):
+        return None
+    return {"action": "gang_ming", "tile": _code(ctx.tile)}
+
+
 # ---- Smart 决策（P3b 口径）----
 
 def value_claim(ctx: ClaimCtx) -> dict | None:
-    """Smart 副露决策：永不明杠（碰并捏第 4 张留待补杠），保守吃。
+    """Smart 副露决策：已听态对成型杠张直接明杠（=补杠口径，博 ×2+杠上花），
+    其余情形先碰/保守吃。
 
     纪律先行：财神不可碰吃 / 抓打圈不 claim / 吃只上家且 ≤2 摊 / 承诺七对不 open。
     牌效：**碰/吃后能成爆头(win_any_draw)必收**（含绝张启发式不作废，用户口径）；否则
@@ -250,6 +287,11 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
     # 承诺七对（门清）：任何 open 都杀七对 → 过
     if not melds and seven_committed(conc_ids):
         return None
+
+    # 明杠（claim 窗口杠别人第 4 张）：与补杠同口径——已听且杠后仍听才杠。
+    # （先于碰/副露改听：爆头/财飘态若杠后仍任意即胡，明杠 > 白碰/过，别漏杠上花。）
+    if n >= 3 and ctx.wall_remaining > ctx.tail and _ming_gang_ok(conc_ids, melds, tile):
+        return {"action": "gang_ming", "tile": _code(tile)}
 
     # 碰（先碰：手里留第 4 张待补杠）。
     if n >= 2:

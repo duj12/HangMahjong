@@ -1,12 +1,13 @@
 """P3b claim/gang 决策层单测（strategy/claim + sim 接线）。
 
 覆盖用户口径：
-- 明杠→先碰（n==3 不主动明杠，碰留第 4 张；legacy 仍明杠=对照）
+- 明杠=补杠口径（n==3 且已听、杠后仍听 → 直接明杠博 ×2/杠上花；否则先碰/过；
+  legacy 无条件明杠=对照）
 - chi 保守：只上家、≤2 摊、绝张不碰
 - 护七对不 open（碰杀七对）
 - 暗杠分情况（七对/远态捏、已听杠）
 - 补杠等窗口（已听→补杠博杠上花；远态捏 + 弃牌保护第 4 张）
-- sim 接线：_resolve_claims 先碰留 1；Smart 整局确定性
+- sim 接线：已听杠张 resolve 为 gang_ming；Smart 整局确定性
 """
 from __future__ import annotations
 
@@ -59,11 +60,25 @@ _AN_FAR = ["9w"] * 4 + ["1t", "7b", "北", "中", "发", "2t", "9b", "4t", "6w",
 
 
 class ClaimValueTest(unittest.TestCase):
-    def test_n3_claims_peng_not_minggang(self):
-        # n==3：Smart 走“先碰”（永不明杠）
+    def test_n3_tenpai_claims_ming_gang(self):
+        # n==3 且已听(单钓东)、杠后仍听 → Smart 直接明杠（=补杠口径，不再是"先碰留第 4 张"）
         act = value_claim(_claim(_NEAR_3X5B, "5b"))
-        self.assertEqual(act["action"], "peng")
+        self.assertEqual(act, {"action": "gang_ming", "tile": "5b"})
+
+    def test_ming_gang_blocked_when_kong_breaks_tenpai(self):
+        # 0 向听但杠张跨"顺+对"复用（456b+55 里的三张 5b）→ 明杠会拆听 → 不杠，退回碰判断
+        hand = ["4b", "5b", "6b", "5b", "5b", "1w", "2w", "3w",
+                "7w", "8w", "9w", "3b", "4b"]
+        act = value_claim(_claim(hand, "5b"))
+        self.assertIsNotNone(act)
         self.assertNotEqual(act["action"], "gang_ming")
+
+    def test_ming_gang_blocked_when_not_tenpai(self):
+        # 非听(1 向听) n==3 → 已听 gate 拦：不杠（可退回先碰/过）
+        hand = ["5b"] * 3 + ["1w", "2w", "3w", "4w", "5w", "6w", "东", "东", "北", "9t"]
+        act = value_claim(_claim(hand, "5b"))
+        if act is not None:
+            self.assertNotEqual(act["action"], "gang_ming")
 
     def test_chi_only_from_up_player(self):
         self.assertEqual(value_claim(_claim(_CHI_1SHANTEN, "3w", up=True))["action"], "chi")
@@ -184,7 +199,7 @@ class ProtectTest(unittest.TestCase):
 
 
 class SimHookTest(unittest.TestCase):
-    """sim 接线：claim 窗口先碰留 1；对照 hz 仍明杠。"""
+    """sim 接线：已听杠张 resolve 为 gang_ming；对照 hz 无条件明杠。"""
 
     def _make(self, seat1_policy):
         g = S._Game(random.Random(3), [HzPolicy(), seat1_policy, HzPolicy(), HzPolicy()],
@@ -195,17 +210,19 @@ class SimHookTest(unittest.TestCase):
         g.seats[3].conc = ["3t"] * 13
         return g
 
-    def test_smart_claim_peng_leaves_fourth(self):
+    def test_smart_claim_ming_gang_when_tenpai_quad(self):
+        # Smart 已听(n(5b)==3、杠后仍听) → resolve 为 gang_ming；apply 只删手 3、挂 1 副杠（无重复计副）
         g = self._make(SmartPolicy())
         g._discard(0, "5b")
         r = g._resolve_claims()
         self.assertIsNotNone(r)
         seat, act = r
-        self.assertEqual(act["action"], "peng")
-        self.assertEqual(act["tile"], "5b")
-        g._apply_peng(seat)
-        self.assertEqual(g.seats[seat].conc.count("5b"), 1)   # 第 4 张捏手
-        self.assertEqual(g.seats[seat].melds[-1]["kind"], "peng")
+        self.assertEqual(act, {"action": "gang_ming", "tile": "5b"})
+        g._do_gang(seat, "5b", "gang_ming", 3)
+        self.assertEqual(g.seats[seat].conc.count("5b"), 0)          # 3 张全上，不留第 4
+        self.assertEqual(len(g.seats[seat].melds), 1)
+        self.assertEqual(g.seats[seat].melds[-1],
+                         {"kind": "gang_ming", "tiles": ["5b"] * 4})
 
     def test_legacy_hz_ming_gang_control(self):
         g = self._make(HzPolicy())

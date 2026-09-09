@@ -4,8 +4,8 @@
 向听相同 → 听牌态比加权听牌张 + 爆头/任意胡，非听牌态用轻量结构分。
 
 副露/杠（P3b，用户口径，见 strategy/claim.py）：
-- 明杠 → 先碰：对手打出第 4 张而手有 3 张时不立刻明杠，碰成明刻、手里留第 4 张捏着，
-  待窗口补杠去博杠上花/×2（明杠永不在 claim 窗口主动发起）；
+- 明杠：claim 窗口持 3 张、别人打出第 4 张，若**已听且杠后仍听**（=补杠口径）→ 直接明杠
+  博 ×2 杠番+杠上补摸（爆头/财飘圈杠后仍任意即胡 → 杠上花必胡）；否则才“先碰”或过；
 - 暗杠分情况：承诺七对不杠、远死刻变现、近听非死刻捏着；
 - 补杠等窗口：已听才补杠，其余捏第 4 张（由 discard 侧 protected_tiles 保证不打）；
 - chi 保守：只上家、≤2 摊、明确推进才吃。
@@ -22,7 +22,8 @@ import os
 from hzbot.engine.eval_hand import shanten, tenpai_waits, ukeire, win_any_draw
 from hzbot.engine.tiles import BAI, counts, ids2codes, is_honor, parse, suit_of
 from hzbot.strategy.base import Policy
-from hzbot.strategy.claim import protected_tiles, value_claim, value_gang
+from hzbot.strategy.claim import (ming_gang_claim, protected_tiles, value_claim,
+                                   value_gang)
 
 _SUIT_EDGE = ((0, 8), (9, 17), (18, 26))
 
@@ -78,7 +79,7 @@ class SmartPolicy(Policy):
         return None
 
     def decide_claim(self, ctx):
-        """P3b 副露决策：value_claim（永不明杠 → 先碰；保守 chi）。enable_chi=False 不吃。"""
+        """P3b 副露决策：value_claim（已听态成型杠张明杠；保守 chi）。enable_chi=False 不吃。"""
         act = value_claim(ctx)
         if act and act.get("action") == "chi" and not getattr(self, "enable_chi", True):
             return None
@@ -126,6 +127,11 @@ class SmartV3Policy(SmartPolicy):
                 if seven_committed(ids):
                     base_guard_ok = False
             if base_guard_ok:
+                # 明杠优先：已听且杠后仍听 → claim 杠（=补杠口径，博 ×2 杠番+杠上补摸）。
+                # 须先于 claim_reform：爆头/财飘圈对杠张不该只白碰/过，明杠后补摸必胡(杠上花)。
+                mg = ming_gang_claim(ctx)
+                if mg:
+                    return mg
                 from hzbot.strategy.claim import claim_reform
 
                 try:
