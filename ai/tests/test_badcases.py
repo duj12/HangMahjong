@@ -140,6 +140,32 @@ class GangBaotouTest(unittest.TestCase):
         self.assertIsNone(find_gang_baotou(conc, []))
 
 
+class NetGangBuBookkeepingTest(unittest.TestCase):
+    """net 本地补杠记账：碰 X 后补杠(X) 应把 peng 升格为 gang_bu，不重复计一副。
+
+    真服 b0：碰1t→暗杠1w→摸1t补杠后，本地却留着 peng:1t + gang_bu:1t 两副 →
+    手/听全算错 → 乱拆 2w。sim 已对，net 之前漏删 peng。
+    """
+
+    def _player(self):
+        from hzbot.net.game_loop import GamePlayer
+
+        p = object.__new__(GamePlayer)
+        p.hand = []
+        p.melds = []
+        p.cfg = types.SimpleNamespace(role="R", gid="G")
+        return p
+
+    def test_gang_bu_replaces_peng(self):
+        p = self._player()
+        p._book_meld({"type": "peng", "tile": "1t", "data": {}})
+        p.hand = ["2w", "2w", "2b", "2b", "6b", "7b", "8b", "1t"]
+        p._book_meld({"type": "gang", "tile": "1t", "data": {"kind": "bu"}})
+        self.assertEqual(p.melds, [{"kind": "gang_bu", "tiles": ["1t"] * 4}])
+        self.assertNotIn("1t", p.hand)
+        self.assertNotIn({"kind": "peng", "tiles": ["1t"] * 3}, p.melds)
+
+
 class CatchPlayForceHuTest(unittest.TestCase):
     """别家飘财后的抓打圈里，摸到能胡必须护（不许无脑飘/追爆头再放飘家跑）。"""
 

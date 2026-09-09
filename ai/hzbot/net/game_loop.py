@@ -490,6 +490,13 @@ class GamePlayer:
         elif etype == "gang":
             kind = data.get("kind", "ming")
             remove_n = {"an": 4, "bu": 1, "ming": 3}.get(kind, 3)
+            if kind == "bu":
+                # 补杠(加杠) = 原碰升格为杠：删本地原 peng 副露（否则与 gang_bu 重复计一副，
+                # 本地面子数虚高 → 听/胡/进张全算错，会乱拆对子）
+                for i, md in enumerate(self.melds):
+                    if md.get("kind") == "peng" and (md.get("tiles") or [""])[0] == tile:
+                        del self.melds[i]
+                        break
             for _ in range(remove_n):
                 if tile:
                     self._remove_one(tile)
