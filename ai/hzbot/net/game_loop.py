@@ -1,9 +1,9 @@
-"""单场主循环 v3：事件即回 + 本地记手牌（官方 M=10 配额下可吃碰杠）。
+"""单场主循环 v4：SSE 驱动摄入 + 分通道动作提交（官方 M=10 配额）。
 
 要点：
-- 每桌一个 Task，逐事件长轮询：收到事件立即处理并再次轮询（不空窗），
-  请求频率由 Client 全局令牌桶钳制（默认全请求 GET+POST ≤15/s，服务端 per-user 16/s；
-  /notify SSE 不占额度、并发挂起 ≤32），长轮询本身把事件按时返回；这样能在 1s 吃/碰窗口内实时响应。
+- 每桌一条 /notify SSE 作为摄入信号，收到后短拉 seq 增量；长轮询只做低频兜底。
+  SSE 不占 HTTP 配额，10 桌不会因为长轮询互相排队。
+- Client 为动作 POST 保留独立并发槽；动作不受 state 请求排队影响。
 - 本地维护自己的暗牌/副露/抓打圈；只在相关事件（自家摸牌/他人出牌可claim/
   自家副露后）决策，不再为决策拉全量快照；快照只在局界/落后时重同步。
 - 吃/碰/明杠：本地判定可claim后——碰/明杠 首选 **SSE/notify 直读快照、response_peng 窗内即提交**
@@ -38,6 +38,9 @@ log = logging.getLogger("hzbot.game")
 
 _BAI_CODE = "白"
 _ALL_CODES = ids2codes(range(34))   # 34 种牌的码表（visible 数组化用）
+# 心跳全量对齐：仅“长时间无任何摄入”时才做一次（兜底客户端中途接入/漏批）。
+# 0.8s 拍 × 该值 ≈ 空转多久对齐一次；热局几乎不会触发（一直在收事件）。
+IDLE_RESYNC_MISSES = int(os.environ.get("HZ_IDLE_RESYNC_MISSES", "20"))
 
 
 class GameOverSignal(Exception):
@@ -117,8 +120,13 @@ class GamePlayer:
         self._sse_claim = os.environ.get("HZ_SSE_CLAIM") == "1"   # 默认关：全量 seq0 peek 太烧 GET/令牌桶
         # SSE-notify 驱动摄入（默认开）：不挂 10 条长轮询（服务端掐的是并发在飞 >~8），
         # 改为“notify 唤醒 / 1.5s 兜底 → 短 GET 拉增量”，并发≈0、延迟≈一次短请求。
-        self._sse_ingest = os.environ.get("HZ_SSE_INGEST") == "1"  # 默认关：实测短拉拖慢 claim，长轮询更及时
+        # 10 桌都用 SSE 信号；没有通知时低频兜底，避免 10 条长轮询长期占满状态槽。
+        self._sse_ingest = os.environ.get("HZ_SSE_INGEST", "1") != "0"
         self._wake_ing = asyncio.Event()  # notify 帧置位，唤醒主循环立刻短拉
+        self._ingest_q: asyncio.Queue = asyncio.Queue()
+        self._ingest_task: asyncio.Task | None = None
+        self._ingest_busy = False
+        self._poll_misses = 0
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
         self._last_pcw = 0.0              # 最近一次 SSE 碰/杠窗查快照时刻（节流）
 
@@ -139,9 +147,13 @@ class GamePlayer:
         后立刻短拉，既避免并发超限，又保持“有事件即刻摄入”。
         """
         try:
-            return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}", timeout=1.5)
+            return await self.client.get(
+                f"/api/games/{self.gid}/state?seq={seq}",
+                timeout=0.75,
+                deadline=time.monotonic() + 0.75,
+            )
         except ApiError as e:
-            if e.status in (0, 429):     # 超时(无事件) / 429 → 本轮无数据
+            if e.status in (0, 408, 429):     # 超时/排队过期/429 → 本轮无数据
                 return None
             raise
 
@@ -176,6 +188,44 @@ class GamePlayer:
         await self._decide(_Turn(list(self.hand), b.drawn_tile or None, catch, self.melds))
         return True
 
+    async def _ingest_worker(self):
+        """顺序处理已收到的批次；网络主循环不再等待决策/动作完成。"""
+        while True:
+            res, received_at = await self._ingest_q.get()
+            self._ingest_busy = True
+            try:
+                lag = time.monotonic() - received_at
+                if lag > 1.0:
+                    log.warning("[%s] %s 事件批次排队 %.0fms(>1s)",
+                                self.cfg.role, self.gid, lag * 1000.0)
+                try:
+                    if self._needs_resync:
+                        self._needs_resync = False
+                        b = await self._full_snapshot()
+                        self._sync(b)
+                        await self._decide_snapshot_turn(b)
+                    if res.get("snapshot"):
+                        self.cursor = res.get("seq", self.cursor)
+                        b = Board(res["snapshot"])
+                        self._sync(b)
+                        await self._decide_snapshot_turn(b)
+                    else:
+                        await self._apply_events(res.get("events") or [])
+                        # 事件里若置了 _needs_resync（碰被拒 / round_ended），只在本批处理完
+                        # 合并成一次全量重同步——避免与上方重同步二次拉快照、或跨局时清两遍 trace。
+                        if self._needs_resync:
+                            self._needs_resync = False
+                            b = await self._full_snapshot()
+                            self._sync(b)
+                            await self._decide_snapshot_turn(b)
+                except GameOverSignal:
+                    raise
+                except Exception:  # noqa: BLE001 单批异常不应杀死整桌任务
+                    log.exception("[%s] %s 事件批次处理失败", self.cfg.role, self.gid)
+            finally:
+                self._ingest_busy = False
+                self._ingest_q.task_done()
+
     # ---- 主循环（事件即回）----
     async def run(self):
         self.policy.on_game_start(self.gid, self.cfg)
@@ -184,9 +234,16 @@ class GamePlayer:
         self._sync(board)
         await self._decide_snapshot_turn(board)   # 初始：若已是我的回合（含庄家开牌）即决策
         notify_task = asyncio.create_task(self._notify_loop())
+        self._ingest_task = asyncio.create_task(self._ingest_worker())
         closed_at = None   # 上批真实内容的处理起点（测“处理→决策→再武装”的摄入闭环时长）
         try:
             while True:
+                if self._ingest_task.done():
+                    self._ingest_task.result()
+                if self._ingest_busy or not self._ingest_q.empty():
+                    # 单桌只保留一个待处理批次；worker 落盘期间继续抓取只会堆积旧事件。
+                    await asyncio.sleep(0.02)
+                    continue
                 if closed_at is not None:
                     closed_ms = (time.monotonic() - closed_at) * 1000.0
                     if closed_ms > 1200:
@@ -194,25 +251,46 @@ class GamePlayer:
                         log.warning("[%s] %s 摄入闭环 %.0fms(>1.2s)——长轮询重武装偏晚，新事件易积压超窗",
                                     self.cfg.role, self.gid, closed_ms)
                     closed_at = None
-                if self._needs_resync:
-                    self._needs_resync = False
-                    try:
-                        b = await self._full_snapshot()
-                        self._sync(b)
-                        await self._decide_snapshot_turn(b)   # 重同步后若正轮到我 → 补决策
-                    except Exception:  # noqa: BLE001
-                        pass
-                # 摄入：SSE notify 驱动（不挂长轮询）——等 notify 唤醒或 1.5s 兜底，再短拉增量。
-                # 服务端限的是“并发在飞请求(>~8 即 429)”，10 桌各挂长轮询必超；短 GET 并发≈0。
+                # 摄入：SSE notify 驱动——等 notify 唤醒或 0.8s 兜底，再短拉 seq 增量。
+                # 兜底不宜长：SSE 断开时摄入会退化成“每兜底周期一次”，若周期 >1s 会整段丢碰窗；
+                # 0.8s 保证 SSE 死也最多丢一个窗，且 10 桌错峰后 ≈10/s 仍在安全线内。
+                res = None
                 if self._sse_ingest:
+                    # 出牌兜底：本座已摸牌、但 ~0.9s 仍未提交出牌（事件摄入没跟上，
+                    # 出去打只剩 ~2s 窗）→ 立刻拉全量快照按权威手牌补决策，别干等下一拍被代打。
+                    # 用 _force_discard：即使 _await_self_discard 也别重复决策，只看“还没提交”。
+                    if (not self._await_self_discard and not self._need_discard
+                            and self._pending_since is not None
+                            and time.monotonic() - self._pending_since > 0.9):
+                        self._pending_since = None   # 只兜一次，避免每次循环都拉
+                        try:
+                            b = await self._full_snapshot()
+                            self._sync(b)
+                            if not await self._decide_snapshot_turn(b):
+                                log.info("[%s] %s 出牌超时兜底：无待出牌，继续",
+                                         self.cfg.role, self.gid)
+                        except Exception:  # noqa: BLE001
+                            log.exception("[%s] %s 出牌超时兜底失败", self.cfg.role, self.gid)
+                        continue
                     try:
-                        await asyncio.wait_for(self._wake_ing.wait(), timeout=1.5)
+                        await asyncio.wait_for(self._wake_ing.wait(), timeout=0.8)
                     except asyncio.TimeoutError:
                         pass
                     self._wake_ing.clear()
                     res = await self._poll_short(self.cursor)
                     if res is None:
+                        # 无事件（正常：没人动）。**不再**“连续 2 次就全量重同步”——那会把 10 桌的
+                        # 全量 GET 打成常态、占满 state 槽、反而拖慢摄入 → 摸牌被吞 → 出牌代打。
+                        # 只在“长时间无摄入”时做一次低频心跳对齐（兜底客户端中途接入/漏批）。
+                        self._poll_misses += 1
+                        if self._poll_misses >= IDLE_RESYNC_MISSES:
+                            self._poll_misses = 0
+                            log.info("[%s] %s 长时间无摄入(%d 拍) → 心跳全量对齐",
+                                     self.cfg.role, self.gid, IDLE_RESYNC_MISSES)
+                            self._needs_resync = True
+                            await self._ingest_q.put(({"events": []}, time.monotonic()))
                         continue
+                    self._poll_misses = 0
                 else:
                     await asyncio.sleep(self._jitter())   # 旧长轮询路径：错峰防同拍突发
                     try:
@@ -226,6 +304,9 @@ class GamePlayer:
                         raise
                 snap = res.get("snapshot") or {}
                 if res.get("finished") or snap.get("phase") == "finished":
+                    await self._ingest_q.join()
+                    if self._ingest_task.done():
+                        self._ingest_task.result()
                     self.end_scores = snap.get("scores")
                     net = self.end_scores[self.seat] if (self.end_scores
                                                          and 0 <= self.seat < len(self.end_scores)) else None
@@ -240,20 +321,15 @@ class GamePlayer:
                     # 长轮询会戳穿每用户限频桶触发连锁 429 → 摄入被拖超窗；错峰即消。
                     await asyncio.sleep(random.uniform(0.15, 0.9))
                     continue
-                closed_at = time.monotonic()   # 有真实内容：从此计“处理/决策/复核”时长
-                if res.get("snapshot"):
-                    self.cursor = res.get("seq", self.cursor)
-                    b = Board(res["snapshot"])
-                    self._sync(b)
-                    await self._decide_snapshot_turn(b)   # 吞牌兜底：快照轮到我即决策
-                else:
-                    await self._apply_events(res.get("events") or [])
-                # ② 吃窗只由 SSE/notify 侧驱动（_window_check 移到 notify 任务）——主循环批处理
-                #    尾部不再查窗，摄入闭环不再被吃窗快照占用；吃可丢、出牌窗口不能丢。
+                closed_at = time.monotonic()
+                await self._ingest_q.put((res, time.monotonic()))
         except GameOverSignal:
             notify_task.cancel()
             self.policy.on_game_end(self.gid, {"scores": self.end_scores})
             return
+        finally:
+            if self._ingest_task is not None and not self._ingest_task.done():
+                self._ingest_task.cancel()
 
     # ---- 快照同步（唯一真相）----
     def _sync(self, board: Board) -> bool:
@@ -263,8 +339,15 @@ class GamePlayer:
         begin = new_round or self._reset_kyoku   # 真服一桌多局：round_ended 后下一局也要重建 trace
         self._reset_kyoku = False
         self.round_no = board.round_no
-        self.hand = list(board.my_hand)
         self.melds = board.my_melds or []
+        self.hand = list(board.my_hand)
+        expected = 13 - 3 * len(self.melds)
+        if len(self.hand) == expected + 1:
+            # 只有“当前轮到我摸牌后”才保留 14 张；响应窗口/他家回合收到
+            # 14 张说明客户端中途接入或漏了自己的弃牌事件，先按权威快照收敛。
+            if not (board.phase == "draw" and board.turn == self.seat):
+                drop = board.drawn_tile if board.drawn_tile in self.hand else self.hand[-1]
+                self.hand.remove(drop)
         self.last_drawn = board.drawn_tile or None
         self._pending_draw = False
         self._need_discard = False
@@ -369,7 +452,8 @@ class GamePlayer:
                 continue
             if etype == "round_ended":
                 data = ev.get("data") or {}
-                # 一桌多局：本局结束 → 清本地记账并标记“下一快照重建 trace”
+                # 一桌多局：本局结束 → 清本地记账；新局手牌由下一次快照（局界）重建。
+                # 不抬 _needs_resync：worker 对本批尾部已会做一次对齐，重复只会多一次全量 GET。
                 self._reset_kyoku = True
                 self._tr = []
                 self._tr_ok = False
@@ -580,6 +664,10 @@ class GamePlayer:
     async def _try_claim(self, ev):
         if not getattr(self.policy, "claims", False):
             return
+        if len(self.hand) != 13 - 3 * len(self.melds):
+            # 14 张是自家摸牌后的出牌态，不能进入吃碰决策；先重同步。
+            self._needs_resync = True
+            return
         seat = ev.get("seat", -1)
         tile = ev.get("tile")
         if seat == self.seat or not tile:
@@ -626,7 +714,7 @@ class GamePlayer:
         if (self._claimed_tile[0] == self.round_no and self._claimed_tile[1] == tile):
             return                     # SSE 窗已 claim 过这张 → 事件批迟到，别重复碰/杠
         self._claimed.add(key)
-        ok = await self._submit(action)
+        ok = await self._submit(action, deadline=time.monotonic() + 0.85)
         if ok:
             self._claimed_tile = (self.round_no, tile)
             log.info("[%s] %s claim %s", self.cfg.role, self.gid, action)
@@ -680,7 +768,7 @@ class GamePlayer:
             if phase == "response_peng":
                 if self.seat in resp and not want["passed_peng"]:
                     want["passed_peng"] = True
-                    await self._submit({"action": "pass", "tile": ""})
+                    await self._submit({"action": "pass", "tile": ""}, deadline=want["deadline"])
                 return                               # 碰窗走满后 SSE 再唤醒
             if phase == "response_chi" and self.seat in resp:
                 if bdisc != want["tile"]:
@@ -699,7 +787,7 @@ class GamePlayer:
                     return
                 payload = {"action": "chi", "tile": want["tile"], "tiles": cons}
                 for _ in range(2):
-                    if await self._submit(payload):
+                    if await self._submit(payload, deadline=want["deadline"]):
                         self._want_chi = None
                         log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
                         return
@@ -762,7 +850,7 @@ class GamePlayer:
             if (self._claimed_tile[0] == self.round_no
                     and self._claimed_tile[1] == tile):
                 return
-            if await self._submit(payload):
+            if await self._submit(payload, deadline=time.monotonic() + 0.85):
                 self._claimed_tile = (self.round_no, tile)
                 log.info("[%s] %s SSE窗 claim %s", self.cfg.role, self.gid, payload)
             else:
@@ -928,9 +1016,14 @@ class GamePlayer:
             return {"action": "discard", "tile": tile}
         return None
 
-    async def _submit(self, action: dict) -> bool:
+    async def _submit(self, action: dict, *, deadline: float | None = None) -> bool:
+        if deadline is None:
+            # 副露窗为 1s；自摸出牌/胡为 3s。给网络排队留出明确上限。
+            budget = 0.85 if action.get("action") in ("peng", "chi", "pass") else 2.5
+            deadline = time.monotonic() + budget
         try:
-            resp = await self.client.post(f"/api/games/{self.gid}/action", action)
+            resp = await self.client.post(f"/api/games/{self.gid}/action", action,
+                                          deadline=deadline)
             if action.get("action") == "discard":
                 if self._pending_since is not None:
                     _dt = (time.monotonic() - self._pending_since) * 1000.0
@@ -952,6 +1045,10 @@ class GamePlayer:
             if e.status == 429:
                 # 429 退避耗尽：当作“没提交上”，交上层重同步/重试；绝不抛死打断整场会话
                 log.warning("[%s] %s 动作 %s → 429 退避耗尽（视为未提交）", self.cfg.role, self.gid, action)
+                return False
+            if e.status == 408 and e.code == "CLIENT_DEADLINE_EXCEEDED":
+                log.warning("[%s] %s 动作 %s 本地 deadline 到期（不再迟到提交）",
+                            self.cfg.role, self.gid, action)
                 return False
             log.error("[%s] %s 提交 %s 失败: %s", self.cfg.role, self.gid, action, e)
             raise

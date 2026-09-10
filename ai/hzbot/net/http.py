@@ -1,7 +1,7 @@
-"""异步 HTTP(S) JSON 客户端：Bearer 认证 + 自签证书 + 429 退避。
+"""异步 HTTP(S) JSON 客户端：Bearer 认证 + 自签证书 + 分通道并发调度。
 
-服务端为 caddy 自签证书，需 verify=False；429 按 2s 退避重试（上限数次），
-其余非 2xx 抛 ApiError（body 里通常是 {"error": CODE, "message": 中文}）。
+状态请求和动作请求使用独立并发槽，避免 state 轮询占满连接、把 1s 副露窗中
+的动作 POST 排在队尾。其余非 2xx 抛 ApiError。
 """
 from __future__ import annotations
 
@@ -14,14 +14,13 @@ import httpx
 
 log = logging.getLogger("hzbot.http")
 
-# 每令牌请求上限 = 服务端 per-user 16/s（指南 §2.3，state 轮询与 action 同桶、跨对局聚合；
-# notify SSE 不占额度）。这里做全请求(GET+POST)令牌桶，默认 15/s 贴近上限留 1/s 余量防 429；
-# 突发容量 +BURST 吸收"多桌同时出牌/应答窗"的秒内尖峰。HZ_TOTAL_RPS/HZ_TOTAL_BURST 可调。
+# 每令牌请求速率上限。notify SSE 不占额度。
 TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "10"))
 TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
-# 压测实证：服务端掐的是“并发在飞请求”，>~8 即 429（稳速 12/s 内无害）。故再上一道并发闸，
-# 10 桌短轮询/提交同时也就 ≤ 该值在飞，从根上不触发 429。
+# 压测实证：服务端掐的是“并发在飞请求”，>~8 即 429。
 MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "6"))
+ACTION_CONC = int(os.environ.get("HZ_ACTION_CONC", "2"))
+STATE_CONC = max(1, MAX_CONC - ACTION_CONC)
 
 
 class ApiError(Exception):
@@ -55,7 +54,8 @@ class Client:
             follow_redirects=False,
         )
         self._tok_lock = asyncio.Lock()
-        self._conc = asyncio.Semaphore(MAX_CONC)   # 并发在飞上限（服务端 >~8 即 429）
+        self._action_conc = asyncio.Semaphore(ACTION_CONC)
+        self._state_conc = asyncio.Semaphore(STATE_CONC)
         self._tokens = TOTAL_BURST           # 令牌桶：全请求(GET+POST)共享，容量=BURST
         self._tok_last = 0.0
         # ---- 每秒请求剖面（429/代打归因用；每 5s 一行）----
@@ -66,7 +66,34 @@ class Client:
         self._n_429 = 0
         self._n_seq0 = 0
 
-    async def _acquire(self, urgent: bool):
+    @staticmethod
+    def _remaining(deadline: float | None) -> float | None:
+        if deadline is None:
+            return None
+        return deadline - time.monotonic()
+
+    @classmethod
+    def _expired(cls, deadline: float | None) -> bool:
+        remain = cls._remaining(deadline)
+        return remain is not None and remain <= 0
+
+    @staticmethod
+    def _deadline_error():
+        return ApiError(408, {"error": "CLIENT_DEADLINE_EXCEEDED"})
+
+    async def _wait_slot(self, sem: asyncio.Semaphore, deadline: float | None):
+        remain = self._remaining(deadline)
+        if remain is None:
+            await sem.acquire()
+            return
+        if remain <= 0:
+            raise self._deadline_error()
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=remain)
+        except asyncio.TimeoutError as e:
+            raise self._deadline_error() from e
+
+    async def _acquire(self, urgent: bool, deadline: float | None):
         """全请求令牌桶 10/s；urgent(POST 碰/杠/吃/出牌) 等 ≤0.10s 即放行。
 
         实测：把 urgent 也严格排队会让 claim 提交排到窗口外，吃碰反而丢更多；给动作留
@@ -75,6 +102,8 @@ class Client:
         max_wait = 0.10 if urgent else None
         t0 = time.monotonic()
         while True:
+            if self._expired(deadline):
+                raise self._deadline_error()
             async with self._tok_lock:
                 now = time.monotonic()
                 self._tokens = min(TOTAL_BURST, self._tokens + (now - self._tok_last) * TOTAL_RPS)
@@ -84,7 +113,8 @@ class Client:
                     return
             if max_wait is not None and (time.monotonic() - t0) >= max_wait:
                 return
-            await asyncio.sleep(0.02)
+            remain = self._remaining(deadline)
+            await asyncio.sleep(min(0.02, remain) if remain is not None else 0.02)
 
     def _tick_request(self, method: str, path: str):
         now = time.monotonic()
@@ -110,17 +140,23 @@ class Client:
         await self._client.aclose()
 
     async def request(self, method: str, path: str, *, body=None, timeout: float | None = None,
-                      urgent: bool = False):
+                      urgent: bool = False, deadline: float | None = None):
         url = self._client.base_url.join(path)
         # 全请求(GET+POST)走共享令牌桶；urgent(POST 动作)最多等 0.10s 即放行。
-        await self._acquire(urgent)
+        await self._acquire(urgent, deadline)
         for attempt in range(self.max_429_retries + 1):
+            if self._expired(deadline):
+                raise self._deadline_error()
             self._tick_request(method, path)
             try:
-                async with self._conc:      # 并发在飞 ≤MAX_CONC（服务端 >~8 即 429 的根治）
+                sem = self._action_conc if urgent else self._state_conc
+                await self._wait_slot(sem, deadline)
+                try:
                     r = await self._client.request(
                         method, str(url), json=body if body is not None else None, timeout=timeout
                     )
+                finally:
+                    sem.release()
             except httpx.HTTPError as e:
                 raise ApiError(0, {"error": "NETWORK", "message": str(e)}) from e
             if r.status_code == 429:
@@ -128,7 +164,11 @@ class Client:
                 retry_after = float(r.headers.get("retry-after", 1))
                 log.warning("429 RATE_LIMITED on %s %s (attempt %d); backoff %.1fs",
                             method, path, attempt + 1, retry_after)
-                await asyncio.sleep(min(retry_after, 1.5))
+                backoff = min(retry_after, 1.5)
+                remain = self._remaining(deadline)
+                if remain is not None and backoff >= remain:
+                    raise ApiError(429, {"error": "RATE_LIMITED_WINDOW_EXPIRED"})
+                await asyncio.sleep(backoff)
                 continue
             try:
                 payload = r.json()
@@ -139,11 +179,14 @@ class Client:
             return payload
         raise ApiError(429, {"error": "RATE_LIMITED", "message": "exhausted retries"})
 
-    async def get(self, path: str, *, timeout: float | None = None):
-        return await self.request("GET", path, timeout=timeout)
+    async def get(self, path: str, *, timeout: float | None = None,
+                  deadline: float | None = None):
+        return await self.request("GET", path, timeout=timeout, deadline=deadline)
 
-    async def post(self, path: str, body=None, *, timeout: float | None = None):
-        return await self.request("POST", path, body=body, timeout=timeout, urgent=True)
+    async def post(self, path: str, body=None, *, timeout: float | None = None,
+                   deadline: float | None = None):
+        return await self.request("POST", path, body=body, timeout=timeout, urgent=True,
+                                  deadline=deadline)
 
     async def sse_frames(self, path: str):
         """消费 /api/games/{id}/notify 的 SSE 流，逐帧 yield（dict 或原样 payload）。"""

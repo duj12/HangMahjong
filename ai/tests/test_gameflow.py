@@ -18,7 +18,7 @@ class FakeClient:
     def __init__(self):
         self.posted = []
 
-    async def post(self, path, body):
+    async def post(self, path, body, **kw):
         self.posted.append(body)
         return {}
 
@@ -203,6 +203,21 @@ class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(p2.catch_discarder, 0)   # 其它人重摸不清（白打出者还没再出牌）
         await p2._apply_events([{"seq": 3, "type": "tile_discarded", "seat": 2, "tile": "5w"}])
         self.assertEqual(p2.catch_discarder, -1)         # 白打出者本人再出牌 → 抓打圈结束
+
+    async def test_round_end_clears_local_books(self):
+        # 局界：清本地记账并标 _reset_kyoku（新局手牌由局界全量快照重建）；
+        # 不在此抬 _needs_resync——worker 批尾已会对齐一次，重复只多一次全量 GET。
+        p = mk_player(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w",
+                       "9w", "1b", "2b", "3b", "白"])
+        await p._apply_events([{
+            "seq": 4,
+            "type": "round_ended",
+            "seat": 1,
+            "data": {"draw": True},
+        }])
+        self.assertTrue(p._reset_kyoku)
+        self.assertEqual(p.hand, [])
+        self.assertEqual(p.melds, [])
 
 
 if __name__ == "__main__":
