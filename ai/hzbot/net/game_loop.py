@@ -332,6 +332,25 @@ class GamePlayer:
                 self._ingest_task.cancel()
 
     # ---- 快照同步（唯一真相）----
+    def _local_hand_sig(self) -> tuple:
+        return tuple(sorted(str(x) for x in self.hand)), len(self.melds)
+
+    def _audit_hand(self, wanted: int, ctx: str):
+        """手牌张数不变量审计：`len(hand)` 必须 ∈ {13-3M, 14-3M}（未摸/已摸两态）。
+
+        本地记账一旦错一张，牌效全废且**静默**——这里把每次偏离都打出来（含最近事件、public 计数），
+        让"错误的流向"可见，而不是被 _sync 静默覆盖掉。只告警，不改行为。
+        """
+        m = len(self.melds)
+        lo, hi = 13 - 3 * m, 14 - 3 * m
+        if len(self.hand) in (lo, hi):
+            return
+        log.warning("[%s] %s 【记账审计·%s】手牌张数异常：实际 %d，期望 %d 或 %d "
+                    "(副露 %d 摊: %s) 手=%s",
+                    self.cfg.role, self.gid, ctx, len(self.hand), lo, hi, m,
+                    ";".join(f"{x.get('kind')}:{''.join(x.get('tiles') or [])}" for x in self.melds) or "-",
+                    "".join(ids2codes(sorted(parse(self.hand)))))
+
     def _sync(self, board: Board) -> bool:
         if board.seat >= 0:
             self.seat = board.seat
@@ -339,15 +358,36 @@ class GamePlayer:
         begin = new_round or self._reset_kyoku   # 真服一桌多局：round_ended 后下一局也要重建 trace
         self._reset_kyoku = False
         self.round_no = board.round_no
+        before_sig = self._local_hand_sig()
         self.melds = board.my_melds or []
         self.hand = list(board.my_hand)
+        # 漂移留痕：权威手牌与本地记账不一致 → 先记差异明细，再对齐（不静默吞掉证据）。
+        after_sig = self._local_hand_sig()
+        if before_sig[0] and not begin and before_sig != after_sig:
+            lose = [t for t in before_sig[0] if t not in after_sig[0]]
+            gain = [t for t in after_sig[0] if t not in before_sig[0]]
+            log.warning("[%s] %s 【记账审计·快照对齐】本地记账与权威不一致 → 按权威收敛："
+                        "本地少 %s / 多 %s（本地m=%d→权威m=%d）phase=%s turn=%s",
+                        self.cfg.role, self.gid,
+                        "".join(ids2codes(sorted(parse(lose)))) or "-",
+                        "".join(ids2codes(sorted(parse(gain)))) or "-",
+                        before_sig[1], after_sig[1], board.phase, board.turn)
         expected = 13 - 3 * len(self.melds)
         if len(self.hand) == expected + 1:
             # 只有“当前轮到我摸牌后”才保留 14 张；响应窗口/他家回合收到
             # 14 张说明客户端中途接入或漏了自己的弃牌事件，先按权威快照收敛。
             if not (board.phase == "draw" and board.turn == self.seat):
-                drop = board.drawn_tile if board.drawn_tile in self.hand else self.hand[-1]
-                self.hand.remove(drop)
+                # 不再盲丢 hand[-1]：优先丢服务端标注的 drawn_tile；拿不到就留痕（可能是别人的牌/漏事件）。
+                if board.drawn_tile in self.hand:
+                    self.hand.remove(board.drawn_tile)
+                else:
+                    drop = self.hand[-1]
+                    log.warning("[%s] %s 【记账审计·14张收敛】无 drawn_tile，按 hand[-1] 丢 %s，"
+                                "手=%s（疑似漏了自己/他家的弃牌事件）",
+                                self.cfg.role, self.gid, drop,
+                                "".join(ids2codes(sorted(parse(self.hand)))))
+                    self.hand.remove(drop)
+        self._audit_hand(expected, "快照对齐")
         self.last_drawn = board.drawn_tile or None
         self._pending_draw = False
         self._need_discard = False

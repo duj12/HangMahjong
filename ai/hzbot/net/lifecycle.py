@@ -125,8 +125,20 @@ class TournamentBot:
             if not new:
                 return
             log.info("[%s] 活跃场: %s", self.cfg.role, new)
-            players = [GamePlayer(self.client, gid, self.policy, self.cfg) for gid in new]
-            await asyncio.gather(*(p.run() for p in players))
+            await asyncio.gather(*(self._guard(g) for g in new))
             for gid in new:
                 self._done_games.add(gid)
             await asyncio.sleep(0.3)  # 给结算/加赛新场留一拍
+
+    async def _guard(self, gid: str):
+        """单桌守护：异常退出的桌子拉起重连，直到该 game 真结束——绝不中途撒手让席位被代打。"""
+        for attempt in range(5):
+            try:
+                pol = type(self.policy)()
+                await GamePlayer(self.client, gid, pol, self.cfg).run()
+                return
+            except Exception as e:  # noqa: BLE001
+                log.warning("[%s] %s 单桌异常(第 %d 次) %r，2s 后重连续打",
+                            self.cfg.role, gid, attempt + 1, e)
+                await asyncio.sleep(2.0)
+        log.error("[%s] %s 单桌重连 5 次仍失败，放弃该桌", self.cfg.role, gid)

@@ -62,8 +62,23 @@ async def _free_session(cfg: PlayerConfig, policy: Policy):
             if status == "running" and new:
                 idle = 0
                 log.info("[%s] 本会话 %d 场并发开打", cfg.role, len(new))
-                players = [GamePlayer(client, g, _fresh(policy), cfg) for g in new]
-                await asyncio.gather(*(p.run() for p in players))
+
+                # 单桌异常/返回**不撒手**：一场进行中若某桌任务意外结束（异常被吞/提前 return），
+                # 该席位会立刻变“无人应答→服务端代打”。这里对每桌做“直到该 game 真结束才收工”
+                # 的守护：异常退出的桌子拉起重试（重连同一 game_id 继续打）。
+                async def _guard(g):
+                    for attempt in range(5):
+                        try:
+                            p = GamePlayer(client, g, _fresh(policy), cfg)
+                            await p.run()
+                            return                      # 正常终局
+                        except Exception as e:  # noqa: BLE001
+                            log.warning("[%s] %s 单桌异常(第 %d 次) %r，2s 后重连续打",
+                                        cfg.role, g, attempt + 1, e)
+                            await asyncio.sleep(2.0)
+                    log.error("[%s] %s 单桌重连 5 次仍失败，放弃该桌", cfg.role, g)
+
+                await asyncio.gather(*(_guard(g) for g in new))
                 done.update(new)
             else:
                 idle += 1
@@ -120,8 +135,14 @@ async def _dump_config(client: Client, cfg: PlayerConfig, rid: str):
         log.warning("[%s] 拉房配置失败: %s", cfg.role, e)
 
 
-async def _run_one(cfg: PlayerConfig, policy: Policy):
-    await _free_session(cfg, policy)
+async def _run_one(cfg: PlayerConfig, policy: Policy, loop: bool = False):
+    """跑一场自由对战会话；loop=True 则会话结束立刻重入席再打（长驻）。"""
+    while True:
+        await _free_session(cfg, policy)
+        if not loop:
+            return
+        log.info("[%s] --loop：本会话结束，5s 后重新 /api/match 入席", cfg.role)
+        await asyncio.sleep(5.0)
     log.info("[%s] 战绩 stats=%s", cfg.role, policy.stats)
 
 
@@ -133,6 +154,8 @@ def main(argv=None):
     ap.add_argument("--policy", default="smart3")
     ap.add_argument("--policies", nargs="*", default=[], help="role=policy 覆盖")
     ap.add_argument("--role", default="bot")
+    ap.add_argument("--loop", action="store_true",
+                    help="长驻：一场会话结束立刻重入席再打（默认打一场就退）")
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
@@ -148,7 +171,8 @@ def main(argv=None):
         raise SystemExit("没有可用全局 token（--token 或 tokens_free.json）")
 
     async def _all():
-        tasks = [_run_one(PlayerConfig(tok, role), _build_policy(policy_map.get(role, args.policy)))
+        tasks = [_run_one(PlayerConfig(tok, role), _build_policy(policy_map.get(role, args.policy)),
+                          loop=args.loop)
                  for role, tok in pairs]
         res = await asyncio.gather(*tasks, return_exceptions=True)
         for r in res:

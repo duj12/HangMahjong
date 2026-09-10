@@ -91,12 +91,18 @@ class TestRoomLoop(TournamentBot):
         from hzbot.net.game_loop import GamePlayer
 
         async def _one(gid):
-            try:
-                # 每桌独立 policy 实例：决策(可能含 mortal 咨询)可在线程并发，互不共享状态
-                pol = type(self.policy)()
-                await GamePlayer(self.client, gid, pol, self.cfg).run()
-            except Exception as e:  # noqa: BLE001 —— 单桌异常不拖垮其它桌
-                log.error("[%s] %s 异常退出: %r", self.cfg.role, gid, e)
+            # 单桌守护：异常退出就重连续打同一 game，绝不中途撒手让席位被服务端代打。
+            for attempt in range(5):
+                try:
+                    # 每桌独立 policy 实例：决策(可能含 mortal 咨询)可在线程并发，互不共享状态
+                    pol = type(self.policy)()
+                    await GamePlayer(self.client, gid, pol, self.cfg).run()
+                    return
+                except Exception as e:  # noqa: BLE001 —— 单桌异常不拖垮其它桌
+                    log.warning("[%s] %s 单桌异常(第 %d 次) %r，2s 后重连续打",
+                                self.cfg.role, gid, attempt + 1, e)
+                    await asyncio.sleep(2.0)
+            log.error("[%s] %s 单桌重连 5 次仍失败，放弃该桌", self.cfg.role, gid)
 
         await asyncio.gather(*(_one(g) for g in new))
 
