@@ -17,8 +17,11 @@ log = logging.getLogger("hzbot.http")
 # 每令牌请求上限 = 服务端 per-user 16/s（指南 §2.3，state 轮询与 action 同桶、跨对局聚合；
 # notify SSE 不占额度）。这里做全请求(GET+POST)令牌桶，默认 15/s 贴近上限留 1/s 余量防 429；
 # 突发容量 +BURST 吸收"多桌同时出牌/应答窗"的秒内尖峰。HZ_TOTAL_RPS/HZ_TOTAL_BURST 可调。
-TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "15"))
-TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "3"))
+TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "10"))
+TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
+# 压测实证：服务端掐的是“并发在飞请求”，>~8 即 429（稳速 12/s 内无害）。故再上一道并发闸，
+# 10 桌短轮询/提交同时也就 ≤ 该值在飞，从根上不触发 429。
+MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "6"))
 
 
 class ApiError(Exception):
@@ -52,6 +55,7 @@ class Client:
             follow_redirects=False,
         )
         self._tok_lock = asyncio.Lock()
+        self._conc = asyncio.Semaphore(MAX_CONC)   # 并发在飞上限（服务端 >~8 即 429）
         self._tokens = TOTAL_BURST           # 令牌桶：全请求(GET+POST)共享，容量=BURST
         self._tok_last = 0.0
         # ---- 每秒请求剖面（429/代打归因用；每 5s 一行）----
@@ -63,7 +67,11 @@ class Client:
         self._n_seq0 = 0
 
     async def _acquire(self, urgent: bool):
-        """全请求令牌桶：GET 排满节奏；urgent(POST 动作)等 ≤0.10s 即放行(宁可偶发 429 也别误 1s 窗)。"""
+        """全请求令牌桶 10/s；urgent(POST 碰/杠/吃/出牌) 等 ≤0.10s 即放行。
+
+        实测：把 urgent 也严格排队会让 claim 提交排到窗口外，吃碰反而丢更多；给动作留
+        0.10s 优先口子，争取“窗口内发出”，代价是零星 429（退避兜底、且非 claim 丢失主因）。
+        """
         max_wait = 0.10 if urgent else None
         t0 = time.monotonic()
         while True:
@@ -75,7 +83,7 @@ class Client:
                     self._tokens -= 1.0
                     return
             if max_wait is not None and (time.monotonic() - t0) >= max_wait:
-                return                     # urgent 超时放行（bucket 见底仍发）
+                return
             await asyncio.sleep(0.02)
 
     def _tick_request(self, method: str, path: str):
@@ -104,15 +112,15 @@ class Client:
     async def request(self, method: str, path: str, *, body=None, timeout: float | None = None,
                       urgent: bool = False):
         url = self._client.base_url.join(path)
-        # 全请求(GET+POST)走共享令牌桶，保证 10 桌多进程也绝不秒内突穿 per-user 16/s；
-        # urgent(POST 动作)最多等 0.10s 即放行，429 由下方退避兜底。
+        # 全请求(GET+POST)走共享令牌桶；urgent(POST 动作)最多等 0.10s 即放行。
         await self._acquire(urgent)
         for attempt in range(self.max_429_retries + 1):
             self._tick_request(method, path)
             try:
-                r = await self._client.request(
-                    method, str(url), json=body if body is not None else None, timeout=timeout
-                )
+                async with self._conc:      # 并发在飞 ≤MAX_CONC（服务端 >~8 即 429 的根治）
+                    r = await self._client.request(
+                        method, str(url), json=body if body is not None else None, timeout=timeout
+                    )
             except httpx.HTTPError as e:
                 raise ApiError(0, {"error": "NETWORK", "message": str(e)}) from e
             if r.status_code == 429:

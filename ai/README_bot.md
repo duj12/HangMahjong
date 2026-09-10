@@ -22,7 +22,17 @@ printf '<正式赛令牌>' > comp_token.txt   # 一次
 # ② 测试房对练（tokens.json 里 4 个令牌，M 越小越好；finished 后自动开下一轮）：
 python -m hzbot.main selfplay --roles 青龙 白虎 朱雀 玄武 \
     --policies 青龙=hz 白虎=baseline 朱雀=baseline 玄武=baseline --rounds 3
+
+# ③ 自由对战（自动匹配 kind=auto；用**全局 token**，非报名令牌）：
+#    POST /api/match 入席 → 满 4 人开 M=10 场并发 × 每场 Rounds=8 → 打完自动退出；再打重跑。
+python -m hzbot.main_free --token <全局token>            # 策略默认 smart3
+python -m hzbot.main_free --tokens tokens_free.json      # 多全局 token 各起一路（凑 4 人同场）
+#   全局 token = POST /api/users 注册所得（/api/me 的 tournament_id 为空串）；
+#   报名令牌(t_...) 会 400 TOKEN_NOT_SCOPED。令牌放 tokens_free.json（`tokens_*.json` 已 gitignore）。
 ```
+
+**自由对战 = 默认 smart3**（`--policy` 不传即 smart3；`--policies role=smartX` 可覆盖）。
+注意 **一个 auto 房占该用户 M=10 格**（同用户同时上限 16 场）→ 一个全局 token 基本只能同时在 1 个 auto 房。
 
 令牌：`tokens.json`（`{角色: token}`）或 `../token.txt`（参赛令牌），**均不入 git**。
 服务器改 `HZ_SERVER` 环境变量。

@@ -31,6 +31,7 @@ from collections import Counter
 
 from hzbot.engine.hu import win_from_state
 from hzbot.engine.tiles import BAI, ids2codes, parse
+from hzbot.net.http import ApiError
 from hzbot.net.state import Board
 
 log = logging.getLogger("hzbot.game")
@@ -114,12 +115,35 @@ class GamePlayer:
         # SSE 窗直 claim（碰/明杠）：事件摄入常被 429 拖 >1s 而 miss 1s 碰窗 —— notify 时直接
         # 瞄快照、response_peng 窗内立刻提交（transport-only，决策仍走共享 decide_claim）。
         self._sse_claim = os.environ.get("HZ_SSE_CLAIM") == "1"   # 默认关：全量 seq0 peek 太烧 GET/令牌桶
+        # SSE-notify 驱动摄入（默认开）：不挂 10 条长轮询（服务端掐的是并发在飞 >~8），
+        # 改为“notify 唤醒 / 1.5s 兜底 → 短 GET 拉增量”，并发≈0、延迟≈一次短请求。
+        self._sse_ingest = os.environ.get("HZ_SSE_INGEST") == "1"  # 默认关：实测短拉拖慢 claim，长轮询更及时
+        self._wake_ing = asyncio.Event()  # notify 帧置位，唤醒主循环立刻短拉
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
         self._last_pcw = 0.0              # 最近一次 SSE 碰/杠窗查快照时刻（节流）
 
     # ---- 基础 ----
+    def _jitter(self) -> float:
+        """长轮询重挂的错峰：按桌 hash 定起始相位(每桌不同) + 每轮小幅抖动——把 10 桌的
+        同拍突发摊平，避免撞 per-user 限频(429) 造成摄入空窗漏窗。"""
+        base = (hash(self.gid) % 100) / 100.0 * 0.30   # 各桌固定相位 0~0.30s
+        return base + random.uniform(0.0, 0.08)
+
     async def _poll(self, seq: int):
         return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}", timeout=45.0)
+
+    async def _poll_short(self, seq: int):
+        """短超时拉增量（不挂长轮询）：无新事件→超时→返回 None（当作无事，稍后再拉）。
+
+        这样 10 桌不再各挂一条长轮询（并发 10 > 服务端 ~8 上限 → 429）；改由 SSE notify 唤醒
+        后立刻短拉，既避免并发超限，又保持“有事件即刻摄入”。
+        """
+        try:
+            return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}", timeout=1.5)
+        except ApiError as e:
+            if e.status in (0, 429):     # 超时(无事件) / 429 → 本轮无数据
+                return None
+            raise
 
     async def _full_snapshot(self) -> Board:
         res = await self.client.get(f"/api/games/{self.gid}/state?seq=0", timeout=20.0)
@@ -178,7 +202,28 @@ class GamePlayer:
                         await self._decide_snapshot_turn(b)   # 重同步后若正轮到我 → 补决策
                     except Exception:  # noqa: BLE001
                         pass
-                res = await self._poll(self.cursor)
+                # 摄入：SSE notify 驱动（不挂长轮询）——等 notify 唤醒或 1.5s 兜底，再短拉增量。
+                # 服务端限的是“并发在飞请求(>~8 即 429)”，10 桌各挂长轮询必超；短 GET 并发≈0。
+                if self._sse_ingest:
+                    try:
+                        await asyncio.wait_for(self._wake_ing.wait(), timeout=1.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    self._wake_ing.clear()
+                    res = await self._poll_short(self.cursor)
+                    if res is None:
+                        continue
+                else:
+                    await asyncio.sleep(self._jitter())   # 旧长轮询路径：错峰防同拍突发
+                    try:
+                        res = await self._poll(self.cursor)
+                    except ApiError as e:
+                        if e.status == 429:
+                            log.warning("[%s] %s 轮询 429 退避耗尽，%.1fs 后重试",
+                                        self.cfg.role, self.gid, 1.5)
+                            await asyncio.sleep(1.5)
+                            continue
+                        raise
                 snap = res.get("snapshot") or {}
                 if res.get("finished") or snap.get("phase") == "finished":
                     self.end_scores = snap.get("scores")
@@ -599,6 +644,7 @@ class GamePlayer:
                 async for frame in self.client.sse_frames(f"/api/games/{self.gid}/notify"):
                     if isinstance(frame, dict):
                         self._wake_seq = frame.get("seq", self._wake_seq)
+                    self._wake_ing.set()          # 唤醒主循环：立刻短拉增量（SSE 驱动摄入）
                     if self._want_chi is not None:
                         await self._window_check()
                     elif self._sse_claim:
@@ -883,8 +929,6 @@ class GamePlayer:
         return None
 
     async def _submit(self, action: dict) -> bool:
-        from hzbot.net.http import ApiError
-
         try:
             resp = await self.client.post(f"/api/games/{self.gid}/action", action)
             if action.get("action") == "discard":
@@ -904,6 +948,10 @@ class GamePlayer:
         except ApiError as e:
             if e.status == 409:
                 log.warning("[%s] %s 动作 %s → 409 %s", self.cfg.role, self.gid, action, e.code)
+                return False
+            if e.status == 429:
+                # 429 退避耗尽：当作“没提交上”，交上层重同步/重试；绝不抛死打断整场会话
+                log.warning("[%s] %s 动作 %s → 429 退避耗尽（视为未提交）", self.cfg.role, self.gid, action)
                 return False
             log.error("[%s] %s 提交 %s 失败: %s", self.cfg.role, self.gid, action, e)
             raise
