@@ -386,5 +386,42 @@ class LocalWindowTest(unittest.TestCase):
         self.assertEqual(p._win_phase_now(), "")         # 不该凭空开出吃窗
 
 
+class RoundEndedStatsTest(unittest.TestCase):
+    """round_ended 的胡家取**事件 seat**（data 里没有 winner 字段）。
+
+    曾按 `data["winner"]` 判 → 恒 None → `stats['hu']` 永远是 0（真服会话结束打印的
+    `stats={'hu': 0, ...}` 就是这么来的）。`Policy.stats` 是**类共享字典**，故按增量断言。
+    """
+
+    def _ev(self, seat, draw=False, detail=("平胡",), fan=1):
+        return {"seq": 9, "type": "round_ended", "seat": seat, "tile": "",
+                "data": {"dealer": 1, "detail": list(detail), "draw": draw,
+                         "fan": fan, "round_no": 1, "scores": [40, -32, -4, -4]}}
+
+    def test_my_win_counted_by_event_seat(self):
+        p = mk_player(["1w"] * 13)                       # mk_player: seat=0
+        st, snap = p.policy.stats, dict(p.policy.stats)
+        try:
+            asyncio.run(p._apply_events([self._ev(0, detail=("七对", "爆头"), fan=4)]))
+            self.assertEqual(st["hu"] - snap["hu"], 1)
+            self.assertEqual(st["seven"] - snap["seven"], 1)
+            self.assertEqual(st["baotou"] - snap["baotou"], 1)
+        finally:
+            st.clear()
+            st.update(snap)
+
+    def test_other_win_and_draw_not_counted(self):
+        p = mk_player(["1w"] * 13)
+        st, snap = p.policy.stats, dict(p.policy.stats)
+        try:
+            asyncio.run(p._apply_events([self._ev(2, detail=("平胡", "爆头"))]))   # 别家胡
+            asyncio.run(p._apply_events([self._ev(0, draw=True)]))                # 流局（seat 非胡家）
+            self.assertEqual(st["hu"] - snap["hu"], 0)
+            self.assertEqual(st["baotou"] - snap["baotou"], 0)
+        finally:
+            st.clear()
+            st.update(snap)
+
+
 if __name__ == "__main__":
     unittest.main()

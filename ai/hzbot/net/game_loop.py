@@ -522,7 +522,11 @@ class GamePlayer:
                 self._close_window()      # 局间（v31 settled 5s）窗口全关
                 self._want_chi = None
                 self._booked.clear()
-                if data.get("draw") is False and data.get("winner") == self.seat:
+                # 胡家 = **事件自身的 seat**（round_ended 的 data 只有 dealer/detail/draw/
+                # fan/round_no/scores，没有 winner 字段——曾按 data["winner"] 判，恒 None
+                # 导致 stats['hu'] 永远是 0）。draw=True 时 seat 不是胡家，故仍以 draw 为门。
+                winner = ev.get("seat", -1)
+                if data.get("draw") is False and winner == self.seat:
                     det = [str(x) for x in (data.get("detail") or [])]
                     st = self.policy.stats
                     st["hu"] += 1
@@ -530,7 +534,8 @@ class GamePlayer:
                         st["seven"] += 1
                     if any("爆头" in x for x in det):
                         st["baotou"] += 1
-                    log.info("[%s] %s 我胡 detail=%s", self.cfg.role, self.gid, det)
+                    log.info("[%s] %s 我胡 fan=%s detail=%s", self.cfg.role, self.gid,
+                             data.get("fan"), det)
             elif etype == "tile_drawn":
                 if seat == self.seat and tile:
                     # 本地算爆头听（摸前）：不依赖服务端 god.baotou（真服偶发没置 True → 摸真牌被追爆头误拒）
