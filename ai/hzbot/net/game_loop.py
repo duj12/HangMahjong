@@ -185,11 +185,15 @@ class GamePlayer:
             t.cancel()
 
     def _arm_chi_timer(self):
-        """吃窗本地定时器：碰窗走满后自动判吃窗——不依赖 SSE 帧是否再来。"""
+        """吃窗本地定时器：碰窗走满后自动判吃窗——不依赖 SSE 帧是否再来。
+
+        起点是「本座摄入到这张弃牌」的时刻（≥ 服务端弃牌时刻），所以算出的吃窗开启
+        只可能晚于服务端真实窗口，无需再加余量；+0.01 只是保证本地时钟已过相位边界。
+        """
         if self._chi_task and not self._chi_task.done():
             self._chi_task.cancel()
         peng, _ = self._win_secs()
-        self._chi_task = asyncio.create_task(self._chi_after(peng + 0.05))
+        self._chi_task = asyncio.create_task(self._chi_after(peng + 0.01))
 
     async def _chi_after(self, delay: float):
         try:
@@ -759,13 +763,13 @@ class GamePlayer:
                 self._want_chi = None
                 return
             payload = {"action": "chi", "tile": want["tile"], "tiles": cons}
-            for _ in range(2):
-                if await self._submit(payload):
-                    self._want_chi = None
-                    self._close_window()         # 已响应 → 关窗，防重复提交
-                    log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
-                    return
-                await asyncio.sleep(0.05)
+            if await self._submit(payload):
+                self._want_chi = None
+                self._close_window()             # 已响应 → 关窗，防重复提交
+                log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
+                return
+            # 失败不再重试：实测失败几乎都是「越过吃窗」（本地起点=事件摄入时刻，本就偏晚），
+            # 晚 50ms 再交一次救不回来，只是多一条废 POST + 一次全量快照重同步。
             self._want_chi = None
             self._needs_resync = True
         finally:
