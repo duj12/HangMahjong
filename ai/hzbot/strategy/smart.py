@@ -124,9 +124,9 @@ class SmartV3Policy(SmartPolicy):
             ids = parse(ctx.conc)
             # 已是好七对听 → 不拆（保七对）
             if not ctx.melds:
-                from hzbot.strategy.seven import seven_committed
+                from hzbot.strategy.seven import seven_committed, seven_guard_on
 
-                if seven_committed(ids):
+                if seven_guard_on() and seven_committed(ids):
                     base_guard_ok = False
             if base_guard_ok:
                 # 明杠优先：已听且杠后仍听 → claim 杠（=补杠口径，博 ×2 杠番+杠上补摸）。

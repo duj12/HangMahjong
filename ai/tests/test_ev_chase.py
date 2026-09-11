@@ -82,9 +82,19 @@ class EvChaseBaotouSevenTest(unittest.TestCase):
         r = self._cb(_WIN7_ONE_WHITE)
         self.assertEqual(r, {"action": "pass", "discard": parse("7t")[0]})
 
-    def test_no_immediate_baotou_seven_pairs_hu(self):
-        # 豪华(5自然对+4白)：无“弃一张即任意即胡”→ 直接胡（不是因番被卡）
-        self.assertIsNone(self._cb(_WIN7_RICH, wall=60, tail=30))
+    def test_five_pairs_four_white_can_chase_baotou(self):
+        # 5 自然对 + 4 白（14 张）：弃 1w 后剩 `1w 22w 33w 44w 55w 白白白白`（13 张）**是任意即胡**。
+        # 平台 fan-calc 神谕实测：该 13 张手摸 9b/1w/东/5t 全部 `hu=True, baotou=True`
+        #（fan 8~16）→ 所以这里应当**弃胡追爆头**，而不是直接胡。
+        # 旧断言是 None —— 那是"4 白不算爆头"的错误硬排除导致的（2026-09-12 已删）。
+        r = self._cb(_WIN7_RICH, wall=60, tail=30)
+        self.assertEqual(r, {"action": "pass", "discard": parse("1w")[0]})
+
+    def test_four_white_not_immediate_still_hu(self):
+        # 反面对照：手上有白但**弃一张到不了**任意即胡 → 仍直接胡（不是无脑追）。
+        # 平台神谕核定：该形态的 13 张手（`4对+3单+2白`）`baotou=False`。
+        h = parse("1w1w2w2w3w3w4w4w9b8b7t6t白白")   # 14 张
+        self.assertIsNone(self._cb(h, wall=60, tail=30))
 
     def test_shallow_wall_hu(self):
         # 活墙(wall−tail) < 4 → 轮不到自己再摸，不追直接胡

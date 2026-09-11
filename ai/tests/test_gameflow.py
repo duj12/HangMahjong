@@ -63,7 +63,23 @@ class GangPlanTest(unittest.TestCase):
 
 
 class SevenProtectTest(unittest.TestCase):
-    """护七对/绝张 判定（用户口径）。"""
+    """护七对/绝张 判定（**旧启发式闸门**，用户 2026-09-12 起默认关闭）。
+
+    本类用 ``HZ_SEVEN_GUARD=1`` 打开旧的 ``seven_committed`` 闸门来覆盖它的逻辑
+    （代码保留、开关可回退）；**默认关闭**下的行为见 ``SevenGuardOffTest``。
+    """
+
+    def setUp(self):
+        import os
+        self._old = os.environ.get("HZ_SEVEN_GUARD")
+        os.environ["HZ_SEVEN_GUARD"] = "1"
+
+    def tearDown(self):
+        import os
+        if self._old is None:
+            os.environ.pop("HZ_SEVEN_GUARD", None)
+        else:
+            os.environ["HZ_SEVEN_GUARD"] = self._old
 
     def mk(self, codes, melds=None):
         p = mk_player(codes, melds)
@@ -129,6 +145,45 @@ class SevenProtectTest(unittest.TestCase):
                      "9w", "中", "发", "北"])
         p._pub = Counter({"1w": 2})
         self.assertFalse(p._peng_allowed("1w"))
+
+
+class SevenGuardOffTest(unittest.TestCase):
+    """护七对闸门**默认关闭**（用户 2026-09-12：纯牌效，相等时也副露）。
+
+    闸门关掉后副露只由 `_accept_open` 的"退向听不收"兜底（比的是 `min(面子, 七对)`）
+    → **七对向听更优时被自然保住；相等时会副露**。`HZ_SEVEN_GUARD=1` 恢复旧闸门。
+    """
+
+    def setUp(self):
+        import os
+        self._old = os.environ.pop("HZ_SEVEN_GUARD", None)
+
+    def tearDown(self):
+        import os
+        if self._old is not None:
+            os.environ["HZ_SEVEN_GUARD"] = self._old
+
+    def mk(self, codes, melds=None):
+        p = mk_player(codes, melds)
+        p.seat, p.round_no = 0, 1
+        return p
+
+    def test_guard_off_by_default(self):
+        from hzbot.strategy.seven import seven_guard_on
+        self.assertFalse(seven_guard_on())
+
+    def test_protect_is_off(self):
+        # 同一手 5 对，闸门关掉后 _seven_protect 恒 False（不再作为副露的拦路条件）
+        p = self.mk(["1w", "1w", "2b", "2b", "3t", "3t", "中", "中", "发", "发",
+                     "9w", "1t", "北"])
+        self.assertFalse(p._seven_protect())
+
+    def test_peng_not_blocked_by_seven_guard(self):
+        # 3 对 + 白 + 全孤张（旧 R4 窄口会拦）→ 闸门关掉后不再拦
+        p = self.mk(["1w", "1w", "9w", "9w", "北", "北", "白",
+                     "2b", "7b", "1t", "9t", "中", "发"])
+        p._pub = Counter({"1w": 0})
+        self.assertTrue(p._peng_allowed("1w"))
 
 
 class SevenDiscardTest(unittest.TestCase):

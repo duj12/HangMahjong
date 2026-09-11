@@ -179,12 +179,14 @@ def is_chiitoi_counts(c_no_bai: list[int], jokers: int) -> bool:
 
 
 def is_baotou(ids13: list[int]) -> bool:
-    """爆头：13 张听牌态摸任意 1 张即胡（正好 4 张白板除外）。
+    """爆头：13 张听牌态摸任意 1 张即胡。
 
-    结构判定 = 摸遍 34 种都能成胡。正好 4 白不视为爆头。
+    结构判定 = 摸遍 34 种都能成胡（**不看白板张数**）。
+
+    门户 §1.2（2026-09-07 修订）：「正好 4 张白板**亦按此判定**——4 白听任意即胡时计爆头
+    并与「4 个白板 ×2」叠加」。平台 fan-calc 神谕实测 `3顺 + 白白白白` → `baotou=1, fan=4`。
+    早期版本照抄修订前旧文写了"4 白不视为爆头"的硬排除，与平台不符，已删。
     """
     if len(ids13) != 13:
-        return False
-    if counts_key(ids13)[BAI] == 4:
         return False
     return len(wait_tiles(ids13)) == 34

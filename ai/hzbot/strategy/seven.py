@@ -9,11 +9,22 @@
 """
 from __future__ import annotations
 
+import os
 from collections import Counter
 
 from hzbot.engine.tiles import BAI, suit_of
 
 SUITS = ((0, 8), (9, 17), (18, 26))
+
+
+def seven_guard_on() -> bool:
+    """护七对闸门开关（用户 2026-09-12：**默认关**）。
+
+    关掉后副露**纯按牌效**：`value_claim`/`claim_reform` 只剩 `_accept_open` 的"退向听不收"
+    兜底，而它比的是 `shanten().best = min(面子, 七对)` → **七对向听更优时仍被自然保住；
+    相等时会副露**（明确接受的代价）。`HZ_SEVEN_GUARD=1` 可恢复旧的启发式闸门（代码保留）。
+    """
+    return os.environ.get("HZ_SEVEN_GUARD") == "1"
 
 
 def _c(ids) -> Counter:

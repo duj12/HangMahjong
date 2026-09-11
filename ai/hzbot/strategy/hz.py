@@ -12,7 +12,7 @@ from hzbot.engine.hu import win_from_state
 from hzbot.engine.tiles import ids2codes, parse
 from hzbot.strategy.base import Policy
 from hzbot.strategy.discard import pick_discard
-from hzbot.strategy.seven import pick_discard_seven, seven_committed
+from hzbot.strategy.seven import pick_discard_seven, seven_committed, seven_guard_on
 
 
 class Smart1Policy(Policy):
@@ -31,7 +31,7 @@ class Smart1Policy(Policy):
             if hand_ids:
                 # 承诺做七对（门清且形态到阈值）→ 用护对子的七对出牌，否则普通启发式
                 meld = bool(getattr(board, "melds", None)) or bool(getattr(board, "my_melds", None))
-                if not meld and seven_committed(hand_ids):
+                if not meld and seven_guard_on() and seven_committed(hand_ids):
                     d = pick_discard_seven(hand_ids)
                 else:
                     d = pick_discard(hand_ids)

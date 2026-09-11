@@ -62,11 +62,12 @@ class EngineBaotouMeldTest(unittest.TestCase):
             win_any_draw(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "东"],
                          [_PENG_MELD]))
 
-    def test_menqing_mirror_still_excludes_four_bai(self):
+    def test_menqing_mirror_four_bai_is_baotou(self):
+        # 门清镜像：4 白同样按爆头判定（门户 §1.2 2026-09-07 修订），两处特判已同步删除。
         h = parse("1w2w3w4w5w6w7w8w9w1b2b3b白")
         self.assertTrue(win_any_draw(h, []))
         four = ["白", "白", "白", "白"] + ["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w"]
-        self.assertFalse(win_any_draw(four, []))   # 恰 4 白不算爆头（门清镜像）
+        self.assertTrue(win_any_draw(four, []))    # 3 顺 + 4 白：任意摸即胡（神谕 baotou=1）
 
 
 class SimPendingBaotouTest(unittest.TestCase):

@@ -46,17 +46,25 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from hzbot.engine.hu import is_chiitoi_ids
-from hzbot.engine.tiles import BAI, parse
+from hzbot.engine.tiles import BAI, counts, parse
 
 
 @dataclass
 class FanFactors:
     """待校准数值的集中配置；调用方可传参覆盖，用于日后 fan-calc 校准。"""
 
-    seven_coef: int = 2            # 七对分支系数（STRATEGY 歧义：×1 还是 ×2 → 默认 2）
+    seven_coef: int = 2            # 七对子分支系数（门户 §1.3「七对子 ×2」）
+    # 豪华七对：门户 §1.3 七对含 1/2/3 组四张 → ×4 / ×8 / ×16，
+    # 即 七对×2 × (七对四张档 ×2)^组数。**按"几组四张"取幂**，不是单档系数。
+    seven_quad_coef: int = 2       # 每多 1 组四张再 ×2
     gang_coef: int = 2             # 每个杠动作 ×2
     drift_coef: int = 2            # 每次"飘"(弃胡打白追番) ×2（STRATEGY 动作链；待口径确认）
-    gang_win_coef: int = 1         # 杠上花 ×?（STRATEGY §0 未列 → 默认 ×1 只记账，fan-calc 校准）
+    gang_win_coef: int = 1         # 杠上花**不额外叠乘**：那个 ×2 由该杠的 gang_coef 提供。
+                                   # 口径（用户 2026-09-12 对门户核对）：杠上花 = 杠了抓牌胡 = **×2**；
+                                   # 同时符合爆头（杠爆）= ×2 × 爆头×2 = **×4**。
+                                   # 门户 §1.3 最大牌型「3 连杠 + 三财飘 + 爆头 + 4 白板 = 2⁶×2×2」
+                                   # 也印证：杠开不再额外算一个动作（否则是 2⁷）。
+                                   # ⚠️ 别改成 2 —— 番型表那行"杠开 ×2"指的是**这个杠动作本身**。
     four_white_coef: int = 2       # 恰好 4 张财神 ×2
     baotou_coef: int = 2           # 爆头 ×2
     dealer_loser_mult: int = 8     # 输家为庄或赢家为庄时该输家付的倍率
@@ -72,6 +80,7 @@ class FanTally:
     four_white: bool = False        # 恰好 4 张财神
     baotou: bool = False
     seven: bool = False
+    seven_quads: int = 0            # "组四张"数（0=七对 / 1=豪华 / 2=双豪华 / 3=三豪华）
     gangs: int = 0                  # 杠动作次数
     gang_win: bool = False          # 杠上花：本胡落在杠后补摸张上
     drift: int = 0                  # 飘次数（判胡点弃胡打白，×2^drift）
@@ -85,6 +94,20 @@ def _conc_ids(conc_ids14) -> list[int]:
     if seq and all(isinstance(x, str) for x in seq):
         return parse(seq)
     return seq
+
+
+def _count_seven_quads(ids) -> int:
+    """数"组四张"（豪华七对档位）= 暗牌里 **count ≥ 4 的真牌种数**。
+
+    门户 §1.3 白板特例：「**4 张真白板**在其余牌全为自然对、未用于补落单时也算 1 组；
+    白板已作百搭补配其他牌成对时不重复计豪华」——即白**没被当百搭去补奇数张**时
+    （其余真牌计数全为偶数）才额外算 1 组。白板本身不参与"count≥4 的真牌种"计数。
+    """
+    c = counts(ids)
+    quads = sum(1 for i, n in enumerate(c) if i != BAI and n >= 4)
+    if c[BAI] >= 4 and all(n % 2 == 0 for i, n in enumerate(c) if i != BAI):
+        quads += 1
+    return quads
 
 
 def compute_fan_tally(
@@ -114,6 +137,7 @@ def compute_fan_tally(
     melds = list(melds or [])
 
     seven = (not melds) and is_chiitoi_ids(ids)
+    seven_quads = _count_seven_quads(ids) if seven else 0
     gangs = sum(1 for m in melds if str(m.get("kind") or "").startswith("gang"))
     four_white = ids.count(BAI) == 4
     baotou = bool(seat_baotou)
@@ -123,8 +147,11 @@ def compute_fan_tally(
     fan = 1
     breakdown = ["底1"]  # 基础 ×1（"总番 = 1 × …"里的 1）
     if seven:
-        fan *= ff.seven_coef
-        breakdown.append(f"七对×{ff.seven_coef}")
+        coef = ff.seven_coef * (ff.seven_quad_coef ** seven_quads)
+        fan *= coef
+        name = {0: "七对", 1: "豪华七对", 2: "双豪华七对",
+                3: "三豪华七对"}.get(seven_quads, f"{seven_quads}组四张七对")
+        breakdown.append(f"{name}×{coef}")
     if gangs:
         fan *= ff.gang_coef ** gangs
         breakdown.append(f"杠{gangs}×{ff.gang_coef}")
@@ -147,6 +174,7 @@ def compute_fan_tally(
         four_white=four_white,
         baotou=baotou,
         seven=seven,
+        seven_quads=seven_quads,
         gangs=gangs,
         gang_win=gang_win,
         drift=drift,

@@ -6,25 +6,22 @@
 
 ## 当前交接（滚动覆盖，只留最新）
 
-**截至 2026-09-12，`main` 工作区干净，单测 252 绿。**
+**截至 2026-09-12，单测 267 绿。**
 
 ### 现在的主推与状态
 - **主推 smart3(v3)**，`run_comp.sh` 已切；smart2 = A/B 基线；smart4(mortal) = 实验臂。
-- 近期三块已落地：**v3 全牌效改造**（`66e9617`）、**连庄机制 + 整场 bench**（`a4928b9`）、
-  **net 吃碰窗口协议原生**（`0193bb6`…`1385abe` 九个提交）。
+- 近期四块已落地：**v3 全牌效改造**（`66e9617`）、**连庄机制 + 整场 bench**（`a4928b9`）、
+  **net 吃碰窗口协议原生**（`0193bb6`…`1385abe` 九个提交）、
+  **豪七建模 + 4白爆头纠偏 + 豪七番 + 七对闸门开关**（本轮）。
 - 真服正式参数房整场验证：**异常 0、代打≈0、吃窗 1s SSE 命中、chi 达成率 84%+、chi 409≈0**。
 
 ### 下一步（从这里接）
 > 完整缺口清单见 [STRATEGY.md §8](STRATEGY.md)。优先级从高到低：
-1. 🔴 **7 对向听四张同牌 bug**：`eval_hand._seven_no_joker` 用 `x>=2` 数对 → 4 张只算 1 对（应 2 对）。
-   无白手含 1 个四张 → 实测 **100% 算错（高估 1~3）**，豪华/双豪/三豪华七对在策略眼里不存在。
-   `is_chiitoi_ids` 正确，只有向听错。**修它才谈得上"顺牌效做七对"。**
-2. 🔴 **4 白爆头口径与平台不符**：门户 §1.2（2026-09-07）「正好 4 张白板听任意即胡**亦计爆头**」，
-   而 `hu.py`/`eval_hand`/sim/net 都按"4 白不算爆头"实现。**唯一已知判胡口径分歧。**
-3. **七对闸门不自洽**：v3 弃牌侧不保对子不做七对，却用 `seven_committed` 禁 open → 二选一。
-4. `scoring.py` 4 白板口径（门户=手留+链内飘出=4，代码只数手牌）；`FanFactors` 缺豪华七对档。
-5. `_wait_value` 精度（`own` 只数暗牌不含副露）。
-6. 真服对拍：`wall_remaining` 语义、连庄（`round_ended.dealer`）、`FanFactors`（`fan_calc_probe`）。
+1. **`scoring.py` 4 白板口径**：门户是「手留 **+ 链内飘出的白** = 4」，代码只数手牌 → 飘过白的漏算。
+2. `_wait_value` 精度（`own` 只数暗牌不含副露）。
+3. `FanFactors` 在线对拍（`tools/fan_calc_probe`；四白/豪七已对拍，其余系数未逐条核）。
+4. 真服对拍：`wall_remaining` 语义、连庄（`round_ended.dealer`）。
+5. 热启动/手牌记忆；P4 MC 提速；P6 RL（见 STRATEGY §8）。
 
 ### 关键决策记录（别来回推翻）
 - **k1 已停用**（2026-09-12）：非爆头的自摸**直接胡掉**，不再拆牌等下一手。代码保留在
@@ -59,7 +56,7 @@
    手牌/吃碰杠记账 → `engine/state.py`（sim/net 同源）；net 特有（事件摄入/吞牌/快照重同步）→ `net/game_loop.py`。
 2. **加 badcase**：真服复盘出的"不该错的手"写进 `tests/test_badcases.py`（命名化、断言明确动作）；
    记账类进 `tests/test_state.py`。
-3. **全量单测**：`cd ai && python -m unittest discover -s tests`（**252，须全绿**）。
+3. **全量单测**：`cd ai && python -m unittest discover -s tests`（**267，须全绿**）。
    ⚠️ 后台跑 bench 时 `test_eval_wild.PerfSmokeTest` 会因 CPU 争抢**计时假失败**（阈值 0.9ms，
    平时 0.72ms）——先确认 bench 停了再跑，或直接放宽该阈值。
 4. **离线 A/B**：见「跑法速查」。**新增/改动策略务必跑消融**（本仓多次因"改了没验"返工）。
@@ -81,6 +78,7 @@
 | 日期 | commit | 内容与关键结论 |
 |---|---|---|
 | 2026-09-12 | `66e9617` | **v3 全牌效改造**：吃碰去向听门控（只留退向听/听牌严格变宽/听牌保摸牌）；k1 开关关掉；墙深闸门 10→4；net 墙值接真实值+自校准 |
+| 2026-09-12 | *(本轮)* | **豪七建模 + 4白爆头纠偏 + 豪七番 + 七对闸门开关**：七对向听改 `6 - sum(x//2)`（去掉日麻 kinds 罚项；4张=2对）；删 4 白爆头硬特判（神谕 `baotou=1`）；`FanFactors` 加豪华七对 ×4/×8/×16（四档已对拍）；`HZ_SEVEN_GUARD` 开关关掉护七对闸门（默认纯牌效） |
 | 2026-09-12 | `a4928b9` | **连庄机制 + 整场 bench**：`next_dealer_seat` 单一真源；`bench --rounds N`(默认8) + `--dealer-rule`；连庄不额外翻倍 |
 | 2026-09-11/12 | `0193bb6`→`1385abe` | **net 吃碰窗口协议原生**（9 提交）：窗口改本地状态机 + 吃窗挂权威信号 + 吃碰成立立刻出牌 + 参数定案。chi 44%→84%，chi 409 归零，超时摸切 14→0 |
 | 2026-09-10 晚 | `3890b53` 等 | **自由对战接入 + 限频真因**：429=并发在飞（非速率）；429 与吃碰丢无关；**M≤4~6 零丢** |
@@ -102,7 +100,7 @@
 ## 跑法速查（在 `ai/` 下，conda env `hzbot`）
 
 ```bash
-# 单测（252）
+# 单测（267）
 python -m unittest discover -s tests
 
 # 单局 A/B（n = 局数）
@@ -111,9 +109,10 @@ python -m hzbot.eval.bench --n 1000 --rounds 1 --seats smart3 smart2 smart2 smar
 # 连庄整场 A/B（--rounds 默认 8 → 此时 --n 是【场数】，每场 8 局）
 python -m hzbot.eval.bench --n 200 --seats smart2 smart3 smart2 smart3 --dealer-rule winner
 
-# 消融开关（进程级 env，见 STRATEGY §4D/§4B）
+# 消融开关（进程级 env，见 STRATEGY §4B/§4D/§3）
 HZ_CLAIM_LIMITS=1 python -m hzbot.eval.bench ...   # 回旧副露门控
 HZ_K1=1           python -m hzbot.eval.bench ...   # 恢复 k1 投机
+HZ_SEVEN_GUARD=1  python -m hzbot.eval.bench ...   # 恢复护七对闸门（默认关）
 
 # mortal A/B（hzbot-mortal env）
 /opt/miniconda3/envs/hzbot-mortal/bin/python -m hzbot.eval.bench --n 600 --seats smart4 smart3 smart3 smart3 --jobs 1

@@ -673,9 +673,9 @@ class GamePlayer:
         """护七对：门清且处于好七对形态（与 strategy/seven.seven_committed 同口径）。"""
         if self.melds:
             return False  # 已副露 → 不可能七对
-        from hzbot.strategy.seven import seven_committed
+        from hzbot.strategy.seven import seven_committed, seven_guard_on
 
-        return seven_committed(parse(self.hand))
+        return seven_guard_on() and seven_committed(parse(self.hand))
 
     def _trip_no_white(self) -> bool:
         c = self._hand_counts()

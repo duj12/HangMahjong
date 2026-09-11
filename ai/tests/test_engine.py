@@ -32,11 +32,14 @@ class HuTest(unittest.TestCase):
         self.assertTrue(win_ids(h))
         self.assertTrue(is_chiitoi_ids(h))
 
-    def test_four_white_not_baotou(self):
+    def test_four_white_is_baotou(self):
+        # 门户 §1.2（2026-09-07 修订）：正好 4 张白板亦按爆头判定。
+        # 3 顺 + 4 白 = 摸任意真牌 t 后：白×2 补成刻子(面子)、余白×2 作将 → 任意即胡。
+        # 平台 fan-calc 神谕实测 baotou=1, fan=4（= 4白×2 × 爆头×2）。
         codes = ["白", "白", "白", "白", "1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w"]
         h13 = parse(codes)
         self.assertEqual(len(h13), 13)
-        self.assertFalse(is_baotou(h13))
+        self.assertTrue(is_baotou(h13))
 
     def test_plain_win_and_nonwin(self):
         self.assertTrue(win_ids(parse("1w1w1w2w3w4w6w7w8w5b5b5b中中")))

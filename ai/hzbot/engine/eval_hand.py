@@ -48,40 +48,35 @@ def _regular_no_joker(c: list[int]) -> int:
 
 
 def _seven_no_joker(c: list[int]) -> int:
-    pairs = sum(1 for x in c if x >= 2)
-    kinds = sum(1 for x in c if x >= 1)
-    return 6 - pairs + max(0, 7 - kinds)
+    """无财神七对向听 = ``6 - pairs``，**pairs = sum(x // 2)**。
+
+    两个与日麻不同的要点（杭麻规则）：
+
+    1. **4 张同牌 = 2 对**（豪华七对；门户 §1.3 有 豪华×4 / 双豪华×8 / 三豪华×16）。
+       早期写 `sum(x >= 2)`（4 张只算 1 对）会把含四张同牌的手**系统性高估**。
+    2. **没有"7 个不同种"的约束** —— 因为同种可贡献 2 对（上一条）。早期沿用日麻的
+       `+ max(0, 7 - kinds)` 罚项，会让"四张同牌"带来的 +1 对被 kinds−1 的罚项**正好抵消**
+       → 豪七在策略眼里根本不存在。杭麻下 kinds 不参与，**去掉该罚项**。
+
+    与 ``hu.is_chiitoi_ids``（`odd = sum(x % 2)` 白补判据）口径一致；已对暴力枚举真值
+    （把所有白分配的可能取 min）逐手核对 0 偏差。
+    """
+    return 6 - sum(x // 2 for x in c)
 
 
 def _seven_wild(c_key: tuple, j: int) -> int:
     """带 j 张财神的七对向听（m=0、13-3M 张）。
 
-    每张财神=可化身任意真牌：最优补对 —— 优先把“孤张种(恰 1 张)”补成对（1 白换 +1 对），
-    余白可 2 张成一对（同时新增 1 种）、1 张造新孤张种（仅在 K<7 有助于压 7-种数 罚项）。
-    = 对“化身任意真牌”取最小的 ``_seven_no_joker``，与普通胡同理（m=0 才需用）。
+    白 = 任意真牌，故最优策略是**先用白把"奇数张的零头"配成对**（1 白换 +1 对，性价比最高），
+    余白两两配成新对（2 白 = +1 对）。kinds 不参与（见 ``_seven_no_joker``）。
+
+    同 ``_seven_no_joker``：4 张同牌按 `x // 2` 计 2 对，可配对的零头按 `x % 2 == 1`
+    （孤张**与刻子**都算 —— 3 张 + 1 白 = 2 对，旧实现只认 `x == 1` 漏掉刻子）。
     """
-    pairs = sum(1 for x in c_key if x >= 2)
-    kinds = sum(1 for x in c_key if x >= 1)
-    lone = sum(1 for x in c_key if x == 1)
-
-    def _val(P: int, K: int) -> int:
-        return 6 - P + (0 if K >= 7 else 7 - K)
-
-    best = _val(pairs, kinds)
-    for fill in range(min(j, lone) + 1):          # 补孤张成对：每张 1 白 -> +1 对
-        P, K = pairs + fill, kinds
-        rem = j - fill
-        for newp in range(rem // 2 + 1):          # 空种 2 白成一对：+1 对 +1 种
-            r2 = rem - 2 * newp
-            P2, K2 = P + newp, K + newp
-            v = _val(P2, K2)
-            if v < best:
-                best = v
-            if r2 >= 1:                           # 余 1 白：造新孤张种(+1 种) 或作浮张
-                v = _val(P2, K2 + 1)
-                if v < best:
-                    best = v
-    return best
+    pairs = sum(x // 2 for x in c_key)
+    odd = sum(1 for x in c_key if x % 2 == 1)
+    use = min(j, odd)                      # 每张白配一个奇数零头 → +1 对
+    return 6 - (pairs + use + (j - use) // 2)
 
 
 def _regular_wild(c_key: tuple, j: int, m: int) -> int:
@@ -301,12 +296,14 @@ def tenpai_waits(conc_ids, melds) -> list[int]:
 
 
 def win_any_draw(conc_ids, melds) -> bool:
-    """摸任意 34 种都胡（爆头潜力含副露泛化）；门清镜像 is_baotou（恰 4 白除外）。"""
-    ids = _conc_ids(conc_ids)
-    melds = list(melds or [])
-    if not melds and counts(ids)[BAI] == 4:
-        return False
-    return len(_win_waits(ids, melds)) == 34
+    """摸任意 34 种都胡（爆头潜力含副露泛化）。
+
+    **不含"4 白"特例**：门户 §1.2（2026-09-07 修订）明确「正好 4 张白板**亦按此判定**」，
+    实测平台 fan-calc 神谕对 `3顺 + 白白白白` 返回 `baotou=1, fan=4`（= 4白×2 × 爆头×2）。
+    早期版本照抄修订前的旧文写了 `BAI==4 → False` 硬排除，会把 `123w456w789w + 白白白白`
+    这种**结构上确实任意即胡**的手误判为非爆头（其 `_win_waits` 本就返回 34 张）。
+    """
+    return len(_win_waits(_conc_ids(conc_ids), list(melds or []))) == 34
 
 
 def _is_advance_relevant(own: list[int], t: int) -> bool:

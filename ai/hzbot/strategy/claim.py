@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from hzbot.engine.eval_hand import shanten, tenpai_waits, win_any_draw
 from hzbot.engine.tiles import BAI, counts, ids2codes, parse, suit_of
-from hzbot.strategy.seven import seven_committed
+from hzbot.strategy.seven import seven_committed, seven_guard_on
 
 _SUITS = ((0, 8), (9, 17), (18, 26))
 
@@ -133,7 +133,7 @@ def peng_allowed(conc_codes, melds, visible: tuple, tile: int) -> bool:
         return False
     if melds:
         return True
-    if seven_committed(_ids(conc_codes)):
+    if seven_guard_on() and seven_committed(_ids(conc_codes)):
         return trip_no_white(conc_codes)
     return True
 
@@ -328,8 +328,9 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
         return None
     if n < 2 and not (ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None):
         return None                      # 无碰/吃可能 → 过
-    # 承诺七对（门清）：任何 open 都杀七对 → 过
-    if not melds and seven_committed(conc_ids):
+    # 护七对闸门（**默认关**，HZ_SEVEN_GUARD=1 恢复）：承诺七对则任何 open 都杀七对 → 过。
+    # 关掉后纯按牌效——七对向听更优时由 _accept_open 的退向听守卫自然保住。
+    if seven_guard_on() and not melds and seven_committed(conc_ids):
         return None
 
     s0 = shanten(conc_ids, melds).best

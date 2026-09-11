@@ -20,7 +20,7 @@
 │   │   ├── mortal/         smart4 的 mortal 顾问接入（需 torch/riichi，实验臂）
 │   │   ├── main.py         锦标赛 / 测试房对练入口
 │   │   └── main_free.py    自由对战入口（kind=auto 自动匹配）
-│   ├── tests/              单测（252 项，全绿）
+│   ├── tests/              单测（267 项，全绿）
 │   ├── tools/              真服探针/对拍脚本（限频、fan-calc、离线审计）
 │   ├── docs/               ★ 文档（见下「文档导航」）
 │   ├── run_comp.sh         正式赛参赛守护（崩溃自动重启）
@@ -78,10 +78,10 @@ cd .. && python smart_bot.py <参赛令牌>
 
 ```bash
 cd ai
-# 单局 A/B（n=局数）
-python -m hzbot.eval.bench --n 1000 --seats smart3 smart2 smart2 smart1 --jobs 8
-# 连庄整场 A/B（默认 --rounds 8 开连庄；--dealer-rule winner|classic）
-python -m hzbot.eval.bench --n 200 --rounds 8 --seats smart2 smart3 smart2 smart3 --dealer-rule winner
+# 单局 A/B（--n = 局数；**必须显式 --rounds 1**，否则走连庄模式、--n 变成场数）
+python -m hzbot.eval.bench --n 1000 --rounds 1 --seats smart3 smart2 smart2 smart1 --jobs 8
+# 连庄整场 A/B（--rounds 默认 8 = 开连庄；此时 --n 是场数）
+python -m hzbot.eval.bench --n 200 --seats smart2 smart3 smart2 smart3 --dealer-rule winner
 ```
 
 ## 文档导航
@@ -94,7 +94,7 @@ python -m hzbot.eval.bench --n 200 --rounds 8 --seats smart2 smart3 smart2 smart
 
 ## 状态
 
-- 单测 **252 绿**：`cd ai && python -m unittest discover -s tests`
+- 单测 **267 绿**：`cd ai && python -m unittest discover -s tests`
 - 主推 smart3 已在正式参数房整场验证（异常 0、代打≈0、chi 达成率 84%）
 - 待办见 [ai/docs/PROGRESS.md](ai/docs/PROGRESS.md) 的「下一步」
 
