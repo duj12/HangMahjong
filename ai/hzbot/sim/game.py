@@ -594,6 +594,7 @@ class _Game:
             wdetail = {"seven": seven, "baotou": baotou, "gang_win": gang_win,
                        "drift": drift, "gangs": tally.gangs,
                        "four_white": tally.four_white, "fan": tally.fan,
+                       "seven_quads": tally.seven_quads,   # 组四张数（0/1/2/3 = 七对/豪华/双豪华/三豪华）
                        "breakdown": tally.breakdown}
         next_dealer = next_dealer_seat(self.dealer_rule, winner, dealer)
         return RoundResult(winner=winner, dealer=dealer, next_dealer=next_dealer,

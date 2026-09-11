@@ -123,7 +123,12 @@ def _empty_match_stats() -> dict:
             "gang_hu": 0, "delta_sum": 0.0, "delta_sq": 0.0,
             "m_delta_sum": 0.0, "m_delta_sq": 0.0,        # 场级（算 CI 用）
             "dealer_rounds": 0, "dealer_hu": 0, "dealer_delta_sum": 0.0,
-            "streak_keep": 0, "streak_max": 0}
+            "streak_keep": 0, "streak_max": 0,
+            # 胡牌种类（只统计该策略胡的局）
+            "lux1": 0, "lux2": 0, "lux3": 0,      # 豪华/双豪华/三豪华七对
+            "drift_hu": 0, "drift_cnt": 0,        # 有飘的胡 / 飘动作总数
+            "fan_sum": 0, "fan4": 0, "fan8": 0, "fan16": 0,   # 番之和 / ≥4 / ≥8 / ≥16
+            "four_white_hu": 0}
 
 
 def _run_match_seed(m: int, names: list[str], rounds: int, dealer_rule: str) -> dict:
@@ -149,6 +154,33 @@ def _run_match_seed(m: int, names: list[str], rounds: int, dealer_rule: str) -> 
         s["delta_sum"] += ps["points"]
         s["delta_sq"] += sum(r.delta[seat] ** 2 for r in out["results"])
         match_delta[nm] += ps["points"]
+    # 胡牌种类：按"胡家所在座位"归属到该座策略（只统计赢家）
+    for res in out["results"]:
+        if res.winner is None:
+            continue
+        s = stats[rotated[res.winner]]
+        wd = res.winner_detail or {}
+        q = int(wd.get("seven_quads", 0) or 0)
+        if q == 1:
+            s["lux1"] += 1
+        elif q == 2:
+            s["lux2"] += 1
+        elif q >= 3:
+            s["lux3"] += 1
+        drift = int(wd.get("drift", 0) or 0)
+        if drift > 0:
+            s["drift_hu"] += 1
+            s["drift_cnt"] += drift
+        if wd.get("four_white"):
+            s["four_white_hu"] += 1
+        fan = int(wd.get("fan", 1) or 1)
+        s["fan_sum"] += fan
+        if fan >= 4:
+            s["fan4"] += 1
+        if fan >= 8:
+            s["fan8"] += 1
+        if fan >= 16:
+            s["fan16"] += 1
     for nm, d in match_delta.items():            # 场级样本：一场一条 → CI 不低估方差
         stats[nm]["m_delta_sum"] += d
         stats[nm]["m_delta_sq"] += d * d
@@ -162,7 +194,9 @@ def _run_match_chunk(args) -> dict:
         for nm, st in _run_match_seed(m, names, rounds, dealer_rule).items():
             a = acc[nm]
             for k in ("matches", "n", "hu", "baotou", "seven", "gang_win", "gang_hu",
-                      "dealer_rounds", "dealer_hu", "streak_keep"):
+                      "dealer_rounds", "dealer_hu", "streak_keep",
+                      "lux1", "lux2", "lux3", "drift_hu", "drift_cnt",
+                      "fan_sum", "fan4", "fan8", "fan16", "four_white_hu"):
                 a[k] += st[k]
             a["streak_max"] = max(a["streak_max"], st["streak_max"])
             for k in ("delta_sum", "delta_sq", "m_delta_sum", "m_delta_sq",
@@ -188,7 +222,9 @@ def bench_matches(names: list[str], n_matches: int, rounds: int = 8,
         for nm, st in part.items():
             a = merged[nm]
             for k in ("matches", "n", "hu", "baotou", "seven", "gang_win", "gang_hu",
-                      "dealer_rounds", "dealer_hu", "streak_keep"):
+                      "dealer_rounds", "dealer_hu", "streak_keep",
+                      "lux1", "lux2", "lux3", "drift_hu", "drift_cnt",
+                      "fan_sum", "fan4", "fan8", "fan16", "four_white_hu"):
                 a[k] += st[k]
             a["streak_max"] = max(a["streak_max"], st["streak_max"])
             for k in ("delta_sum", "delta_sq", "m_delta_sum", "m_delta_sq",
@@ -226,6 +262,29 @@ def _report_match(merged: dict, names: list[str], n_matches: int, rounds: int,
     games = n_matches * rounds
     print(f"总 {games} 局：自摸胡 {hu}，流局 {games - hu}"
           f"（均分/场 CI 按 {n_matches} 场聚合，非按局）")
+
+    # ---- 胡牌种类（只统计该策略自己胡的局；占该策略胡数比例）----
+    print()
+    print("== 胡牌种类（占该策略胡数）==")
+    print(f"{'策略':<12}{'胡':>5}│{'七对':>7}{'豪华':>6}{'双豪':>6}{'三豪':>6}"
+          f"│{'爆头':>7}{'杠花':>6}{'飘':>7}{'4白':>5}│{'均番':>6}{'≥4番':>7}{'≥8番':>7}{'≥16番':>7}")
+    for nm in order:
+        s = merged[nm]
+        h = max(s["hu"], 1)
+
+        def pc(key):                      # 占比
+            return f"{s[key] / h:>6.1%}"
+
+        def n3(key, width=6):
+            return f"{s[key]:>{width}d}"
+
+        print(f"{nm:<12}{s['hu']:>5}│"
+              f"{pc('seven'):>7}{n3('lux1'):>6}{n3('lux2'):>6}{n3('lux3'):>6}│"
+              f"{pc('baotou'):>7}{n3('gang_win', 6):>6}{pc('drift_hu'):>7}"
+              f"{n3('four_white_hu', 5):>5}│"
+              f"{s['fan_sum'] / h:>6.2f}{pc('fan4'):>7}{pc('fan8'):>7}{pc('fan16'):>7}")
+    print("（'飘'= 胡时至少切过一次白的比例；'均番'= 平均番型倍率；"
+          "豪华档 七对含 1/2/3 组四张）")
 
 
 def _report(merged: dict, names: list[str], games: int):
