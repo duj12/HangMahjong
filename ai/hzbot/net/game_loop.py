@@ -7,10 +7,11 @@
 - 本地维护自己的暗牌/副露/抓打圈；只在相关事件（自家摸牌/他人出牌可claim/
   自家副露后）决策，不再为决策拉全量快照；快照只在局界/落后时重同步。
 - 吃/碰/明杠：本地判定可claim后——碰/明杠 收到「他人弃牌」事件即刻提交（按 `(round_no, tile)`
-  去重，`_try_claim`）；吃须等碰窗固定走满后才开的吃窗，由**本地窗口状态机** `_win_phase`
-  （事件 + 本地时钟；时长取房间 config）驱动 `_window_check` 提交。**全程不拉 `seq=0` 全量快照探窗**
-  （那会烧掉单 token 的 16/s 额度、饿死主摄入）；相位/窗口已响应状态本就该客户端本地跟踪
-  （协议 §2.1）。判 claim 一律走共享 `decide_claim`（与 sim 同函数，不各自实现）。抓打圈内不claim。
+  去重，`_try_claim`）；吃须等碰窗走满后才开的吃窗，**由服务端权威信号驱动**：事件流里的
+  `timeout{response, window:"peng"}`（碰窗走满时服务端发出）一到即开吃窗并 `_window_check` 提交；
+  本地定时器（`PengTimeoutSec`）只作兜底。**全程不拉 `seq=0` 全量快照探窗**（那会烧掉单 token
+  的 16/s 额度、饿死主摄入）；窗口「已响应」状态本就该客户端本地跟踪（协议 §2.1）。
+  判 claim 一律走共享 `decide_claim`（与 sim 同函数，不各自实现）。抓打圈内不claim。
 - 本地记账：自己的 peng/chi 事件扣暗牌 + 记副露，随后须出牌；gang 事件后等
   补摸（tile_drawn）再决策。drift 隐患由每次快照重同步兜底。
 
@@ -185,7 +186,8 @@ class GamePlayer:
             t.cancel()
 
     def _arm_chi_timer(self):
-        """吃窗本地定时器：碰窗走满后自动判吃窗——不依赖 SSE 帧是否再来。
+        """吃窗本地定时器（**兜底**）：权威信号是事件流里的 `timeout{response,window:"peng"}`，
+        正常情况下碰窗一结束服务端就会推它、即刻提交；这里只是在没等到该事件时兜一把。
 
         起点是「本座摄入到这张弃牌」的时刻（≥ 服务端弃牌时刻），所以算出的吃窗开启
         只可能晚于服务端真实窗口，无需再加余量；+0.01 只是保证本地时钟已过相位边界。
@@ -532,6 +534,20 @@ class GamePlayer:
                 else:
                     self._close_window()      # 别人先副露 → 本窗作废
                     self._want_chi = None
+            elif etype == "timeout":
+                # 服务端权威的窗口相位信号（§2.1 事件流）——不吃额度、不靠本地时钟猜时长。
+                d = ev.get("data") or {}
+                if d.get("kind") == "response" and self._win_phase:
+                    if d.get("window") == "peng":
+                        # 碰窗走满（服务端发出）→ 吃窗此刻开启；不再等本地 PengTimeoutSec 走满
+                        self._win_phase = "response_chi"
+                        _, chi = self._win_secs()
+                        self._win_deadline = time.monotonic() + chi
+                        if self._want_chi is not None:
+                            await self._window_check()
+                    elif d.get("window") == "chi":
+                        self._close_window()  # 吃窗也走满 → 关
+                        self._want_chi = None
         # 结算本批的行动义务
         if self._need_discard:
             self._need_discard = False

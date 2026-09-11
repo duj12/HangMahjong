@@ -272,6 +272,46 @@ class LocalWindowTest(unittest.TestCase):
         self.assertEqual(p.client.posted, [])            # 不提交
         self.assertIsNone(p._want_chi)
 
+    # ---- 权威信号驱动（服务端 timeout 事件）----
+    def _peng_timeout_ev(self, seq=6):
+        return {"seq": seq, "type": "timeout", "seat": 1, "tile": "",
+                "data": {"kind": "response", "window": "peng"}}
+
+    def test_peng_timeout_event_opens_chi_window(self):
+        p = mk_player(["1w"] * 13)
+        p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
+        p._open_window(3, "4w")
+        self.assertEqual(p._win_phase_now(), "response_peng")
+        asyncio.run(p._apply_events([self._peng_timeout_ev()]))
+        self.assertEqual(p._win_phase_now(), "response_chi")   # 权威信号即刻开吃窗
+
+    def test_peng_timeout_drives_chi_submit(self):
+        # 服务端的「碰窗走满」事件一到就直接交吃——不必等本地 PengTimeoutSec 走满
+        hand = ["1w", "2w", "3w", "5w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "3b", "9t"]
+        p = mk_player(hand)
+        p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
+        p._open_window(3, "4w")
+        p._want_chi = {"tile": "4w", "key": (1, 5), "consumes": ["2w", "3w"]}
+        asyncio.run(p._apply_events([self._peng_timeout_ev()]))
+        self.assertEqual(p.client.posted,
+                         [{"action": "chi", "tile": "4w", "tiles": ["2w", "3w"]}])
+
+    def test_chi_timeout_event_closes_window(self):
+        p = mk_player(["1w"] * 13)
+        p._open_window(3, "4w")
+        p._win_phase = "response_chi"
+        p._want_chi = {"tile": "4w", "key": (1, 5), "consumes": ["2w", "3w"]}
+        asyncio.run(p._apply_events([{"seq": 8, "type": "timeout", "seat": 1, "tile": "",
+                                      "data": {"kind": "response", "window": "chi"}}]))
+        self.assertEqual(p._win_phase_now(), "")
+        self.assertIsNone(p._want_chi)
+
+    def test_peng_timeout_ignored_without_open_window(self):
+        p = mk_player(["1w"] * 13)
+        p._win_phase = ""                                # 无窗（如刚打的财神）
+        asyncio.run(p._apply_events([self._peng_timeout_ev()]))
+        self.assertEqual(p._win_phase_now(), "")         # 不该凭空开出吃窗
+
 
 if __name__ == "__main__":
     unittest.main()
