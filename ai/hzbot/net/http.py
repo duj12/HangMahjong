@@ -19,9 +19,10 @@ log = logging.getLogger("hzbot.http")
 # 下方的「并发在飞闸」吸收，速率不人为压低（决策之外不引入等待）。
 TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "16"))
 TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
-# 并发在飞上限：默认放到 10 = 单账号满桌（M=10）同时长轮询。服务端掐的是“并发在飞请求”，
-# 这是能否 10 桌同开的关键旋钮；调低会让自己排队（实测 >~8 有 429 风险，故用 HZ_MAX_CONC 可回退）。
-MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "10"))
+# 并发在飞上限：服务端掐的是"并发在飞请求"，实测 >~8 即 429（顶到 10 会打出一千多次 429，
+# 每次退避 sleep 1s，反而把摄入拖慢）。默认 6——配合下方 SSE 驱动摄入（不再常挂长轮询）时
+# 根本用不满；HZ_MAX_CONC 可调。
+MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "6"))
 
 
 class ApiError(Exception):

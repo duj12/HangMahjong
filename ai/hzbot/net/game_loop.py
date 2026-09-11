@@ -112,7 +112,7 @@ class GamePlayer:
         self._last_act = None             # 最近一次成功提交的动作（代打现场用）
         self._want_chi = None             # 想吃但等 response_chi：{tile,key,consumes}
         self._window_busy = False         # 吃窗判定 single-flight
-        self._wake_seq = 0                # 最近 SSE notify seq（调试用）
+        self._wake_seq = 0                # 最近 SSE notify 水位（当前事件水位；用于判断是否需要拉）
         # 本地响应窗口状态机：协议 §2.1「窗口『已响应』状态须客户端本地跟踪」——窗口相位/成员
         # 由「事件 + 本地时钟」推导（窗口固定走满、时长取房间 config），**不再 GET /state?seq=0**
         # 探窗：那会烧掉单 token 的 16/s 额度、饿死主摄入（实测 5132 次全量快照 → 429 暴涨）。
@@ -125,9 +125,9 @@ class GamePlayer:
         # DiscardTimeoutSec(3s)，等权威回声常要 1~2s（实测吃后 2s 才回）→ 出牌撞窗被服务端
         # 代打。回声到达时按此计数消账，不重复扣牌。
         self._booked: dict[tuple, int] = {}
-        # SSE-notify 驱动摄入（默认开）：不挂 10 条长轮询（服务端掐的是并发在飞 >~8），
-        # 改为“notify 唤醒 / 1.5s 兜底 → 短 GET 拉增量”，并发≈0、延迟≈一次短请求。
-        self._sse_ingest = os.environ.get("HZ_SSE_INGEST") == "1"  # 默认关：实测短拉拖慢 claim，长轮询更及时
+        # SSE-notify 驱动摄入：不挂长轮询（服务端掐的是并发在飞 >~8），改为"notify 唤醒 / 5s 兜底
+        # → 短 GET 拉增量"，并发≈0。默认关（HZ_SSE_INGEST=1 开）——A/B 用，见 docs。
+        self._sse_ingest = os.environ.get("HZ_SSE_INGEST") == "1"
         self._wake_ing = asyncio.Event()  # notify 帧置位，唤醒主循环立刻短拉
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
 
@@ -277,16 +277,22 @@ class GamePlayer:
                         await self._decide_snapshot_turn(b)   # 重同步后若正轮到我 → 补决策
                     except Exception:  # noqa: BLE001
                         pass
-                # 摄入：SSE notify 驱动（不挂长轮询）——等 notify 唤醒或 1.5s 兜底，再短拉增量。
+                # 摄入：SSE notify 驱动（不挂长轮询）——等 notify 唤醒或兜底超时，再短拉增量。
                 # 服务端限的是“并发在飞请求(>~8 即 429)”，10 桌各挂长轮询必超；短 GET 并发≈0。
                 if self._sse_ingest:
-                    try:
-                        await asyncio.wait_for(self._wake_ing.wait(), timeout=1.5)
-                    except asyncio.TimeoutError:
-                        pass
-                    self._wake_ing.clear()
+                    # 只在「本地 cursor 落后于 SSE 水位」时才需要拉；否则等帧/兜底，不空拉。
+                    if self.cursor >= self._wake_seq:
+                        try:
+                            await asyncio.wait_for(self._wake_ing.wait(), timeout=5.0)
+                        except asyncio.TimeoutError:
+                            pass
+                        self._wake_ing.clear()
                     res = await self._poll_short(self.cursor)
                     if res is None:
+                        # 短拉 429/超时（无事件）：短退避后**立刻重试**——旧实现这里直接 continue，
+                        # 等于把这次唤醒丢掉、要等下一帧或 1.5s 兜底（实测"短拉拖慢 claim"的根因）。
+                        # 真正的节流由令牌桶承担，故这里的 sleep 只为避免忙等。
+                        await asyncio.sleep(0.1)
                         continue
                 else:
                     # 直接重挂长轮询：**不额外引入等待**。"10 桌同拍重挂"的错峰由「令牌桶 +
