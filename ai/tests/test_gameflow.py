@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from collections import Counter
 from types import SimpleNamespace
@@ -203,6 +204,73 @@ class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(p2.catch_discarder, 0)   # 其它人重摸不清（白打出者还没再出牌）
         await p2._apply_events([{"seq": 3, "type": "tile_discarded", "seat": 2, "tile": "5w"}])
         self.assertEqual(p2.catch_discarder, -1)         # 白打出者本人再出牌 → 抓打圈结束
+
+
+class LocalWindowTest(unittest.TestCase):
+    """本地响应窗口状态机：吃窗判定不得再拉全量快照（FakeClient.get 会抛错即守卫）。"""
+
+    def test_win_secs_from_config(self):
+        p = mk_player(["1w"] * 13)
+        p.cfg.rules = {"config": {"PengTimeoutSec": 2, "ChiTimeoutSec": 3}}
+        self.assertEqual(p._win_secs(), (2.0, 3.0))
+
+    def test_win_secs_defaults_when_missing(self):
+        p = mk_player(["1w"] * 13)
+        p.cfg.rules = {"config": {}}
+        self.assertEqual(p._win_secs(), (1.0, 1.0))      # §1.6 默认 1s
+
+    def test_phase_peng_to_chi_to_closed(self):
+        p = mk_player(["1w"] * 13)
+        p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
+        p._open_window(2, "5w")
+        self.assertEqual(p._win_phase_now(), "response_peng")
+        p._win_deadline = time.monotonic() - 0.01        # 碰窗走满 → 进吃窗
+        self.assertEqual(p._win_phase_now(), "response_chi")
+        p._win_deadline = time.monotonic() - 0.01        # 吃窗也走满 → 关
+        self.assertEqual(p._win_phase_now(), "")
+
+    def test_joker_discard_opens_no_window(self):
+        p = mk_player(["1w"] * 13)
+        p._open_window(1, "白")
+        self.assertEqual(p._win_phase_now(), "")         # 财神不能被吃碰杠
+
+    def test_other_discard_opens_window_via_events(self):
+        p = mk_player(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w",
+                       "9w", "1b", "2b", "3b", "6b"])
+        asyncio.run(p._apply_events([{"seq": 5, "type": "tile_discarded", "seat": 2, "tile": "7b"}]))
+        self.assertEqual(p._win_phase_now(), "response_peng")
+        self.assertEqual(p._win_tile, "7b")
+
+    def test_own_discard_closes_window(self):
+        p = mk_player(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w",
+                       "9w", "1b", "2b", "3b", "6b"])
+        p._open_window(2, "7b")
+        asyncio.run(p._apply_events([{"seq": 6, "type": "tile_discarded", "seat": 0, "tile": "6b"}]))
+        self.assertEqual(p._win_phase_now(), "")
+
+    def test_chi_submits_locally_without_snapshot(self):
+        # 上家(seat3)打 4w → 本座(seat0)吃窗内提交；FakeClient.get 抛错=若拉快照则测试失败
+        hand = ["1w", "2w", "3w", "5w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "3b", "9t"]
+        p = mk_player(hand)
+        p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
+        p._open_window(3, "4w")
+        p._want_chi = {"tile": "4w", "key": (1, 5), "consumes": ["2w", "3w"]}
+        p._win_phase = "response_chi"                    # 直接进吃窗
+        p._win_deadline = time.monotonic() + 1.0
+        asyncio.run(p._window_check())
+        self.assertEqual(p.client.posted,
+                         [{"action": "chi", "tile": "4w", "tiles": ["2w", "3w"]}])
+        self.assertIsNone(p._want_chi)
+        self.assertEqual(p._win_phase, "")               # 已响应 → 关窗
+
+    def test_chi_gives_up_when_window_closed(self):
+        p = mk_player(["1w", "2w", "3w", "5w", "5w", "6w", "7w", "8w",
+                       "9w", "1b", "2b", "3b", "9t"])
+        p._want_chi = {"tile": "4w", "key": (1, 5), "consumes": ["2w", "3w"]}
+        p._win_phase = ""                                # 窗口已关
+        asyncio.run(p._window_check())
+        self.assertEqual(p.client.posted, [])            # 不提交
+        self.assertIsNone(p._want_chi)
 
 
 if __name__ == "__main__":

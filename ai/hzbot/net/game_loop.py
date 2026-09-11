@@ -6,10 +6,11 @@
   /notify SSE 不占额度、并发挂起 ≤32），长轮询本身把事件按时返回；这样能在 1s 吃/碰窗口内实时响应。
 - 本地维护自己的暗牌/副露/抓打圈；只在相关事件（自家摸牌/他人出牌可claim/
   自家副露后）决策，不再为决策拉全量快照；快照只在局界/落后时重同步。
-- 吃/碰/明杠：本地判定可claim后——碰/明杠 首选 **SSE/notify 直读快照、response_peng 窗内即提交**
-  （`_peek_claim_peng_gang`，不依赖会被 429 拖慢的事件摄入，防 1s 碰窗 miss），事件路径作兜底且按
-  `(round_no, tile)` 去重；吃仍等 response_chi（`_window_check`）。判 claim 一律走共享 `decide_claim`
-  （与 sim 同函数，不各自实现）。抓打圈内不claim。`HZ_SSE_CLAIM=0` 关 SSE 碰/杠窗路径。
+- 吃/碰/明杠：本地判定可claim后——碰/明杠 收到「他人弃牌」事件即刻提交（按 `(round_no, tile)`
+  去重，`_try_claim`）；吃须等碰窗固定走满后才开的吃窗，由**本地窗口状态机** `_win_phase`
+  （事件 + 本地时钟；时长取房间 config）驱动 `_window_check` 提交。**全程不拉 `seq=0` 全量快照探窗**
+  （那会烧掉单 token 的 16/s 额度、饿死主摄入）；相位/窗口已响应状态本就该客户端本地跟踪
+  （协议 §2.1）。判 claim 一律走共享 `decide_claim`（与 sim 同函数，不各自实现）。抓打圈内不claim。
 - 本地记账：自己的 peng/chi 事件扣暗牌 + 记副露，随后须出牌；gang 事件后等
   补摸（tile_drawn）再决策。drift 隐患由每次快照重同步兜底。
 
@@ -108,19 +109,22 @@ class GamePlayer:
         self._plan_start = None           # 决策线程开始时刻
         self._plan_ms = 0.0               # 最近一次决策耗时(ms)
         self._last_act = None             # 最近一次成功提交的动作（代打现场用）
-        self._want_chi = None             # 想吃但等 response_chi：{tile,key,deadline,passed_peng}
-        self._window_busy = False         # 窗口快照判定 single-flight
-        self._last_wc = 0.0               # 最近一次吃窗查快照时刻（SSE 高频帧节流）
+        self._want_chi = None             # 想吃但等 response_chi：{tile,key,consumes}
+        self._window_busy = False         # 吃窗判定 single-flight
         self._wake_seq = 0                # 最近 SSE notify seq（调试用）
-        # SSE 窗直 claim（碰/明杠）：事件摄入常被 429 拖 >1s 而 miss 1s 碰窗 —— notify 时直接
-        # 瞄快照、response_peng 窗内立刻提交（transport-only，决策仍走共享 decide_claim）。
-        self._sse_claim = os.environ.get("HZ_SSE_CLAIM") == "1"   # 默认关：全量 seq0 peek 太烧 GET/令牌桶
+        # 本地响应窗口状态机：协议 §2.1「窗口『已响应』状态须客户端本地跟踪」——窗口相位/成员
+        # 由「事件 + 本地时钟」推导（窗口固定走满、时长取房间 config），**不再 GET /state?seq=0**
+        # 探窗：那会烧掉单 token 的 16/s 额度、饿死主摄入（实测 5132 次全量快照 → 429 暴涨）。
+        self._win_phase = ""              # "" | "response_peng" | "response_chi"
+        self._win_tile: str | None = None  # 窗口对应的弃牌
+        self._win_discarder = -1          # 该弃牌者座
+        self._win_deadline = 0.0          # 当前相位截止（time.monotonic）
+        self._chi_task: asyncio.Task | None = None   # 吃窗本地定时器（碰窗走满后判吃）
         # SSE-notify 驱动摄入（默认开）：不挂 10 条长轮询（服务端掐的是并发在飞 >~8），
         # 改为“notify 唤醒 / 1.5s 兜底 → 短 GET 拉增量”，并发≈0、延迟≈一次短请求。
         self._sse_ingest = os.environ.get("HZ_SSE_INGEST") == "1"  # 默认关：实测短拉拖慢 claim，长轮询更及时
         self._wake_ing = asyncio.Event()  # notify 帧置位，唤醒主循环立刻短拉
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
-        self._last_pcw = 0.0              # 最近一次 SSE 碰/杠窗查快照时刻（节流）
 
     # ---- 基础 ----
     def _jitter(self) -> float:
@@ -128,6 +132,74 @@ class GamePlayer:
         同拍突发摊平，避免撞 per-user 限频(429) 造成摄入空窗漏窗。"""
         base = (hash(self.gid) % 100) / 100.0 * 0.30   # 各桌固定相位 0~0.30s
         return base + random.uniform(0.0, 0.08)
+
+    # ---- 本地响应窗口状态机（吃碰杠窗口）----
+    def _win_secs(self) -> tuple[float, float]:
+        """窗口时长取房间 config（§1.6：以 API 返回为准、不可写死）。"""
+        cfg = ((self.cfg.rules or {}).get("config") or {})
+
+        def g(key: str) -> float:
+            try:
+                return float(cfg.get(key) or 0) or 1.0
+            except (TypeError, ValueError):
+                return 1.0
+
+        return g("PengTimeoutSec"), g("ChiTimeoutSec")
+
+    def _open_window(self, discarder: int, tile: str | None):
+        """他人出牌 → 本地开响应窗：碰/明杠窗先固定走满，之后才是吃窗（§1.1 窗口顺序）。"""
+        self._win_discarder = discarder
+        self._win_tile = tile or None
+        if not tile or tile == _BAI_CODE:
+            self._win_phase = ""          # 财神不能被吃/碰/杠
+            self._win_deadline = 0.0
+            return
+        peng, _ = self._win_secs()
+        self._win_phase = "response_peng"
+        self._win_deadline = time.monotonic() + peng
+
+    def _win_phase_now(self) -> str:
+        """按本地时钟推进窗口相位并返回当前相位（碰窗走满 → 吃窗 → 关）。
+
+        窗口「固定走满」（§1.6），所以本地定时与服务端一致，不需要拉快照核对。
+        """
+        if not self._win_phase:
+            return ""
+        now = time.monotonic()
+        if now <= self._win_deadline:
+            return self._win_phase
+        if self._win_phase == "response_peng":
+            _, chi = self._win_secs()
+            self._win_phase = "response_chi"
+            self._win_deadline = now + chi
+            return self._win_phase
+        self._win_phase = ""              # 吃窗也走完 → 窗口关
+        return ""
+
+    def _close_window(self):
+        self._win_phase = ""
+        self._win_tile = None
+        self._win_deadline = 0.0
+        t = self._chi_task
+        if t and not t.done() and t is not asyncio.current_task():
+            t.cancel()
+
+    def _arm_chi_timer(self):
+        """吃窗本地定时器：碰窗走满后自动判吃窗——不依赖 SSE 帧是否再来。"""
+        if self._chi_task and not self._chi_task.done():
+            self._chi_task.cancel()
+        peng, _ = self._win_secs()
+        self._chi_task = asyncio.create_task(self._chi_after(peng + 0.05))
+
+    async def _chi_after(self, delay: float):
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        try:
+            await self._window_check()
+        except Exception as e:  # noqa: BLE001 单桌异常不拖垮会话
+            log.debug("[%s] %s 吃窗定时器异常: %r", self.cfg.role, self.gid, e)
 
     async def _poll(self, seq: int):
         return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}", timeout=45.0)
@@ -273,6 +345,8 @@ class GamePlayer:
             self._claimed.clear()
             self._claimed_tile = (-1, "")
             self._pub.clear()
+            self._close_window()
+            self._want_chi = None
             # 局初干净快照才启用 mortal 记录流：无副露且暗牌 13 张（庄家 14 张的“首摸”不在事件
             # 流里，无法自洽重构 → 不启用，该局 smart4 自动 = smart3）。
             self._dealer = board.dealer if board.dealer >= 0 else self.seat
@@ -379,6 +453,8 @@ class GamePlayer:
                 self._claimed.clear()
                 self._pub.clear()
                 self.last_drawn = None
+                self._close_window()      # 局间（v31 settled 5s）窗口全关
+                self._want_chi = None
                 if data.get("draw") is False and data.get("winner") == self.seat:
                     det = [str(x) for x in (data.get("detail") or [])]
                     st = self.policy.stats
@@ -439,14 +515,19 @@ class GamePlayer:
                     self._pending_draw = False
                     self._need_discard = False
                     self._last_self_draw = None
+                    self._close_window()      # 自己出牌 → 任何响应窗都已结束
                 else:
-                    # 他人出牌：考虑吃/碰/明杠
+                    # 他人出牌：先本地开响应窗（碰窗走满→吃窗），再考虑吃/碰/明杠
+                    self._open_window(seat, tile)
                     await self._try_claim(ev)
             elif etype in ("chi", "peng", "gang"):
                 self._rec_meld_ev(ev)
                 self._reveal_meld(ev)   # 各家副露都会亮牌（影响绝张判断）
                 if seat == self.seat:
                     self._book_meld(ev)
+                else:
+                    self._close_window()      # 别人先副露 → 本窗作废
+                    self._want_chi = None
         # 结算本批的行动义务
         if self._need_discard:
             self._need_discard = False
@@ -615,9 +696,9 @@ class GamePlayer:
                      ";".join(f"{m.get('kind')}:{''.join(m.get('tiles') or [])}"
                               for m in self.melds) or "-")
             self._claimed.add(key)
-            # 等 SSE 唤醒 + response_chi 再提交（吃窗在碰窗后开启；见 _notify_loop/_try_take_chi）
-            self._want_chi = {"tile": tile, "key": key, "deadline": time.monotonic() + 2.0,
-                              "passed_peng": False}
+            # 本地等吃窗（碰窗固定走满后自动开）再提交——相位由窗口状态机推导，不拉快照。
+            self._want_chi = {"tile": tile, "key": key, "consumes": consumes}
+            self._arm_chi_timer()
             return
         elif a == "gang_ming":
             action = {"action": "gang", "tile": tile}
@@ -633,9 +714,9 @@ class GamePlayer:
         else:
             self._needs_resync = True  # 碰被拒 → 本地手牌可能漂移，安排重同步
 
-    # ---- SSE notify + 窗口事件驱动：吃等 response_chi 才提交，不再主动轮询找窗 ----
+    # ---- SSE notify + 本地窗口状态机：吃等碰窗走满再提交，全程不拉 seq=0 快照 ----
     async def _notify_loop(self):
-        """订阅 /api/games/{id}/notify：每次状态变更收到 seq 即醒来检查响应窗口。
+        """订阅 /api/games/{id}/notify：每次状态变更收到 seq 即唤醒（摄入 + 判吃窗）。
 
         SSE 断开无害：短暂等待后自动重连；主轮询仍负责收事件兜底。
         """
@@ -647,126 +728,46 @@ class GamePlayer:
                     self._wake_ing.set()          # 唤醒主循环：立刻短拉增量（SSE 驱动摄入）
                     if self._want_chi is not None:
                         await self._window_check()
-                    elif self._sse_claim:
-                        await self._peek_claim_peng_gang()   # 碰/明杠：SSE 直读快照窗内即提交
             except Exception:  # noqa: BLE001 SSE 断开/网络抖动：退避后重连
                 await asyncio.sleep(1.0)
 
     async def _window_check(self):
-        """有“想吃”待定时，拉一次**只读**快照判窗：response_chi→提交；response_peng→先 pass。
+        """本地判吃窗：碰窗固定走满后进入吃窗，本座为上家且手握可行顺子即提交 chi。
 
-        只由 SSE/notify 任务调用（②）：吃窗=可选动作，绝不占用主循环摄入/出牌窗口；
-        用 `_peek_snapshot`（不推进 cursor）→ 不会吞掉“自己摸牌”事件。
+        相位由 `_win_phase`（事件 + 本地时钟）推导，**不 GET 快照**——全量 `seq=0` 探窗会烧掉
+        单 token 的 16/s 额度、饿死主摄入（实测 5132 次全量快照 → 429 暴涨）。合法性：chi 组合
+        在本座手牌上现算；服务端纯验证，409 交 `_needs_resync` 重同步兜底（协议 §2.1
+        「窗口『已响应』状态须客户端本地跟踪」）。
         """
         if self._window_busy or self._want_chi is None:
             return
-        now = time.monotonic()
-        if now - self._last_wc < 0.12:      # 节流：SSE 高频帧不逐个拉快照（压 429/占用）
+        want = self._want_chi
+        phase = self._win_phase_now()
+        if phase != "response_chi" or self._win_tile != want["tile"]:
+            if not phase:
+                self._want_chi = None            # 窗口已关 / 被别家接走 → 放弃
             return
         self._window_busy = True
         try:
-            want = self._want_chi
-            if time.monotonic() > want["deadline"]:
+            from hzbot.strategy.claim import chi_consumes  # noqa: PLC0415
+            hand = list(self.hand)
+            cons = [c for c in (want.get("consumes") or []) if c in hand]
+            if len(cons) != 2:
+                opts = chi_consumes(want["tile"], hand)
+                cons = list(opts[0]) if opts else []
+            if len(cons) != 2:
                 self._want_chi = None
                 return
-            self._last_wc = now
-            try:
-                b = await self._peek_snapshot()
-            except Exception:  # noqa: BLE001
-                return
-            phase = getattr(b, "phase", None)
-            resp = list(getattr(b, "responding_seats", None) or [])
-            bdisc = getattr(b, "last_discard", None)
-            if phase == "response_peng":
-                if self.seat in resp and not want["passed_peng"]:
-                    want["passed_peng"] = True
-                    await self._submit({"action": "pass", "tile": ""})
-                return                               # 碰窗走满后 SSE 再唤醒
-            if phase == "response_chi" and self.seat in resp:
-                if bdisc != want["tile"]:
-                    self._want_chi = None            # 不是目标张/已被占 → 放弃
-                    return
-                # 不 self._sync(b)：只读快照别与主循环事件记账竞态；吃成后由 chi 事件
-                # 走 _book_meld 更新本地手并触发弃牌（cursor 未动 → 事件照常投递）
-                from hzbot.strategy.claim import chi_consumes  # noqa: PLC0415
-                hand = list(b.my_hand or [])
-                cons = [c for c in (want.get("consumes") or []) if c in hand]
-                if len(cons) != 2:
-                    opts = chi_consumes(want["tile"], hand)
-                    cons = list(opts[0]) if opts else []
-                if len(cons) != 2:
+            payload = {"action": "chi", "tile": want["tile"], "tiles": cons}
+            for _ in range(2):
+                if await self._submit(payload):
                     self._want_chi = None
+                    self._close_window()         # 已响应 → 关窗，防重复提交
+                    log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
                     return
-                payload = {"action": "chi", "tile": want["tile"], "tiles": cons}
-                for _ in range(2):
-                    if await self._submit(payload):
-                        self._want_chi = None
-                        log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
-                        return
-                    await asyncio.sleep(0.05)
-                self._want_chi = None
-                self._needs_resync = True
-                return
-            if phase not in ("response_peng", "response_chi"):
-                self._want_chi = None                # 已进 draw/别家碰走 → 放弃
-        finally:
-            self._window_busy = False
-
-    async def _peek_claim_peng_gang(self):
-        """SSE/notify 唤醒时直读快照，response_peng 窗内立刻提交 碰/明杠 —— 防“事件摄入滞后 miss 碰杠”。
-
-        事件摄入靠轮询 GET/state，会被 429/长轮询重武装拖 >1s（而碰窗=1s），于是“决策对了但提交
-        已过窗 → 409”（如复盘第 14 局碰 9w）。SSE /notify 是独立长连接不吃该限频；这里在 notify 到
-        时瞄一次快照，若正处于 response_peng、本座是应答者、last_discard 可碰/明杠 → 立即提交。
-        **只动 transport**：判碰/杠仍走共享 `policy.decide_claim`（与事件路径同函数 → sim/net 一致）。
-        """
-        if self._window_busy or not getattr(self.policy, "claims", False):
-            return
-        if self._pending_draw or self._need_discard:
-            return                             # 本座正出牌/决策：不是应答时机，别抢
-        now = time.monotonic()
-        if now - self._last_pcw < 0.12:        # 节流：SSE 高频帧不逐个拉快照（压 429）
-            return
-        self._last_pcw = now
-        self._window_busy = True
-        try:
-            try:
-                b = await self._peek_snapshot()
-            except Exception:  # noqa: BLE001
-                return
-            if b.phase != "response_peng" or self.seat not in (b.responding_seats or []):
-                return
-            if (self._claimed_tile[0] == self.round_no
-                    and self._claimed_tile[1] == (b.last_discard or "")):
-                return                             # 本局这张已 claim 过（事件路径或本路径）
-            tile = b.last_discard or ""
-            if not tile or tile == _BAI_CODE:
-                return
-            if len(b.my_melds or []) >= 4 or bool((b.god or {}).get("catch_play")):
-                return
-            from hzbot.strategy.claim import ClaimCtx  # noqa: PLC0415
-
-            ctx = ClaimCtx(
-                conc=tuple(b.my_hand or []), melds=tuple(b.my_melds or []),
-                tile=parse([tile])[0], visible=tuple(self._visible34()),
-                wall_remaining=1, tail=0, catch_play=False,
-                up_player=True, chi_count=0)       # 碰/明杠不看 up/chi_count
-            act = self.policy.decide_claim(ctx)
-            a = act.get("action") if act else None
-            if a == "peng":
-                payload = {"action": "peng", "tile": tile}
-            elif a == "gang_ming":
-                payload = {"action": "gang", "tile": tile}
-            else:
-                return                             # 只要碰/明杠；吃/过留给各自路径
-            if (self._claimed_tile[0] == self.round_no
-                    and self._claimed_tile[1] == tile):
-                return
-            if await self._submit(payload):
-                self._claimed_tile = (self.round_no, tile)
-                log.info("[%s] %s SSE窗 claim %s", self.cfg.role, self.gid, payload)
-            else:
-                self._needs_resync = True          # 409：仍晚/被抢 → 交重同步兜底
+                await asyncio.sleep(0.05)
+            self._want_chi = None
+            self._needs_resync = True
         finally:
             self._window_busy = False
 
