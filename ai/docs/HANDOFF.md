@@ -148,7 +148,9 @@
 - **跑对局要多臂同进 4 座**，外部 bot 要坐满 M 桌（否则 6/10 桌 0 局）。
 
 ## 5. 已知问题 / 待办（继续从这里）
-- **sim 无“多局串联连庄”bench**：现 bench 每 seed 单局（含庄×8 赔付但不含跨局连庄/上庄动态）。可加多局串联驱动器（RoundResult.next_dealer 已有）。
+- ~~**sim 无“多局串联连庄”bench**~~ **已做（2026-09-12）**：`eval/bench.py --rounds N`（默认 8=开连庄）+
+  `--dealer-rule {winner,classic}`；驱动 `sim/runner.run_match`，庄位口径单一真源在 `sim/game.next_dealer_seat`。
+  详见 `SIMULATOR.md` #3/#3b。**连庄不额外翻倍**（用户口径，赔付仍固定 ×8）。
 - **v3/v4 对七对零意图**：出牌纯普通牌效，不保对/刻为七对；保七对只阻止副露破门清。若要“保七对出牌路线”可参照 `pick_discard_seven`（smart1 在用）加开关并 A/B。
 - smart4(mortal)：真服已能咨询；仍需大样本验证收益；libriichi 副露/杠态 panic 待跟版本。
 - 之前观察的“net 本地手漂移”（吞牌/摄入/补杠等）已逐一修复并共享记账；若再遇“离线对、线上乱打”，先怀疑 net 事件层并加“自摸未判胡/本地可疑”审计探针。

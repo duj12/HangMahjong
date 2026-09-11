@@ -16,7 +16,8 @@ import sys
 import time
 from multiprocessing import Pool
 
-from hzbot.sim.game import play_round
+from hzbot.sim.game import DEALER_RULES, play_round
+from hzbot.sim.runner import run_match
 from hzbot.strategy.base import BaselinePolicy, RandomPolicy
 from hzbot.strategy.hz import HzPolicy
 from hzbot.strategy.mc import MCPolicy
@@ -111,6 +112,122 @@ def bench(names: list[str], n: int, jobs: int = 1) -> dict:
     return merged, n
 
 
+# ---- 连庄整场模式（多局串联，庄位跨局转移）----
+# 与单局 bench 的区别：一场 = rounds 局连庄串联，庄位按 dealer_rule 在局间流转，
+# 因此"庄家 ×8"的归属是**动态**的（连庄者长期吃 ×8）。每场的座位与起庄按 m 轮换
+# 消除座/庄偏。**CI 按"场"聚合**（同场各局因连庄相关，按局算 CI 会低估方差）。
+
+
+def _empty_match_stats() -> dict:
+    return {"matches": 0, "n": 0, "hu": 0, "baotou": 0, "seven": 0, "gang_win": 0,
+            "gang_hu": 0, "delta_sum": 0.0, "delta_sq": 0.0,
+            "m_delta_sum": 0.0, "m_delta_sq": 0.0,        # 场级（算 CI 用）
+            "dealer_rounds": 0, "dealer_hu": 0, "dealer_delta_sum": 0.0,
+            "streak_keep": 0, "streak_max": 0}
+
+
+def _run_match_seed(m: int, names: list[str], rounds: int, dealer_rule: str) -> dict:
+    """按轮次 m 打一整场连庄赛，返回 {name: stats}（同名策略的多个座位已合并）。"""
+    random.seed(m)                       # 固定 RandomPolicy 等全局随机流
+    rng = random.Random(m)
+    rotated = [names[(k + m) % 4] for k in range(4)]
+    pols = [_policy(x)() for x in rotated]
+    out = run_match(pols, rounds=rounds, seed=m, dealer0=m % 4, dealer_rule=dealer_rule)
+
+    stats = {nm: _empty_match_stats() for nm in set(names)}
+    for nm in stats:
+        stats[nm]["matches"] += 1
+    match_delta = {nm: 0 for nm in set(names)}   # 本场该策略各座位合计（同名多座先合并）
+    for seat, ps in out["per_seat"].items():
+        nm = rotated[seat]
+        s = stats[nm]
+        for k in ("n", "hu", "baotou", "seven", "gang_win", "gang_hu",
+                  "dealer_rounds", "dealer_hu", "streak_keep"):
+            s[k] += ps[k]
+        s["streak_max"] = max(s["streak_max"], ps["streak_max"])
+        s["dealer_delta_sum"] += ps["dealer_points"]
+        s["delta_sum"] += ps["points"]
+        s["delta_sq"] += sum(r.delta[seat] ** 2 for r in out["results"])
+        match_delta[nm] += ps["points"]
+    for nm, d in match_delta.items():            # 场级样本：一场一条 → CI 不低估方差
+        stats[nm]["m_delta_sum"] += d
+        stats[nm]["m_delta_sq"] += d * d
+    return stats
+
+
+def _run_match_chunk(args) -> dict:
+    ms, names, rounds, dealer_rule = args
+    acc = {nm: _empty_match_stats() for nm in set(names)}
+    for m in ms:
+        for nm, st in _run_match_seed(m, names, rounds, dealer_rule).items():
+            a = acc[nm]
+            for k in ("matches", "n", "hu", "baotou", "seven", "gang_win", "gang_hu",
+                      "dealer_rounds", "dealer_hu", "streak_keep"):
+                a[k] += st[k]
+            a["streak_max"] = max(a["streak_max"], st["streak_max"])
+            for k in ("delta_sum", "delta_sq", "m_delta_sum", "m_delta_sq",
+                      "dealer_delta_sum"):
+                a[k] += st[k]
+    return acc
+
+
+def bench_matches(names: list[str], n_matches: int, rounds: int = 8,
+                  jobs: int = 1, dealer_rule: str = "winner") -> dict:
+    """打 ``n_matches`` 场 × ``rounds`` 局连庄赛，返回合并统计。"""
+    ms = list(range(n_matches))
+    if jobs <= 1:
+        parts = [_run_match_chunk((ms, names, rounds, dealer_rule))]
+    else:
+        step = (n_matches + jobs - 1) // jobs
+        chunks = [(ms[i:i + step], names, rounds, dealer_rule)
+                  for i in range(0, n_matches, step)]
+        with Pool(jobs) as pool:
+            parts = pool.map(_run_match_chunk, chunks)
+    merged = {nm: _empty_match_stats() for nm in set(names)}
+    for part in parts:
+        for nm, st in part.items():
+            a = merged[nm]
+            for k in ("matches", "n", "hu", "baotou", "seven", "gang_win", "gang_hu",
+                      "dealer_rounds", "dealer_hu", "streak_keep"):
+                a[k] += st[k]
+            a["streak_max"] = max(a["streak_max"], st["streak_max"])
+            for k in ("delta_sum", "delta_sq", "m_delta_sum", "m_delta_sq",
+                      "dealer_delta_sum"):
+                a[k] += st[k]
+    return merged, n_matches * rounds
+
+
+def _report_match(merged: dict, names: list[str], n_matches: int, rounds: int,
+                  dealer_rule: str):
+    order = list(dict.fromkeys(names))
+    print(f"== 连庄整场 bench：{n_matches} 场 × {rounds} 局，庄位规则={dealer_rule} ==")
+    print(f"{'策略':<12}{'总分':>9}{'均分/场':>10}{'CI(场级95%)':>20}{'局数':>6}"
+          f"{'胡率':>8}{'爆头':>6}{'坐庄局':>8}{'庄胡率':>8}{'连庄次':>8}{'庄均分/局':>10}")
+    for nm in order:
+        s = merged[nm]
+        n = max(s["n"], 1)
+        mt = max(s["matches"], 1)
+        hu_r = s["hu"] / n
+        total = s["m_delta_sum"]                    # 跨场总分（比赛口径）
+        mmean = total / mt
+        if mt > 1:
+            mvar = s["m_delta_sq"] / mt - mmean * mmean
+            ci = 1.96 * (max(mvar, 0.0) ** 0.5) / (mt ** 0.5)
+        else:
+            ci = 0.0
+        dr = max(s["dealer_rounds"], 1)
+        d_hu_r = s["dealer_hu"] / dr
+        d_mean = s["dealer_delta_sum"] / dr
+        print(f"{nm:<12}{total:>9.0f}{mmean:>10.2f}"
+              f"{f'{mmean - ci:.2f} ~ {mmean + ci:.2f}':>20}"
+              f"{s['n']:>6}{hu_r:>8.1%}{s['baotou']:>6}"
+              f"{s['dealer_rounds']:>8}{d_hu_r:>8.1%}{s['streak_keep']:>8}{d_mean:>10.2f}")
+    hu = sum(s["hu"] for s in merged.values())
+    games = n_matches * rounds
+    print(f"总 {games} 局：自摸胡 {hu}，流局 {games - hu}"
+          f"（均分/场 CI 按 {n_matches} 场聚合，非按局）")
+
+
 def _report(merged: dict, names: list[str], games: int):
     order = list(dict.fromkeys(names))   # 去重并保序
     print(f"{'策略':<12}{'局数':>6}{'胡率':>8}{'爆头':>6}{'杠花':>6}{'七对':>6}"
@@ -131,15 +248,30 @@ def _report(merged: dict, names: list[str], games: int):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="bench", description="离线 duplicate 评测")
-    ap.add_argument("--n", type=int, default=500)
+    ap.add_argument("--n", type=int, default=500,
+                    help="--rounds 1 时=局数；连庄模式（--rounds>1）时=场数")
     ap.add_argument("--seats", nargs=4, required=True)
     ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--rounds", type=int, default=8,
+                    help="每场局数（连庄串联）。默认 8=开连庄；--rounds 1 回到单局口径")
+    ap.add_argument("--dealer-rule", choices=list(DEALER_RULES), default="winner",
+                    help="连庄庄位轮转：winner=胡家上庄(默认) / classic=闲胡庄下家上庄")
     args = ap.parse_args(argv)
     t0 = time.time()
-    merged, games = bench(list(args.seats), args.n, args.jobs)
-    dt = time.time() - t0
-    print(f"== bench n={args.n} games jobs={args.jobs} ({args.n / max(dt, 1e-9):.0f} 局/s) ==")
-    _report(merged, list(args.seats), games)
+    names = list(args.seats)
+    if args.rounds <= 1:
+        merged, games = bench(names, args.n, args.jobs)
+        dt = time.time() - t0
+        print(f"== bench n={args.n} games jobs={args.jobs} "
+              f"({args.n / max(dt, 1e-9):.0f} 局/s) ==")
+        _report(merged, names, games)
+    else:
+        merged, games = bench_matches(names, args.n, args.rounds, args.jobs,
+                                      args.dealer_rule)
+        dt = time.time() - t0
+        print(f"== 连庄 bench {args.n} 场×{args.rounds} 局 jobs={args.jobs} "
+              f"({args.n / max(dt, 1e-9):.1f} 场/s, {games / max(dt, 1e-9):.0f} 局/s) ==")
+        _report_match(merged, names, args.n, args.rounds, args.dealer_rule)
     return 0
 
 

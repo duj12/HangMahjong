@@ -40,6 +40,30 @@ log = logging.getLogger("hzbot.sim.game")
 BAI_CODE = "白"
 _ALL_CODE = ids2codes(range(34))
 
+# 连庄（庄位轮转）口径 —— 跨局规则，由 run_match 驱动，_Game 只在结算时算 next_dealer。
+# 「连庄」本身**不额外翻倍**（用户 2026-09-12 口径）：连庄只决定下一局谁坐庄，
+# 赔付沿用 scoring.py 的固定 ×8/×1。若要加"连庄 N 次 ×N"，改 next_dealer_seat 之外
+# 还需在 score_round 层乘系数（当前未做，留作可配扩展位）。
+DEALER_RULES = ("winner", "classic")
+
+
+def next_dealer_seat(rule: str, winner, dealer: int) -> int:
+    """连庄规则 → 下一局庄位（``winner=None`` 表示流局）。
+
+    - ``"winner"``（**默认**，用户口径）：**胡家上庄**——庄家胡即庄家连庄，闲家胡则赢家
+      坐庄；流局庄家连庄。等价于"谁胡谁坐庄"。
+    - ``"classic"``：庄家胡→连庄；闲家胡→庄家**下家**上庄；流局庄家连庄。
+
+    两口径只在"闲家胡牌后谁坐庄"上分歧（赢家 vs 家庄下家），流局/庄家胡完全一致。
+    """
+    if rule not in DEALER_RULES:
+        raise ValueError(f"未知连庄规则 {rule!r}（可选 {DEALER_RULES}）")
+    if winner is None:                      # 流局：两口径都是庄家连庄
+        return dealer
+    if rule == "winner":
+        return winner
+    return dealer if winner == dealer else (dealer + 1) % 4
+
 
 class RoundResult:
     """单局结果。"""
@@ -127,12 +151,14 @@ def _can_win(conc_codes: list[str], melds: list[dict]) -> bool:
 
 
 class _Game:
-    def __init__(self, rng, policies, dealer: int, round_no: int, tail: int):
+    def __init__(self, rng, policies, dealer: int, round_no: int, tail: int,
+                 dealer_rule: str = "winner"):
         self.rng = rng
         self.wall = Wall(rng)
         self.tail = tail
         self.dealer = dealer
         self.round_no = round_no
+        self.dealer_rule = dealer_rule
         self.catch_discarder = -1
         self.last_discard: str | None = None
         self.last_discarder = -1
@@ -569,7 +595,7 @@ class _Game:
                        "drift": drift, "gangs": tally.gangs,
                        "four_white": tally.four_white, "fan": tally.fan,
                        "breakdown": tally.breakdown}
-        next_dealer = winner if winner is not None else dealer
+        next_dealer = next_dealer_seat(self.dealer_rule, winner, dealer)
         return RoundResult(winner=winner, dealer=dealer, next_dealer=next_dealer,
                            reason="tsumo" if winner is not None else "draw",
                            delta=delta, winner_detail=wdetail,
@@ -612,6 +638,9 @@ class _Game:
 
 
 def play_round(rng, policies, dealer: int = 0, round_no: int = 0,
-               tail: int = TAIL_TILES) -> RoundResult:
-    """打一整局：13 张发牌 → 庄家先摸 → 至自摸胡或流局。policies = 4 个 Policy。"""
-    return _Game(rng, policies, dealer, round_no, tail).play_full()
+               tail: int = TAIL_TILES, dealer_rule: str = "winner") -> RoundResult:
+    """打一整局：13 张发牌 → 庄家先摸 → 至自摸胡或流局。policies = 4 个 Policy。
+
+    ``dealer_rule`` 只影响结果里的 ``next_dealer``（连庄口径），本局过程与之无关。
+    """
+    return _Game(rng, policies, dealer, round_no, tail, dealer_rule).play_full()
