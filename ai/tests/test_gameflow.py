@@ -258,8 +258,10 @@ class LocalWindowTest(unittest.TestCase):
         p._win_phase = "response_chi"                    # 直接进吃窗
         p._win_deadline = time.monotonic() + 1.0
         asyncio.run(p._window_check())
-        self.assertEqual(p.client.posted,
-                         [{"action": "chi", "tile": "4w", "tiles": ["2w", "3w"]}])
+        self.assertEqual(p.client.posted[0],
+                         {"action": "chi", "tile": "4w", "tiles": ["2w", "3w"]})
+        # 吃成立后必须立刻出牌：不等权威回声（回声常滞后 1~2s，会吃掉 3s 出牌窗）
+        self.assertEqual(p.client.posted[1]["action"], "discard")
         self.assertIsNone(p._want_chi)
         self.assertEqual(p._win_phase, "")               # 已响应 → 关窗
 
@@ -293,8 +295,24 @@ class LocalWindowTest(unittest.TestCase):
         p._open_window(3, "4w")
         p._want_chi = {"tile": "4w", "key": (1, 5), "consumes": ["2w", "3w"]}
         asyncio.run(p._apply_events([self._peng_timeout_ev()]))
-        self.assertEqual(p.client.posted,
-                         [{"action": "chi", "tile": "4w", "tiles": ["2w", "3w"]}])
+        self.assertEqual(p.client.posted[0],
+                         {"action": "chi", "tile": "4w", "tiles": ["2w", "3w"]})
+        self.assertEqual(p.client.posted[1]["action"], "discard")   # 立刻出牌，不等回声
+
+    def test_chi_echo_does_not_double_book(self):
+        # 提交即记账后，权威回声到达不得重复扣牌 / 重复出牌
+        hand = ["1w", "2w", "3w", "5w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "3b", "9t"]
+        p = mk_player(hand)
+        p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
+        p._open_window(3, "4w")
+        p._want_chi = {"tile": "4w", "key": (1, 5), "consumes": ["2w", "3w"]}
+        p._win_phase, p._win_deadline = "response_chi", time.monotonic() + 1.0
+        asyncio.run(p._window_check())                   # 吃成功 → 乐观记账 + 立刻出牌
+        hand_after, posted = list(p.hand), len(p.client.posted)
+        asyncio.run(p._apply_events([{"seq": 9, "type": "chi", "seat": 0, "tile": "4w",
+                                      "data": {"tiles": ["3w", "4w", "2w"]}}]))
+        self.assertEqual(list(p.hand), hand_after)       # 回声不重复扣牌
+        self.assertEqual(len(p.client.posted), posted)   # 也不重复出牌
 
     def test_chi_timeout_event_closes_window(self):
         p = mk_player(["1w"] * 13)

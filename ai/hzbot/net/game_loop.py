@@ -121,6 +121,10 @@ class GamePlayer:
         self._win_discarder = -1          # 该弃牌者座
         self._win_deadline = 0.0          # 当前相位截止（time.monotonic）
         self._chi_task: asyncio.Task | None = None   # 吃窗本地定时器（碰窗走满后判吃）
+        # 提交成功即本地记账的副露 (round_no, kind, tile) → 未消化的回声条数：出牌窗只有
+        # DiscardTimeoutSec(3s)，等权威回声常要 1~2s（实测吃后 2s 才回）→ 出牌撞窗被服务端
+        # 代打。回声到达时按此计数消账，不重复扣牌。
+        self._booked: dict[tuple, int] = {}
         # SSE-notify 驱动摄入（默认开）：不挂 10 条长轮询（服务端掐的是并发在飞 >~8），
         # 改为“notify 唤醒 / 1.5s 兜底 → 短 GET 拉增量”，并发≈0、延迟≈一次短请求。
         self._sse_ingest = os.environ.get("HZ_SSE_INGEST") == "1"  # 默认关：实测短拉拖慢 claim，长轮询更及时
@@ -353,6 +357,7 @@ class GamePlayer:
             self._pub.clear()
             self._close_window()
             self._want_chi = None
+            self._booked.clear()
             # 局初干净快照才启用 mortal 记录流：无副露且暗牌 13 张（庄家 14 张的“首摸”不在事件
             # 流里，无法自洽重构 → 不启用，该局 smart4 自动 = smart3）。
             self._dealer = board.dealer if board.dealer >= 0 else self.seat
@@ -461,6 +466,7 @@ class GamePlayer:
                 self.last_drawn = None
                 self._close_window()      # 局间（v31 settled 5s）窗口全关
                 self._want_chi = None
+                self._booked.clear()
                 if data.get("draw") is False and data.get("winner") == self.seat:
                     det = [str(x) for x in (data.get("detail") or [])]
                     st = self.policy.stats
@@ -530,7 +536,13 @@ class GamePlayer:
                 self._rec_meld_ev(ev)
                 self._reveal_meld(ev)   # 各家副露都会亮牌（影响绝张判断）
                 if seat == self.seat:
-                    self._book_meld(ev)
+                    key = (self.round_no, etype, tile)
+                    if self._booked.get(key, 0) > 0:
+                        self._booked[key] -= 1      # 提交时已乐观记账 → 回声不重复扣牌
+                        if self._booked[key] <= 0:
+                            del self._booked[key]
+                    else:
+                        self._book_meld(ev)
                 else:
                     self._close_window()      # 别人先副露 → 本窗作废
                     self._want_chi = None
@@ -650,6 +662,26 @@ class GamePlayer:
         else:
             log.warning("[%s] %s 未识别副露事件 %s", self.cfg.role, self.gid, ev)
 
+    def _book_meld_optimistic(self, action: dict):
+        """吃/碰提交成功即本地记账（*不等*权威回声）。
+
+        出牌窗只有 DiscardTimeoutSec(3s)，而回声走事件摄入常滞后 1~2s（实测吃后 2s 才到）——
+        等回声再出牌会把窗口耗光、被服务端代打。提交返回 200 即服务端已执行（协议 §2.1
+        「合法即执行」），此刻本地按同一份 `_book_meld` 记账是安全的；回声到达时按
+        `_booked` 跳过重复记账。
+        """
+        etype, tile = action.get("action"), action.get("tile")
+        self._book_meld({"type": etype, "tile": tile,
+                         "data": {"tiles": action.get("tiles") or []}})
+        key = (self.round_no, etype, tile)
+        self._booked[key] = self._booked.get(key, 0) + 1
+
+    async def _discard_after_meld(self):
+        """副露成功后立刻出牌（不等回声）。"""
+        if self._need_discard:
+            self._need_discard = False
+            await self._decide(_Turn(self.hand, None, False, self.melds))
+
     # ---- 吃碰杠决策（他人出牌）----
     def _visible34(self) -> list[int]:
         """把 code 键的 _pub 计数转成 34 维（claim/gang 决策 ctx 用）。"""
@@ -731,6 +763,9 @@ class GamePlayer:
         if ok:
             self._claimed_tile = (self.round_no, tile)
             log.info("[%s] %s claim %s", self.cfg.role, self.gid, action)
+            if a == "peng":                    # 碰后必须出牌：提交成功即记账、立刻决策
+                self._book_meld_optimistic(action)
+                await self._discard_after_meld()
         else:
             self._needs_resync = True  # 碰被拒 → 本地手牌可能漂移，安排重同步
 
@@ -783,6 +818,9 @@ class GamePlayer:
                 self._want_chi = None
                 self._close_window()             # 已响应 → 关窗，防重复提交
                 log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
+                # 提交成功即记账并立刻出牌：不等回声（回声常滞后 1~2s，吃掉 3s 出牌窗）
+                self._book_meld_optimistic(payload)
+                await self._discard_after_meld()
                 return
             # 失败不再重试：实测失败几乎都是「越过吃窗」（本地起点=事件摄入时刻，本就偏晚），
             # 晚 50ms 再交一次救不回来，只是多一条废 POST + 一次全量快照重同步。
