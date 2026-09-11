@@ -14,10 +14,10 @@ import httpx
 
 log = logging.getLogger("hzbot.http")
 
-# 每令牌请求上限 = 服务端 per-user 16/s（指南 §2.3，state 轮询与 action 同桶、跨对局聚合；
-# notify SSE 不占额度）。默认直接顶到文档上限 16/s——不再额外留余量：多桌并发的尖峰由
-# 下方的「并发在飞闸」吸收，速率不人为压低（决策之外不引入等待）。
-TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "16"))
+# 每令牌请求上限（指南 §2.3：state 轮询与 action 同桶、跨对局聚合；notify SSE 不占额度）。
+# 实测顶到文档上限 16/s 会打出 409~1216 次 429/轮（每次退避 sleep 1s），反而拖慢摄入；
+# 收到 10/s 时 429 只有 47~111。故默认 10——速率不是并发那条约束，别顶满。
+TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "10"))
 TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
 # 并发在飞上限：服务端掐的是"并发在飞请求"，实测 >~8 即 429（顶到 10 会打出一千多次 429，
 # 每次退避 sleep 1s，反而把摄入拖慢）。默认 6——配合下方 SSE 驱动摄入（不再常挂长轮询）时
