@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import sys
 import time
 from collections import Counter
@@ -130,6 +131,17 @@ class GamePlayer:
         self._sse_ingest = os.environ.get("HZ_SSE_INGEST") == "1"
         self._wake_ing = asyncio.Event()  # notify 帧置位，唤醒主循环立刻短拉
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
+
+    # ---- 基础 ----
+    def _jitter(self) -> float:
+        """长轮询重挂的错峰：按桌 hash 定起始相位(每桌不同) + 每轮小幅抖动——把 10 桌的
+        同拍突发摊平，避免撞 per-user 限频(429) 造成摄入空窗漏窗。
+
+        它是**预防**（重挂前错峰），与 http.py 里"吃到 429 之后 sleep 1s 再试"的兜底互补。
+        实测删掉它后 429 反而更多（同配置 47→111），故保留。
+        """
+        base = (hash(self.gid) % 100) / 100.0 * 0.30   # 各桌固定相位 0~0.30s
+        return base + random.uniform(0.0, 0.08)
 
     # ---- 本地响应窗口状态机（吃碰杠窗口）----
     def _win_secs(self) -> tuple[float, float]:
@@ -295,8 +307,8 @@ class GamePlayer:
                         await asyncio.sleep(0.1)
                         continue
                 else:
-                    # 直接重挂长轮询：**不额外引入等待**。"10 桌同拍重挂"的错峰由「令牌桶 +
-                    # 并发在飞闸」承担（它们是按需排队，不会像固定 sleep 那样给每轮都加时延）。
+                    # 长轮询重挂前错峰：把 10 桌的同拍突发摊平（预防 429；兜底见 http.py 的 429 退避）
+                    await asyncio.sleep(self._jitter())
                     try:
                         res = await self._poll(self.cursor)
                     except ApiError as e:
