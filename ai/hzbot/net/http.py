@@ -15,13 +15,13 @@ import httpx
 log = logging.getLogger("hzbot.http")
 
 # 每令牌请求上限 = 服务端 per-user 16/s（指南 §2.3，state 轮询与 action 同桶、跨对局聚合；
-# notify SSE 不占额度）。这里做全请求(GET+POST)令牌桶，默认 15/s 贴近上限留 1/s 余量防 429；
-# 突发容量 +BURST 吸收"多桌同时出牌/应答窗"的秒内尖峰。HZ_TOTAL_RPS/HZ_TOTAL_BURST 可调。
-TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "10"))
+# notify SSE 不占额度）。默认直接顶到文档上限 16/s——不再额外留余量：多桌并发的尖峰由
+# 下方的「并发在飞闸」吸收，速率不人为压低（决策之外不引入等待）。
+TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "16"))
 TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
-# 压测实证：服务端掐的是“并发在飞请求”，>~8 即 429（稳速 12/s 内无害）。故再上一道并发闸，
-# 10 桌短轮询/提交同时也就 ≤ 该值在飞，从根上不触发 429。
-MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "6"))
+# 并发在飞上限：默认放到 10 = 单账号满桌（M=10）同时长轮询。服务端掐的是“并发在飞请求”，
+# 这是能否 10 桌同开的关键旋钮；调低会让自己排队（实测 >~8 有 429 风险，故用 HZ_MAX_CONC 可回退）。
+MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "10"))
 
 
 class ApiError(Exception):

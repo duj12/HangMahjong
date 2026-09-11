@@ -26,7 +26,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import random
 import sys
 import time
 from collections import Counter
@@ -91,7 +90,8 @@ class GamePlayer:
         self._claimed: set[tuple] = set()
         self._need_discard = False
         self._pending_draw = False
-        self._needs_resync = False   # 碰/动作被 409 → 下一轮前快照重同步本地手牌
+        self._needs_resync = False   # 置位后下一轮循环拉 seq=0 重同步（留给漂移检测；claim 被拒
+                                     # 已不再置位——见 _try_claim/_window_check；出牌 409 在 _decide 内自行重同步）
         self._pub: Counter = Counter()   # 已亮出的牌（各家打出+副露），用于“绝张”判断
         self.end_scores: list[int] | None = None
         # ---- smart4(mortal) net 自视角记录流（只增不改；拿不准就降级 smart3）----
@@ -130,13 +130,6 @@ class GamePlayer:
         self._sse_ingest = os.environ.get("HZ_SSE_INGEST") == "1"  # 默认关：实测短拉拖慢 claim，长轮询更及时
         self._wake_ing = asyncio.Event()  # notify 帧置位，唤醒主循环立刻短拉
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
-
-    # ---- 基础 ----
-    def _jitter(self) -> float:
-        """长轮询重挂的错峰：按桌 hash 定起始相位(每桌不同) + 每轮小幅抖动——把 10 桌的
-        同拍突发摊平，避免撞 per-user 限频(429) 造成摄入空窗漏窗。"""
-        base = (hash(self.gid) % 100) / 100.0 * 0.30   # 各桌固定相位 0~0.30s
-        return base + random.uniform(0.0, 0.08)
 
     # ---- 本地响应窗口状态机（吃碰杠窗口）----
     def _win_secs(self) -> tuple[float, float]:
@@ -296,7 +289,8 @@ class GamePlayer:
                     if res is None:
                         continue
                 else:
-                    await asyncio.sleep(self._jitter())   # 旧长轮询路径：错峰防同拍突发
+                    # 直接重挂长轮询：**不额外引入等待**。"10 桌同拍重挂"的错峰由「令牌桶 +
+                    # 并发在飞闸」承担（它们是按需排队，不会像固定 sleep 那样给每轮都加时延）。
                     try:
                         res = await self._poll(self.cursor)
                     except ApiError as e:
@@ -318,9 +312,8 @@ class GamePlayer:
                     notify_task.cancel()
                     return
                 if res.get("pending"):
-                    # 空等(≤30s 无新事件)回来：随机退避再武装——多桌的“~30s 空等到期”若同秒回满
-                    # 长轮询会戳穿每用户限频桶触发连锁 429 → 摄入被拖超窗；错峰即消。
-                    await asyncio.sleep(random.uniform(0.15, 0.9))
+                    # 空等(≤30s 无新事件)回来：立刻重挂，不引入额外等待（原先随机退避 0.15~0.9s
+                    # 是为拆散"10 桌同秒到期同秒重挂"，现由令牌桶 + 并发闸按需排队承担）。
                     continue
                 closed_at = time.monotonic()   # 有真实内容：从此计“处理/决策/复核”时长
                 if res.get("snapshot"):
@@ -767,7 +760,10 @@ class GamePlayer:
                 self._book_meld_optimistic(action)
                 await self._discard_after_meld()
         else:
-            self._needs_resync = True  # 碰被拒 → 本地手牌可能漂移，安排重同步
+            # 碰/杠被拒（实测几乎都是"窗口已关/被别家抢走"）：本座并未形成副露，本地手牌
+            # 不变 → **不必重同步**。全量 seq=0 会把 cursor 跳到最新、吞掉期间事件（含自家
+            # 摸牌），代价大于收益；真漂移由"出牌 409 的重同步"与局界/落后快照兜底。
+            log.info("[%s] %s claim %s 被拒，跳过重同步", self.cfg.role, self.gid, action)
 
     # ---- SSE notify + 本地窗口状态机：吃等碰窗走满再提交，全程不拉 seq=0 快照 ----
     async def _notify_loop(self):
@@ -791,8 +787,8 @@ class GamePlayer:
 
         相位由 `_win_phase`（事件 + 本地时钟）推导，**不 GET 快照**——全量 `seq=0` 探窗会烧掉
         单 token 的 16/s 额度、饿死主摄入（实测 5132 次全量快照 → 429 暴涨）。合法性：chi 组合
-        在本座手牌上现算；服务端纯验证，409 交 `_needs_resync` 重同步兜底（协议 §2.1
-        「窗口『已响应』状态须客户端本地跟踪」）。
+        在本座手牌上现算；服务端纯验证，被拒也不重同步（吃没成、本地手牌不变）。协议 §2.1
+        「窗口『已响应』状态须客户端本地跟踪」。
         """
         if self._window_busy or self._want_chi is None:
             return
@@ -823,9 +819,10 @@ class GamePlayer:
                 await self._discard_after_meld()
                 return
             # 失败不再重试：实测失败几乎都是「越过吃窗」（本地起点=事件摄入时刻，本就偏晚），
-            # 晚 50ms 再交一次救不回来，只是多一条废 POST + 一次全量快照重同步。
+            # 晚 50ms 再交一次救不回来，只是多一条废 POST。也不重同步——吃没成、本地手牌不变，
+            # 而 seq=0 会跳 cursor 吞事件。
             self._want_chi = None
-            self._needs_resync = True
+            log.info("[%s] %s chi 被拒，跳过重同步", self.cfg.role, self.gid)
         finally:
             self._window_busy = False
 
