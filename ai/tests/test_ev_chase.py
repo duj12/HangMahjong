@@ -67,9 +67,10 @@ class EvChaseBaotouSevenTest(unittest.TestCase):
     """chase_baotou “有爆必爆”：任意牌型(含七对/白补对)，弃一张能**立即**任意即胡就追爆头；
     唯一不追 = 墙太浅没有摸牌机会；无立即爆头机会则直接胡。"""
 
-    def _cb(self, hand, *, wall=60, tail=30, cfg=None):
+    def _cb(self, hand, *, wall=60, tail=30, cfg=None, allow_k1=False):
         return chase_baotou(hand, [], pending_baotou=False,
-                            wall_remaining=wall, tail=tail, cfg=cfg)
+                            wall_remaining=wall, tail=tail, cfg=cfg,
+                            allow_k1=allow_k1)
 
     def test_two_white_seven_pairs_chase_baotou(self):
         # 现场：7788w8b116t799t白白 摸 6t = 白补两单的七对；弃 8b 立即任意即胡 → 追爆头
@@ -86,8 +87,21 @@ class EvChaseBaotouSevenTest(unittest.TestCase):
         self.assertIsNone(self._cb(_WIN7_RICH, wall=60, tail=30))
 
     def test_shallow_wall_hu(self):
-        # 墙浅=没摸牌机会 → 不追，直接胡
-        self.assertIsNone(self._cb(_WIN7_WHITE_PATCH, wall=5, tail=0))
+        # 活墙(wall−tail) < 4 → 轮不到自己再摸，不追直接胡
+        # （4 = 弃张后还要经下家/对家/上家各摸一张才轮到自己，用户 2026-09-12 口径）
+        self.assertIsNone(self._cb(_WIN7_WHITE_PATCH, wall=4, tail=1))    # 活墙 3
+        self.assertEqual(EvConfig().min_wall_after_tail, 4)
+
+    def test_exactly_four_live_tiles_still_chases(self):
+        # 活墙恰 4 → 确定还能摸到自己 → 追（边界含等号）
+        r = self._cb(_WIN7_WHITE_PATCH, wall=24, tail=20)                 # 活墙 4
+        self.assertEqual(r["action"], "pass")
+
+    def test_min_wall_after_tail_configurable(self):
+        # 闸门可配：调到 10 后同样的活墙 4 就不追了
+        r = self._cb(_WIN7_WHITE_PATCH, wall=24, tail=20,
+                     cfg=EvConfig(min_wall_after_tail=10))
+        self.assertIsNone(r)
 
 
 class _PassHuStub:

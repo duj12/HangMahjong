@@ -45,7 +45,10 @@ def _most_expendable(cands, ids):
 @dataclass
 class EvConfig:
     """追番门保守阈值（离线默认；真服对拍后调）。"""
-    min_wall_after_tail: int = 10     # 墙-tail 少于该值不追（末盘弃胡风险大）
+    # 活墙（= wall_remaining − tail，已扣牌底 20 张死牌）剩几张才允许弃胡追番。
+    # 4 的来源（用户口径 2026-09-12）：弃胡后要**轮到自己再摸一张**，中间下家到下下下家
+    # 三家各摸一张 → 至少还要 4 张活牌，自己才确定有下一次摸牌机会，否则飘/追都是白搭。
+    min_wall_after_tail: int = 4
     hu_margin: float = 1.15           # 要明显跑赢现番才弃胡
     p_anywin: float = 0.9             # 切白后任意即胡 → 下一自摸必胡，P≈0.9
 
@@ -152,7 +155,7 @@ def chase_baotou(
     wall_remaining: int = 0,
     tail: int = 0,
     cfg: EvConfig | None = None,
-    allow_k1: bool = True,
+    allow_k1: bool = False,
 ):
     """判胡点爆头追番（STRATEGY §4 B）——**有爆必爆**：任意牌型，只要判胡点能"弃一张非白 →
     任意即胡(爆头听)"就弃胡追爆头；唯一不追 = 墙太浅(没摸牌机会/末盘)。
@@ -161,10 +164,13 @@ def chase_baotou(
 
     规则（用户口径，任意牌型统一）：
     - 已在爆头圈(pending_baotou) 的胡 → 不追（那本身就是爆头胡；摸白财飘走 chase）。
-    - 墙够深（wall-tail ≥ min_wall_after_tail，仍有摸牌机会）才追；末盘无机会不追。
+    - 活墙 ≥ ``min_wall_after_tail``（=4，扣死牌后还够自己再摸一次）才追；末盘无机会不追。
     - 弃一张**立即** win_any_draw 成立（真·任意即胡）→ 必追，**不看牌型/番/白数/豪华**——
       七对同样适用（例：7788w8b116799t白白 摸6t 白补单成七对，弃8b/7t 即任意即胡 → 追爆头）。
-    - 非立即（需再摸一把收紧）的旧“双白拆搭”扩展，只对普通平胡保留（七对不做这种投机的）。
+
+    **k1（双白拆搭、再摸一把收紧到爆头听）已按用户 2026-09-12 口径停用**：
+    "非爆头的自摸直接胡掉，不再拆牌等下一手"。``allow_k1=True`` 可恢复（消融对照臂），
+    默认 False —— 即只做"弃一张立刻成任意即胡"（k0），不做"再摸一把"的投机。
     """
     ids = list(conc14_ids)
     melds = list(melds or [])
@@ -218,8 +224,7 @@ def chase_baotou(
     if best_k == 0:
         return {"action": "pass", "discard": _most_expendable(cands, ids)}   # 有爆必爆：任意牌型
     if allow_k1 and best_k == 1 and not is_chiitoi and n_white >= 2:
-        # 旧扩展：普通平胡“双白拆搭、再摸一把收紧到爆头听”才追；
+        # k1（已停用，默认不走到）：普通平胡“双白拆搭、再摸一把收紧到爆头听”。
         # 弃张选“最该切”的：字牌孤张/边张先切，保留两面活搭（§4 E 口径），不再按 id 平手。
-        # 庄家(allow_k1=False)不做这种投机——庄胡×8，自摸能胡就胡，不赌“再摸一把”爆头。
         return {"action": "pass", "discard": _most_expendable(cands, ids)}
     return None

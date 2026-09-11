@@ -52,8 +52,13 @@ class HuBadcaseTest(unittest.TestCase):
     # 4) 有爆必爆 · 普通平胡成功样例（1d6ee16 文档）111w45689b3378t白白 → 拒胡拆差搭追爆头
     #    （弃张具体是谁交给 §4E“切法”，这里只锁“仍会拒胡”；保两面/切字牌的判据由 test_chase_k1_* 锁）
     def test_chase_baotou_plain_success(self):
+        # 平胡双白"拆搭再摸一把"(k1) —— 用户 2026-09-12 口径：**开关关掉**，不追直接胡
         h = L("1w1w1w4b5b6b8b9b3t3t7t8t白白")
-        r = chase_baotou(h, [], pending_baotou=False, wall_remaining=_WALL, tail=_TAIL)
+        self.assertIsNone(chase_baotou(h, [], pending_baotou=False,
+                                       wall_remaining=_WALL, tail=_TAIL))
+        # 代码未删：allow_k1=True 仍可复现旧行为（消融对照臂）
+        r = chase_baotou(h, [], pending_baotou=False, wall_remaining=_WALL,
+                         tail=_TAIL, allow_k1=True)
         self.assertIsNotNone(r)
         self.assertEqual(r["action"], "pass")
         self.assertIn(r["discard"], (parse([x])[0] for x in ("8b", "9b", "3t")))
@@ -72,8 +77,12 @@ class HuBadcaseTest(unittest.TestCase):
 
     # 7) k1 双白拒胡的“弃张选择”：6t7t西西北北白白 + 2 chi —— 切字牌(西/北)保 67 两面，不拆 6t/7t
     def test_chase_k1_cut_honor_keep_two_sided(self):
+        # k1（再摸一把收紧）默认关 → 直接胡；开关打开仍保留旧行为（切字牌保两面）
         h = L("6t7t西西北北白白")
-        r = chase_baotou(h, _M2_W, pending_baotou=False, wall_remaining=_WALL, tail=_TAIL)
+        self.assertIsNone(chase_baotou(h, _M2_W, pending_baotou=False,
+                                       wall_remaining=_WALL, tail=_TAIL))
+        r = chase_baotou(h, _M2_W, pending_baotou=False, wall_remaining=_WALL,
+                         tail=_TAIL, allow_k1=True)
         self.assertIsNotNone(r)
         self.assertIn(r["discard"], (parse(["西"])[0], parse(["北"])[0]))
 
@@ -84,7 +93,8 @@ class ClaimBadcaseTest(unittest.TestCase):
     def _ctx(self, hand_codes, melds, tile_code, *, up=False):
         return types.SimpleNamespace(conc=tuple(hand_codes), melds=list(melds),
                                      tile=parse([tile_code])[0], catch_play=False,
-                                     up_player=up, chi_count=0)
+                                     up_player=up, chi_count=0,
+                                     wall_remaining=80, tail=20)   # 活墙 60 ≥4：有摸牌机会
 
     # 9) 副露白富余飘：234w12334567b白白 上家打 2b → 吃 + 弃白（保持任意即胡=飘）
     def test_claim_white_drift_prefer(self):
@@ -214,7 +224,11 @@ class BaotouDrawMustHuTest(unittest.TestCase):
 
 
 class DealerNoK1ChaseTest(unittest.TestCase):
-    """庄家判胡点只做确定性(k0/财飘)；k1 投机“双白拆搭等再摸”庄家直接胡。闲家照旧。"""
+    """判胡点口径（用户 2026-09-12）：**k1 开关关闭**——非爆头的自摸一律直接胡，庄闲同。
+
+    k0（弃一张立即任意即胡）与财飘（切白仍任意即胡）都是确定性收益，庄闲都照追。
+    k1（双白拆搭、再摸一把）代码保留，`HZ_K1=1` 可恢复，恢复后仍是"仅闲家"。
+    """
 
     def _decide(self, hand, is_dealer):
         from hzbot.strategy.base import HuCtx
@@ -225,15 +239,27 @@ class DealerNoK1ChaseTest(unittest.TestCase):
                     is_dealer=is_dealer)
         return SmartV3Policy().decide_hu(ctx)
 
-    # 111w45689b3378t白白：仅 k1（无 k0），非爆头听 → 闲家可拆搭追爆头，庄家直接胡
+    # 111w45689b3378t白白：仅 k1（无 k0），非爆头听
     _K1 = "1w1w1w4b5b6b8b9b3t3t7t8t白白"
 
-    def test_k1_only_non_dealer_chases(self):
-        r = self._decide(self._K1, is_dealer=False)
-        self.assertEqual(r["action"], "pass")
-
-    def test_k1_only_dealer_hu(self):
+    def test_k1_off_hu_for_both_dealer_and_non_dealer(self):
+        # k1 关闭：庄闲都直接胡（不再有庄闲分歧）
+        self.assertEqual(self._decide(self._K1, is_dealer=False), "hu")
         self.assertEqual(self._decide(self._K1, is_dealer=True), "hu")
+
+    def test_k1_switch_restores_old_dealer_asymmetry(self):
+        # HZ_K1=1 恢复旧行为：闲家拆搭追、庄家直接胡（代码未删，仍可用）
+        import os
+        old = os.environ.get("HZ_K1")
+        os.environ["HZ_K1"] = "1"
+        try:
+            self.assertEqual(self._decide(self._K1, is_dealer=False)["action"], "pass")
+            self.assertEqual(self._decide(self._K1, is_dealer=True), "hu")
+        finally:
+            if old is None:
+                os.environ.pop("HZ_K1", None)
+            else:
+                os.environ["HZ_K1"] = old
 
     def test_k0_immediate_dealer_still_chases(self):
         # 可弃一张立即任意即胡(k0)：庄家也追（确定性）

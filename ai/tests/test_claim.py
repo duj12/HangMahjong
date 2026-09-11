@@ -66,11 +66,27 @@ class ClaimValueTest(unittest.TestCase):
         act = value_claim(_claim(_NEAR_3X5B, "5b"))
         self.assertEqual(act, {"action": "gang_ming", "tile": "5b"})
 
-    def test_kong_breaks_tenpai_then_no_claim(self):
-        # 0 向听但杠张跨"顺+对"复用（456b+55 里的三张 5b）→ 明杠会拆听、碰也拆 → 过（不白碰）
+    def test_kong_breaks_tenpai_then_peng(self):
+        # 0 向听、明杠会拆听 → 不杠；改碰（碰后不退向听就收，用户 2026-09-12 全牌效口径）
         hand = ["4b", "5b", "6b", "5b", "5b", "1w", "2w", "3w",
                 "7w", "8w", "9w", "3b", "4b"]
-        self.assertIsNone(value_claim(_claim(hand, "5b")))
+        self.assertEqual(value_claim(_claim(hand, "5b")),
+                         {"action": "peng", "tile": "5b"})
+
+    def test_kong_breaks_tenpai_old_limit_rejects(self):
+        # HZ_CLAIM_LIMITS=1 恢复旧门控：已听(s0==0)不碰暗刻 → 过（消融对照臂）
+        import os
+        hand = ["4b", "5b", "6b", "5b", "5b", "1w", "2w", "3w",
+                "7w", "8w", "9w", "3b", "4b"]
+        old = os.environ.get("HZ_CLAIM_LIMITS")
+        os.environ["HZ_CLAIM_LIMITS"] = "1"
+        try:
+            self.assertIsNone(value_claim(_claim(hand, "5b")))
+        finally:
+            if old is None:
+                os.environ.pop("HZ_CLAIM_LIMITS", None)
+            else:
+                os.environ["HZ_CLAIM_LIMITS"] = old
 
     def test_nontenpai_independent_trip_claims_peng(self):
         # 未听(1 向听)、独立死刻 + 别家打第 4 张 → **先碰**(收明刻、多出那张留手当浮张)，不直接明杠
@@ -105,10 +121,25 @@ class ClaimValueTest(unittest.TestCase):
         act = value_claim(_claim(hand, "8w", up=True))
         self.assertEqual(act["action"], "chi")
 
-    def test_far_ryanmen_chi_blocked(self):
-        # 远态(3 向听)两面好型(34→345)不吃——好型留着自摸/日后吃，别拆死
+    def test_far_ryanmen_chi_taken(self):
+        # 全牌效（用户 2026-09-12）：两面好型远态也吃——"好型留着"的旧启发式已取消
         hand = ["南", "6t", "9b", "3t", "1w", "7t", "2w", "4t", "4b", "8b", "8b", "3w", "4w"]
-        self.assertIsNone(value_claim(_claim(hand, "5w", up=True)))
+        act = value_claim(_claim(hand, "5w", up=True))
+        self.assertEqual(act["action"], "chi")
+
+    def test_far_ryanmen_chi_blocked_old_limit(self):
+        # HZ_CLAIM_LIMITS=1 恢复旧门控：两面好型远态不吃（消融对照臂）
+        import os
+        hand = ["南", "6t", "9b", "3t", "1w", "7t", "2w", "4t", "4b", "8b", "8b", "3w", "4w"]
+        old = os.environ.get("HZ_CLAIM_LIMITS")
+        os.environ["HZ_CLAIM_LIMITS"] = "1"
+        try:
+            self.assertIsNone(value_claim(_claim(hand, "5w", up=True)))
+        finally:
+            if old is None:
+                os.environ.pop("HZ_CLAIM_LIMITS", None)
+            else:
+                os.environ["HZ_CLAIM_LIMITS"] = old
 
     def test_near_ryanmen_chi_taken(self):
         # 近态(1 向听)两面好型可以吃(推进进听)
@@ -160,10 +191,24 @@ class ChiDisciplineTest(unittest.TestCase):
     _CHI_BAOTOU_MELDS = [{"kind": "peng", "tiles": ["中"] * 3}]
     _CHI_BAOTOU = ["4w", "5w", "6w", "7w", "8w", "9w", "白", "1b", "2b", "东"]
 
-    def test_no_chi_when_tenpai_even_retune(self):
-        # 已听(0向听)：吃不能推进向听 → 非爆头一律不吃（此前同级换听会乱吃）
+    def test_chi_at_tenpai_retune_taken(self):
+        # 全牌效（用户 2026-09-12）：听牌态同级换听也吃（"非爆头一律不吃"的旧门控已取消）
         act = value_claim(_claim(self._TENPAI_CHI, "2w", up=True))
-        self.assertIsNone(act)
+        self.assertIsNotNone(act)
+        self.assertEqual(act["action"], "chi")
+
+    def test_chi_at_tenpai_old_limit_rejects(self):
+        # HZ_CLAIM_LIMITS=1 恢复旧门控：已听(0向听)非爆头不吃（消融对照臂）
+        import os
+        old = os.environ.get("HZ_CLAIM_LIMITS")
+        os.environ["HZ_CLAIM_LIMITS"] = "1"
+        try:
+            self.assertIsNone(value_claim(_claim(self._TENPAI_CHI, "2w", up=True)))
+        finally:
+            if old is None:
+                os.environ.pop("HZ_CLAIM_LIMITS", None)
+            else:
+                os.environ["HZ_CLAIM_LIMITS"] = old
 
     def test_chi_ok_when_strictly_advancing(self):
         # 1 向听吃 3w → 0 向听（严格推进向听）→ 仍吃
@@ -294,7 +339,8 @@ class ChiWhiteDriftTest(unittest.TestCase):
     def _ctx(self, tile_code):
         import types
         return types.SimpleNamespace(conc=tuple(self.HAND), melds=(), tile=parse([tile_code])[0],
-                                     catch_play=False, up_player=True, chi_count=0)
+                                     catch_play=False, up_player=True, chi_count=0,
+                                     wall_remaining=80, tail=20)   # 活墙 60 ≥4：有摸牌机会
 
     def test_claim_reform_prefers_white_drift(self):
         from hzbot.strategy.claim import claim_reform
@@ -325,6 +371,172 @@ class ChiWhiteDriftTest(unittest.TestCase):
         self.assertEqual(disc, "白")               # 吃完切白飘
         g._discard(seat, disc)
         self.assertEqual(g.seats[seat].drift, 1)   # sim 记一飘
+
+
+class DrawChanceGateTest(unittest.TestCase):
+    """摸牌机会闸门（用户 2026-09-12）：活墙 = wall_remaining − tail，≥4 才有下一次摸牌。
+
+    4 的来源：弃张后要轮到自己再摸，中间下家/对家/上家各摸一张。
+    """
+
+    # 门清已听，上家打绝张东、碰成明刻后弃 1t 即 3 顺+白 = 爆头
+    _PONG_BAOTOU = ["东", "东", "1w", "2w", "3w", "4w", "5w", "6w",
+                    "7w", "8w", "9w", "白", "1t"]
+
+    def test_has_draw_chance_boundary(self):
+        from hzbot.strategy.claim import has_draw_chance
+
+        self.assertTrue(has_draw_chance(_claim(["1w"], "9w", wall=24, tail=20)))   # 活墙 4
+        self.assertFalse(has_draw_chance(_claim(["1w"], "9w", wall=23, tail=20)))  # 活墙 3
+
+    def test_baotou_peng_needs_draw_chance(self):
+        # 碰绝张东能进爆头听（亮 2 手 2 = 绝张）：有摸牌机会 → 碰（绝张纪律让位于爆头）
+        vis = list(_Z)
+        vis[parse(["东"])[0]] = 2
+        act = value_claim(_claim(self._PONG_BAOTOU, "东", visible=vis, wall=80, tail=20))
+        self.assertEqual(act["action"], "peng")
+        # 活墙不足（3）→ 进了爆头听也摸不到 → 退回"绝张不碰"
+        self.assertIsNone(value_claim(_claim(self._PONG_BAOTOU, "东", visible=vis,
+                                             wall=23, tail=20)))
+
+    def test_claim_reform_needs_draw_chance(self):
+        from hzbot.strategy.claim import claim_reform
+        import types
+
+        hand = tuple(["2w", "3w", "4w", "1b", "2b", "3b", "3b", "4b",
+                      "5b", "6b", "7b", "白", "白"])      # conc 是**牌码串**，非 id
+
+        def ctx(wall, tail):
+            return types.SimpleNamespace(conc=hand, melds=(), tile=parse(["2b"])[0],
+                                         catch_play=False, up_player=True, chi_count=0,
+                                         wall_remaining=wall, tail=tail)
+
+        self.assertIsNotNone(claim_reform(ctx(80, 20))[0])      # 活墙 60 → 改听
+        self.assertIsNone(claim_reform(ctx(23, 20))[0])         # 活墙 3 → 不改听
+
+    def test_full_claim_switch_default_on(self):
+        import os
+        from hzbot.strategy.claim import full_claim
+
+        self.assertTrue(full_claim())                          # 默认关旧门控
+        old = os.environ.get("HZ_CLAIM_LIMITS")
+        os.environ["HZ_CLAIM_LIMITS"] = "1"
+        try:
+            self.assertFalse(full_claim())
+        finally:
+            if old is None:
+                os.environ.pop("HZ_CLAIM_LIMITS", None)
+            else:
+                os.environ["HZ_CLAIM_LIMITS"] = old
+
+    def test_accept_open_baotou_also_needs_draw_chance(self):
+        # _accept_open 的爆头早返回也必须吃"摸牌机会"这道门 —— 否则它绕过了
+        # value_claim 里 _reaches_baotou 的同一道门（一条路拦、一条路放）。
+        from hzbot.engine.eval_hand import win_any_draw
+        from hzbot.strategy.claim import _accept_open
+
+        ha = parse(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "白"])
+        conc13 = parse(["1w", "1w", "2w", "2w", "3w", "3w",
+                        "4b", "4b", "5b", "5b", "6b", "6b", "东"])
+        self.assertTrue(win_any_draw(ha, [{"kind": "_eval", "tiles": []}]))
+        self.assertFalse(_accept_open(conc13, [], tuple(_Z), 0, ha, 1, draw_chance=False))
+        self.assertTrue(_accept_open(conc13, [], tuple(_Z), 0, ha, 1, draw_chance=True))
+
+
+class TenpaiKeepDrawTest(unittest.TestCase):
+    """听牌态不得拿唯一摸牌机会换副露（用户 2026-09-12）。
+
+    关键机制：**吃只可能来自上家**，而那时正是你马上要摸牌的时点 —— 不吃就轮到你摸
+    （活墙 ≥1 即有），吃了则把这次摸牌顶掉、下次要等 4 张之后（3 家各摸一张才轮回）。
+    所以听牌态副露后必须仍摸得到牌（活墙 ≥4），否则宁可不吃 —— 保住那次自摸机会。
+    非听牌不受限；明杠豁免（杠后立刻补摸，不占摸牌机会）。
+    """
+
+    # 已有自然 1t2t3t 的听牌手（吃 4w 也成立）
+    _TENPAI = ["2w", "3w", "4w", "4w", "6w", "2b", "3b", "4b", "5b",
+               "1t", "2t", "3t", "白"]
+    # 非听牌（3 向听）两面可吃
+    _FAR = ["南", "6t", "9b", "3t", "1w", "7t", "2w", "4t", "4b",
+            "8b", "8b", "3w", "4w"]
+    # 听牌 + 可明杠（手 3 张 5b，杠后仍听）
+    _GANG = ["5b", "5b", "5b", "1w", "2w", "3w", "4w", "5w", "6w",
+             "1b", "2b", "3b", "东"]
+
+    def test_tenpai_no_meld_when_no_draw_left(self):
+        # 听牌 + 活墙 60（副露后仍摸得到）→ 照常副露
+        self.assertIsNotNone(value_claim(_claim(self._TENPAI, "4w", wall=80, tail=20)))
+        # 听牌 + 活墙 3（副露后摸不到了）→ 保住这次摸牌，不吃不碰
+        self.assertIsNone(value_claim(_claim(self._TENPAI, "4w", wall=23, tail=20)))
+
+    def test_non_tenpai_claims_regardless_of_wall(self):
+        # 非听牌：还没到能胡的形 → 牌效推进优先，活墙 3 也吃
+        self.assertIsNotNone(value_claim(_claim(self._FAR, "5w", wall=23, tail=20)))
+
+    def test_tenpai_ming_gang_exempt(self):
+        # 明杠豁免：杠后立刻补摸，不占摸牌机会 → 听牌 + 活墙 3 仍杠
+        self.assertEqual(value_claim(_claim(self._GANG, "5b", wall=23, tail=20)),
+                         {"action": "gang_ming", "tile": "5b"})
+        # 牌底（活墙 0）仍禁杠
+        self.assertIsNone(value_claim(_claim(self._GANG, "5b", wall=20, tail=20)))
+
+    def test_baotou_chi_blocked_when_no_draw_in_tenpai(self):
+        # 吃→爆头：活墙不足时，爆头摸不到、且吃还顶掉唯一摸牌 → 不吃（早先的漏洞）
+        m = [{"kind": "peng", "tiles": ["中"] * 3}]
+        h = ["4w", "5w", "6w", "7w", "8w", "9w", "白", "1b", "2b", "东"]
+        self.assertEqual(
+            value_claim(_claim(h, "3b", melds=m, wall=80, tail=20))["action"], "chi")
+        self.assertIsNone(value_claim(_claim(h, "3b", melds=m, wall=23, tail=20)))
+
+
+class TenpaiChiNoOpTest(unittest.TestCase):
+    """听牌态"零收益吃"必须被拒（用户 2026-09-12 发现）。
+
+    反例：手里**已有自然顺子 1t2t3t**，别家打其中一张 → 用另外两张吃进来，等于
+    把自然顺子换成明副露，再把刚吃的那张打回去（"吃哪张打哪张"）——听口一模一样，
+    白烧一次吃额度(≤2 摊) + 破门清(杀七对) + 暴露手牌。
+    实测旧 `allow_tenpai_retune=True` 下听牌态 33 次被接受的吃里，5 次属此类、
+    3 次"吃哪张打哪张"；`strict_retune`（听口须**严格变宽**）后归零。
+    """
+
+    _HAND = ["2w", "3w", "4w", "4w", "6w", "2b", "3b", "4b", "5b", "1t", "2t", "3t", "白"]
+
+    def test_eat_own_natural_run_rejected(self):
+        for t in ("1t", "2t", "3t"):
+            self.assertIsNone(value_claim(_claim(self._HAND, t, up=True)),
+                              f"吃 {t} 是零收益（听口不变）应被拒")
+
+    def test_baotou_chi_unaffected_by_strict_retune(self):
+        # 吃→爆头走 `_reaches_baotou`（在 `_accept_open` **之前**返回）→ strict_retune 管不到，
+        # 有摸牌机会就照吃（用户 2026-09-12 确认）。
+        m = [{"kind": "peng", "tiles": ["中"] * 3}]
+        h = ["4w", "5w", "6w", "7w", "8w", "9w", "白", "1b", "2b", "东"]
+        act = value_claim(_claim(h, "3b", melds=m, wall=80, tail=20))
+        self.assertEqual(act["action"], "chi")
+
+    def test_drift_chi_unaffected_by_strict_retune(self):
+        # 吃 + 切白 = 财飘走 `claim_reform`，完全不经过 `_accept_open` / strict_retune
+        from hzbot.strategy.claim import claim_reform
+
+        h = ["2w", "3w", "4w", "1b", "2b", "3b", "3b", "4b",
+             "5b", "6b", "7b", "白", "白"]
+        act, d = claim_reform(_claim(h, "2b", wall=80, tail=20))
+        self.assertIsNotNone(act)
+        self.assertEqual(act["action"], "chi")
+        self.assertEqual(d, "白")            # 弃白保爆头 = 财飘
+
+    def test_old_limit_mode_also_rejects_but_for_other_reason(self):
+        # 旧口径靠"听牌态一律不吃"挡住；新口径靠"必须严格变宽"挡住 —— 两者都拒，
+        # 差别在新口径允许**真正变宽**的吃（见 test_chi_at_tenpai_retune_taken）。
+        import os
+        old = os.environ.get("HZ_CLAIM_LIMITS")
+        os.environ["HZ_CLAIM_LIMITS"] = "1"
+        try:
+            self.assertIsNone(value_claim(_claim(self._HAND, "1t", up=True)))
+        finally:
+            if old is None:
+                os.environ.pop("HZ_CLAIM_LIMITS", None)
+            else:
+                os.environ["HZ_CLAIM_LIMITS"] = old
 
 
 if __name__ == "__main__":

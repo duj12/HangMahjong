@@ -41,6 +41,12 @@ log = logging.getLogger("hzbot.game")
 _BAI_CODE = "白"
 _ALL_CODES = ids2codes(range(34))   # 34 种牌的码表（visible 数组化用）
 
+# 牌底死牌：门户 §一「牌墙：最后 10 墩（20 张）保留不摸；最后 10 墩之内禁止杠牌」。
+# 服务端 wall_remaining 是否**已扣掉**这 20 张，指南没写 → 运行时自校准（见 _infer_wall_tail）。
+_DEAD_WALL = 20
+_WALL_AFTER_DEAL = 136 - 4 * 13                 # = 84：发牌后整墙余量
+_WALL_MAX_IF_LIVE_ONLY = _WALL_AFTER_DEAL - _DEAD_WALL   # = 64：若已扣死牌，局初上限
+
 
 class GameOverSignal(Exception):
     pass
@@ -105,6 +111,8 @@ class GamePlayer:
         self._last_self_draw: str | None = None   # 本座最近一次摸的牌（摸切判定）
         self._await_self_discard = False  # 我方刚提交过弃牌？用于探测“服务端代打”
         self._wall_rem = 0                # 最近快照的墙余量（判胡 EV/追爆头用）
+        self._wall_includes_dead = False  # 已证明 wall_remaining 含牌底 20 张死牌？
+        self._tail_for_ev = 0             # 传给策略 ctx 的 tail（=20 时闸门按活墙算）
         self._baotou = False              # 最近快照是否爆头听（pending_baotou 近似）
         self._reset_kyoku = False         # round_ended 后需在下一快照重建本局 trace（一桌多局）
         self._pending_since = None        # 我方摸牌待行动时刻（探测代打/超时）
@@ -405,8 +413,40 @@ class GamePlayer:
             if not same:
                 self._tr_ok = False
         self._wall_rem = int(board.wall_remaining or 0)
+        self._infer_wall_tail(self._wall_rem, begin)
         self._baotou = bool(board.baotou)
         return begin
+
+    def _infer_wall_tail(self, raw: int, begin: bool):
+        """自校准：服务端 ``wall_remaining`` 是否含牌底 20 张死牌（指南没写）。
+
+        发牌后整墙余 84（=136−4×13）；若该值已扣死牌则局初上限 64。故 **raw > 64 即证明含死牌**
+        ——这是单向后验（raw ≤ 64 时两种口径都可能，无法区分）。
+
+        策略侧闸门一律用 ``wall_remaining − tail``（活墙）判断"还能不能轮到自己摸"，
+        tail 取错 20 张会让末盘多追或少追 20 张的量。定案前保持旧行为（tail=0，闸门恒宽松），
+        一旦证明含死牌即全局切到 tail=20。``HZ_NET_TAIL`` 可强制覆盖（对拍/回滚用）。
+        """
+        force = os.environ.get("HZ_NET_TAIL")
+        if force is not None:
+            try:
+                self._tail_for_ev = int(force)
+            except ValueError:
+                log.warning("[%s] HZ_NET_TAIL=%r 非整数，忽略", self.cfg.role, force)
+            return
+        if raw > _WALL_MAX_IF_LIVE_ONLY:
+            if not self._wall_includes_dead:
+                self._wall_includes_dead = True
+                self._tail_for_ev = _DEAD_WALL
+                log.info("[%s] %s 判定 wall_remaining **含**牌底死牌（局初 %d > %d）"
+                         "→ 追番/爆头闸门 tail=%d（活墙 = wall_remaining − %d）",
+                         self.cfg.role, self.gid, raw, _WALL_MAX_IF_LIVE_ONLY,
+                         _DEAD_WALL, _DEAD_WALL)
+        elif begin and not self._wall_includes_dead:
+            log.debug("[%s] %s 局初 wall_remaining=%d ≤ %d —— 含/不含死牌无法区分，"
+                      "本局沿用 tail=%d（旧行为）；连续多局都判不出请用 HZ_NET_TAIL 定案",
+                      self.cfg.role, self.gid, raw, _WALL_MAX_IF_LIVE_ONLY,
+                      self._tail_for_ev)
 
     def _is_dealer_turn(self, board: Board) -> bool:
         return (board.phase == "draw" and board.turn == self.seat
@@ -709,7 +749,7 @@ class GamePlayer:
         return ClaimCtx(
             conc=tuple(self.hand), melds=tuple(self.melds),
             tile=parse([tile_code])[0], visible=tuple(self._visible34()),
-            wall_remaining=1, tail=0,            # net 不细算墙深：禁杠交给服务端 409
+            wall_remaining=self._wall_rem, tail=self._tail_for_ev,
             catch_play=self.catch_discarder >= 0,
             up_player=((ev.get("seat", -1) + 1) % 4 == self.seat),
             chi_count=sum(1 for md in self.melds if md.get("kind") == "chi"),
@@ -721,7 +761,7 @@ class GamePlayer:
         return GangCtx(
             conc=tuple(turn.my_hand), melds=tuple(turn.melds),
             visible=tuple(self._visible34()),
-            wall_remaining=1, tail=0,
+            wall_remaining=self._wall_rem, tail=self._tail_for_ev,
             catch_play=turn.catch_play, candidates=tuple(cands),
         )
 
@@ -865,7 +905,7 @@ class GamePlayer:
                         melds=tuple(dict(m) for m in self.melds),
                         pending_baotou=self._baotou,
                         visible=tuple(self._visible34()),
-                        wall_remaining=self._wall_rem, tail=0,
+                        wall_remaining=self._wall_rem, tail=self._tail_for_ev,
                         catch_play=(self.catch_discarder >= 0
                                     and self.catch_discarder != self.seat),
                         drawn_white=(self.last_drawn == _BAI_CODE),

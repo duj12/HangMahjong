@@ -165,9 +165,15 @@ class SmartV3Policy(SmartPolicy):
         if r:
             return r
         if getattr(self, "enable_baotou_chase", os.environ.get("HZ_NO_BAOTOU") != "1"):
+            # k0 only（默认）：弃一张**立即**成任意即胡才追。
+            # k1（双白拆搭、再摸一把收紧到爆头听）已按用户 2026-09-12 口径**开关关掉**——
+            # "非爆头的自摸直接胡掉，不再拆牌等下一手"。代码保留，HZ_K1=1 可重新打开；
+            # 打开时沿用旧口径的庄闲分歧（庄胡×8 求稳不做投机，仅闲家做）。
+            k1 = (os.environ.get("HZ_K1") == "1"
+                  and not getattr(ctx, "is_dealer", False))
             r = chase_baotou(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
                              wall_remaining=ctx.wall_remaining, tail=ctx.tail,
-                             allow_k1=not getattr(ctx, "is_dealer", False))
+                             allow_k1=k1)
             if r:
                 return r
         return "hu"

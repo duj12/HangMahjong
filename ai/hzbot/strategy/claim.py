@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 from hzbot.engine.eval_hand import shanten, tenpai_waits, win_any_draw
@@ -23,6 +24,27 @@ from hzbot.engine.tiles import BAI, counts, ids2codes, parse, suit_of
 from hzbot.strategy.seven import seven_committed
 
 _SUITS = ((0, 8), (9, 17), (18, 26))
+
+
+def full_claim() -> bool:
+    """全牌效副露（用户 2026-09-12 口径）：吃/碰**不看向听**，有得吃碰就吃碰。
+
+    只保留一条牌效底线——**退向听不收**（吃了反而离胡更远，那不是牌效）；原先的
+    "严格推进向听才算数 / 两面好型远态不吃 / 听牌态非爆头不吃"全部取消。
+    ``HZ_CLAIM_LIMITS=1`` 恢复旧门控（消融对照臂）。
+    """
+    return os.environ.get("HZ_CLAIM_LIMITS") != "1"
+
+
+def has_draw_chance(ctx) -> bool:
+    """弃胡/副露追爆头前先确认自己还有下一次摸牌机会。
+
+    活墙 = ``wall_remaining − tail``（tail = 牌底 20 张死牌）。弃牌后要轮到自己再摸，
+    中间还有 3 家各摸一张 → **活墙 ≥ 4** 才确定摸得到（用户 2026-09-12 口径）。
+    """
+    from hzbot.strategy.ev import EvConfig
+
+    return (ctx.wall_remaining - ctx.tail) >= EvConfig().min_wall_after_tail
 
 
 @dataclass(frozen=True)
@@ -277,19 +299,30 @@ def ming_gang_claim(ctx: ClaimCtx) -> dict | None:
 # ---- Smart 决策（P3b 口径）----
 
 def value_claim(ctx: ClaimCtx) -> dict | None:
-    """Smart 副露决策（2026-09-10 口径）：
-    - **暗刻(手 3 张) + 别家打第 4 张**：听牌圈(0 向听)→直接明杠（杠后仍听才杠）；**未听→先碰**
-      ——收成明刻、多出的那张留手当普通浮张（先留着不丢，不必当孤张急着切），碰后不退向听(不劣)才碰；
-    - **对子(n==2) + 别家打第 3 张**：远态也碰 —— 明刻=“补杠种子”（之后自摸第 4 张可补杠 ×2+补摸），
-      碰后不退向听(不劣)就收；绝张不碰；
-    - **吃**：严格推进向听(向听-1)才吃；**两面好型(23~78)远态(≥2 向听)不吃**（好型留着自摸/日后吃），
-      愚形(坎张/边张 46/79/12/89)远态也能吃；听牌态(0 向听)非爆头一律不吃。
-    纪律：财神不可碰吃 / 抓打圈不 claim / 吃只上家且 ≤2 摊 / 承诺七对不 open。
+    """Smart 副露决策（用户口径 2026-09-12：**全牌效，吃碰不看向听**）：
+
+    - **暗刻(手 3 张) + 别家打第 4 张**：能明杠就明杠（杠后仍听才杠）；否则收成明刻碰，
+      多出的那张留手当浮张——只要**不退向听**（不劣）就碰。
+    - **对子(n==2) + 别家打第 3 张**：能碰就碰（明刻=补杠种子）；绝张不碰；
+      能吃碰去爆头 → 一定碰（先于绝张启发式）；其余只要不退向听就碰。
+    - **吃**：有得吃就吃（严格推进/两面好型远态不吃/听牌态非爆头不吃 三个门已全部取消），
+      只保留**退向听不吃**。
+    - **听牌态不得拿唯一摸牌机会换副露**（用户 2026-09-12）：吃只可能来自上家，而那时正是
+      你马上要摸牌的时点；吃了就把这次摸牌顶掉、下次要等 4 张之后（碰同理）。所以听牌态
+      副露后必须仍摸得到牌（活墙 ≥4），否则不吃不碰 —— 保住那次自摸机会。
+      **明杠豁免**（杠后立刻补摸，不占摸牌机会）；**非听牌不受限**（还没到能胡的形）。
+    - **追爆头类副露需有摸牌机会**：吃碰是为了"进任意即胡听"时，须 `has_draw_chance`
+      （活墙 ≥4，还能轮到自己摸）——否则进爆头听也是白搭。
+
+    纪律（不变）：财神不可碰吃 / 抓打圈不 claim / 吃只上家且 ≤2 摊 / 承诺七对不 open。
+    ``HZ_CLAIM_LIMITS=1`` 恢复旧门控（消融对照臂）。
     """
     conc_ids = _ids(ctx.conc)
     melds = list(ctx.melds)
     tile = ctx.tile
     n = conc_ids.count(tile)
+    full = full_claim()
+    can_draw = has_draw_chance(ctx)
 
     if tile == BAI or ctx.catch_play or len(melds) >= 4:
         return None
@@ -300,48 +333,64 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
         return None
 
     s0 = shanten(conc_ids, melds).best
+    # 听牌态"别拿唯一摸牌机会换副露"（用户 2026-09-12）：
+    # **吃只可能来自上家**，而那时正是你马上要摸牌的时点 —— 不吃就轮到你摸（活墙 ≥1 即有），
+    # 吃了则把这次摸牌顶掉、下次摸牌要等 4 张之后（3 家各摸一张才轮回自己）。碰同理：
+    # 副露后必经 s+1/s+2/s+3 三家摸牌才轮到自己。所以副露后仍要摸得到牌才值得副露：
+    # 活墙 ≥4（= `has_draw_chance`）。听牌态若达不到，副露等于断掉唯一的自摸机会 → 不吃不碰。
+    # **明杠豁免**：杠后立刻补摸，不消耗摸牌机会（见上面 n>=3 分支先返回）。
+    # 非听牌不受此限 —— 本来也还没到能胡的形，副露推进牌效为先。
+    tenpai_no_meld = (s0 == 0 and not can_draw)
 
-    # ---- 暗刻(n==3，别家打第 4 张)：听牌圈直接明杠；未听先碰（留张浮张） ----
+    # ---- 暗刻(n==3，别家打第 4 张)：能明杠就明杠；否则先碰（留张浮张） ----
     if n >= 3:
         if ctx.wall_remaining > ctx.tail and _ming_gang_ok(conc_ids, melds, tile):
-            return {"action": "gang_ming", "tile": _code(tile)}   # 0向听 & 杠后仍听
-        if s0 >= 1:
+            return {"action": "gang_ming", "tile": _code(tile)}   # 已听 & 杠后仍听
+        if tenpai_no_meld:
+            return None
+        if full or s0 >= 1:
             meld2 = {"kind": "peng", "tiles": [_code(tile)] * 3}
             s_a, h_a = _open_hand(conc_ids, melds, [tile, tile], meld2)  # 拿 2 留 1 当浮张
-            if h_a is not None and s_a <= s0:          # 碰后不退向听(不劣)才碰
+            if h_a is not None and s_a <= s0:          # 不退向听(不劣)就碰
                 return {"action": "peng", "tile": _code(tile)}
-        return None                      # 已听但杠拆听 / 未听但碰后退向听 → 过（不白碰/不白杠）
+        return None                      # 碰后退向听 → 过（不白碰）
 
-    # ---- 对子(n==2，别家打第 3 张)：远态也碰 —— 明刻 = 补杠种子 ----
+    # ---- 对子(n==2，别家打第 3 张)：能吃碰去爆头一定碰；否则不退向听就碰 ----
     if n == 2:
+        if tenpai_no_meld:
+            return None
         meld2 = {"kind": "peng", "tiles": [_code(tile)] * 3}
-        # 能吃碰去爆头 → 一定碰（先于绝张等启发式，用户口径）
-        if _reaches_baotou(conc_ids, melds, [tile, tile], meld2):
+        # 能吃碰去爆头 → 一定碰（先于绝张等启发式，用户口径）；但要有摸牌机会才算数
+        if can_draw and _reaches_baotou(conc_ids, melds, [tile, tile], meld2):
             return {"action": "peng", "tile": _code(tile)}
         if left_unseen(ctx.conc, ctx.visible, tile) <= 0:
             return None                  # 绝张不碰（第 4 张已亮/死，补不了杠）
         s_a, h_a = _open_hand(conc_ids, melds, [tile, tile], meld2)
         if h_a is not None and _accept_open(conc_ids, melds, ctx.visible,
                                             s_a, h_a, len(melds) + 1,
-                                            allow_same_shanten=True):
+                                            allow_same_shanten=True,   # 同级(不退向听)也收
+                                            draw_chance=can_draw):
             return {"action": "peng", "tile": _code(tile)}
 
-    # chi：愚形(坎张 46/79、边张 12/89)远态也能吃(只要严格推进向听)；**两面好型远态(≥2向听)
-    # 不吃**——好型留着自摸/日后吃，别用吃把它做死（用户口径 2026-09-10）。
+    # chi：全牌效——退向听不吃，其余都吃（两面好型远态不吃 / 听牌态非爆头不吃 已取消）
     if ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None:
+        if tenpai_no_meld:
+            return None                  # 听牌且副露后摸不到牌 → 保住这次摸牌，不吃
         for paid in chi_consumes(_code(tile), ctx.conc):
             pay_ids = [parse([c])[0] for c in paid]
             tiles3 = sorted([tile] + pay_ids)
             meld2 = {"kind": "chi", "tiles": [_code(i) for i in tiles3]}
-            if _reaches_baotou(conc_ids, melds, pay_ids, meld2):
+            if can_draw and _reaches_baotou(conc_ids, melds, pay_ids, meld2):
                 return {"action": "chi", "tile": _code(tile),
                         "consumes": [c for c in paid]}
-            if _is_ryanmen(pay_ids[0], pay_ids[1]) and s0 >= 2:
-                continue                 # 吃两面 = 把两面好型拆死 → 远态不吃
+            if (not full) and _is_ryanmen(pay_ids[0], pay_ids[1]) and s0 >= 2:
+                continue                 # 旧门控：吃两面 = 把两面好型拆死 → 远态不吃
             s_a, h_a = _open_hand(conc_ids, melds, pay_ids, meld2)
             if h_a is not None and _accept_open(
                     conc_ids, melds, ctx.visible, s_a, h_a, len(melds) + 1,
-                    allow_tenpai_retune=False):   # 愚形可远态吃；已听(0)非爆头仍不吃
+                    allow_tenpai_retune=full,
+                    strict_retune=full,     # 全牌效：听牌态换听须**严格变宽**（不吃零收益）
+                    draw_chance=can_draw):
                 return {"action": "chi", "tile": _code(tile),
                         "consumes": [c for c in paid]}
     return None
@@ -350,25 +399,32 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
 def _accept_open(conc_ids: list[int], melds, visible: tuple,
                  s_a: int, h_a: list[int], m2: int,
                  allow_tenpai_retune: bool = True,
-                 allow_same_shanten: bool = False) -> bool:
+                 allow_same_shanten: bool = False,
+                 strict_retune: bool = False,
+                 draw_chance: bool = True) -> bool:
     """开副露的接受判据（与“过”相比）：
-    - 开后任意摸即胡(win_any_draw 爆头必胡) → 收（含 已听转爆头）。
-    - 已听(S0==0)：默认只收“仍是听态 且 质量不降/成爆头”的换听，绝不退听；
-      ``allow_tenpai_retune=False``（chi 用）→ 听牌态不再允许同级换听，非爆头一律过。
+    - 开后任意摸即胡(win_any_draw 爆头必胡) → 收（含 已听转爆头）；但 **爆头听要能摸到才
+      算数**（``draw_chance``，活墙 ≥4），否则进听也白搭 —— 与 ``value_claim`` 里
+      ``_reaches_baotou`` 分支同一道门，不能一条路拦一条路放。
+    - 已听(S0==0)：只收“仍是听态 且 质量不降/成爆头”的换听，绝不退听；
+      ``strict_retune=True`` → **听口必须严格变宽**才算数。因为副露不免费：
+      吃≤2 摊、破门清（杀七对）、暴露手牌 —— "持平"的换听（吃进一张外来的牌把手里
+      已有的顺子变成明副露，再把多余那张打出去）是纯浪费。实测听牌态被接受的吃里
+      31 次里 5 次零收益、3 次"吃哪张打哪张"，strict 后归零。
     - 未听：**严格推进(向听-1)就收、深浅不限**（远态吃/碰推进也吃碰）；同级(不退向听)
-      仅在 ``allow_same_shanten=True`` 时收 —— 那是“对子留料碰/暗刻先碰留浮张”的用户口径，
-      吃与普通碰不收同级。
+      仅在 ``allow_same_shanten=True`` 时收 —— 那是“对子留料碰/暗刻先碰留浮张”的用户口径。
     """
     if win_any_draw(h_a, melds + [{"kind": "_eval", "tiles": []}]):
-        return True
+        return draw_chance      # 爆头听：没摸牌机会是白搭（与 _reaches_baotou 同一道门）
     s0 = shanten(conc_ids, melds).best
     if s0 == 0:
         if s_a != 0:
             return False
         if not allow_tenpai_retune:
             return False
-        return (_wait_value(h_a, melds + [{"kind": "_eval", "tiles": []}], visible)
-                >= _wait_value(conc_ids, melds, visible))
+        w_new = _wait_value(h_a, melds + [{"kind": "_eval", "tiles": []}], visible)
+        w_old = _wait_value(conc_ids, melds, visible)
+        return w_new > w_old if strict_retune else w_new >= w_old
     if s_a > s0:
         return False
     if s_a < s0:
@@ -496,6 +552,8 @@ def claim_reform(ctx):
 
     if ctx.catch_play:
         return None, None
+    if not has_draw_chance(ctx):
+        return None, None                # 活墙不足以轮到自己再摸 → 进爆头听也是白搭
     ids = parse(list(ctx.conc))          # 13-3M 暗牌（含白，不含被提出张）
     melds = list(ctx.melds)
     if BAI not in ids or len(melds) >= 4:
