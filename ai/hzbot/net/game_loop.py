@@ -763,7 +763,8 @@ class GamePlayer:
             # 碰/杠被拒（实测几乎都是"窗口已关/被别家抢走"）：本座并未形成副露，本地手牌
             # 不变 → **不必重同步**。全量 seq=0 会把 cursor 跳到最新、吞掉期间事件（含自家
             # 摸牌），代价大于收益；真漂移由"出牌 409 的重同步"与局界/落后快照兜底。
-            log.info("[%s] %s claim %s 被拒，跳过重同步", self.cfg.role, self.gid, action)
+            # 措辞避开 "claim {…}" 前缀，免得被指标脚本当成成功 claim 统计。
+            log.info("[%s] %s %s 被服务端拒绝（跳过重同步）", self.cfg.role, self.gid, action)
 
     # ---- SSE notify + 本地窗口状态机：吃等碰窗走满再提交，全程不拉 seq=0 快照 ----
     async def _notify_loop(self):
@@ -822,7 +823,7 @@ class GamePlayer:
             # 晚 50ms 再交一次救不回来，只是多一条废 POST。也不重同步——吃没成、本地手牌不变，
             # 而 seq=0 会跳 cursor 吞事件。
             self._want_chi = None
-            log.info("[%s] %s chi 被拒，跳过重同步", self.cfg.role, self.gid)
+            log.info("[%s] %s 吃被服务端拒绝（跳过重同步）", self.cfg.role, self.gid)
         finally:
             self._window_busy = False
 
