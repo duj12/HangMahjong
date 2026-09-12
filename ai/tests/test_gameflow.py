@@ -268,6 +268,39 @@ class TurnVisibleTest(unittest.TestCase):
                          CODE2ID["5t"])
 
 
+class SseDefaultTest(unittest.TestCase):
+    """SSE 摄入默认开（2026-09-12）。
+
+    实测 A/B：碰成率 65%→84%、吃 95%→98%；`GET_bucket` 689→123ms、
+    `GET_net` 12→212ms（长轮询不再"永远有积压"=不再落后）、`apply` p90 1279→1ms。
+    依据门户 §2.3：`/notify` 不占 state 的 16/s 额度、每用户并发连接 ≤32。
+    """
+
+    def _mk(self, env=None):
+        """按给定环境构造一个 GamePlayer（env=None 表示确保 HZ_SSE_INGEST 未设置）。"""
+        import os
+        from types import SimpleNamespace
+        cfg = SimpleNamespace(role="测", rules={"config": {"M": 2}})
+        old = os.environ.get("HZ_SSE_INGEST")
+        if env is None:
+            os.environ.pop("HZ_SSE_INGEST", None)
+        else:
+            os.environ["HZ_SSE_INGEST"] = env
+        try:
+            return GamePlayer(FakeClient(), "g1", HzPolicy(), cfg)
+        finally:
+            if old is None:
+                os.environ.pop("HZ_SSE_INGEST", None)
+            else:
+                os.environ["HZ_SSE_INGEST"] = old
+
+    def test_sse_ingest_on_by_default(self):
+        self.assertTrue(self._mk()._sse_ingest)
+
+    def test_can_opt_out_with_env(self):
+        self.assertFalse(self._mk(env="0")._sse_ingest)
+
+
 class ProbeLogTest(unittest.TestCase):
     """亚秒探针必须**真的能落盘**。
 

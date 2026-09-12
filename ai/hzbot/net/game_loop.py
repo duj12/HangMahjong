@@ -134,9 +134,12 @@ class GamePlayer:
         # DiscardTimeoutSec(3s)，等权威回声常要 1~2s（实测吃后 2s 才回）→ 出牌撞窗被服务端
         # 代打。回声到达时按此计数消账，不重复扣牌。
         self._booked: dict[tuple, int] = {}
-        # SSE-notify 驱动摄入：不挂长轮询（服务端掐的是并发在飞 >~8），改为"notify 唤醒 / 5s 兜底
-        # → 短 GET 拉增量"，并发≈0。默认关（HZ_SSE_INGEST=1 开）——A/B 用，见 docs。
-        self._sse_ingest = os.environ.get("HZ_SSE_INGEST") == "1"
+        # SSE-notify 驱动摄入：不挂长轮询，改为"notify 唤醒 / 5s 兜底 → 短 GET 拉增量"。
+        # **2026-09-12 提为默认**（实测 A/B：碰成率 65%→84%、吃 95%→98%；GET_bucket 689→123ms、
+        # GET_net 12→212ms「不再落后」、apply p90 1279→1ms）。依据门户 §2.3：/notify **不占**
+        # state 的 16/s 额度、每用户并发连接 ≤32。`HZ_SSE_INGEST=0` 可退回长轮询（对照臂）。
+        self._sse_ingest = os.environ.get("HZ_SSE_INGEST", "1") != "0"
+        self._short_back = 0.0            # 短拉失败后的指数退避游标（见主循环）
         self._wake_ing = asyncio.Event()  # notify 帧置位，唤醒主循环立刻短拉
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
         # ---- 亚秒探针（M10 吃碰窗口排查用）----
@@ -354,11 +357,13 @@ class GamePlayer:
                         self._wake_ing.clear()
                     res = await self._poll_short(self.cursor)
                     if res is None:
-                        # 短拉 429/超时（无事件）：短退避后**立刻重试**——旧实现这里直接 continue，
-                        # 等于把这次唤醒丢掉、要等下一帧或 1.5s 兜底（实测"短拉拖慢 claim"的根因）。
-                        # 真正的节流由令牌桶承担，故这里的 sleep 只为避免忙等。
-                        await asyncio.sleep(0.1)
+                        # 短拉 429/超时：**指数退避** 0.2→0.4→0.8 封顶 1s。
+                        # 旧实现固定睡 0.1s 再重试 —— 落后时（cursor < wake_seq）会连着被 429、
+                        # 每 0.1s 再打一次，形成重试风暴（实测 429 涨到 ~20/分钟、rps1s 贴住 15 上限）。
+                        self._short_back = min(max(self._short_back * 2, 0.2), 1.0)
+                        await asyncio.sleep(self._short_back)
                         continue
+                    self._short_back = 0.0
                 else:
                     # ★ 流水线重武装（2026-09-12，M10 碰窗专项）：
                     #   下一轮长轮询**在处理本批事件之前**就已经挂上了（见下方"先挂后处理"），
