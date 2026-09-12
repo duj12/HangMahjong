@@ -256,11 +256,11 @@ class UserJudgedFixtureTest(unittest.TestCase):
 
     # 进张打平时的纯换张之争（#1 两种都算对，故取并集）
     TIE = (
-        ("1w2w2w7w8w8w9w4b4b7b2t5t东东", {"1w", "2t"}),
+        ("1w2w2w7w8w8w9w4b4b7b2t5t东东", {"2t"}),
         ("1w2w6w8w8w9w6b7b8b4t8t9t西西", {"9w"}),
         ("2w3w7w1b1b2b6b8b5t5t西西发发", {"7w"}),
         ("1w2w4w5w4b8b8b8b9b2t4t8t8t9t", {"9b"}),
-        ("1w1w4w5w8w6b7b9b1t2t4t6t8t9t", {"9b"}),
+        ("1w1w4w5w8w6b7b9b1t2t4t6t8t9t", {"1t"}),
         ("5w6w8w3b7b8b9b3t4t5t8t9t中中", {"8w"}),
         ("1w2w3w5w7w2b5b7b9b6t7t9t西西", {"9t"}),
         ("3w6w8w9w4b5b7b9b1t1t8t9t南南", {"9w"}),

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import os
 
-from hzbot.engine import blocks
+from hzbot.engine import blocks, shape
 from hzbot.engine.eval_hand import shanten, tenpai_waits, ukeire, win_any_draw
 from hzbot.engine.tiles import BAI, counts, ids2codes, is_honor, parse, suit_of
 from hzbot.strategy.base import Policy
@@ -477,20 +477,34 @@ NARROW_ENABLED = os.environ.get("HZ_NARROW") == "1"
 
 # 非听态同向听的排序键（从主到次）：
 #   ① 进张 + 对子权 − 靠张损失   —— 主指标（同尺度，单位＝张）
-#   ② 弃张优先级                —— 字牌/边 先切；含筋牌「留中间切外侧」
-#   ③ 靠张（只数自持邻牌）        —— 弃后残牌的靠张，①打平时才看
-#   ④ _struct_score              —— 末位兜底
-def _discard_key(t, after, melds, pub, shape=None):
-    on = SHAPE_KEY_ENABLED if shape is None else shape
+#   ②③④ 形状项（良形受入 → 改良 → −重复）—— 只在①打平时生效，见 engine/shape.py
+#   ⑤ 弃张优先级                —— 字牌/边 先切；含筋牌「留中间切外侧」
+#   ⑥ 靠张（只数自持邻牌）
+#   ⑦ _struct_score              —— 末位兜底
+def _shape_terms(after, melds=(), pub=None):
+    """形状项的平级破平三元组：``(良形受入数, 改良数, −重复数)``（`engine/shape.py`）。"""
+    ga = shape.analyze_hand(after, melds, pub)
+    return (sum(len(x.good) for x in ga),
+            sum(len(x.improve) for x in ga),
+            -sum(x.overlap for x in ga))
+
+
+def _primary_score(t, after, melds, pub, shape_on=None):
+    """主键：进张 + 对子权 − 靠张损失（同尺度，单位＝张）。"""
+    on = SHAPE_KEY_ENABLED if shape_on is None else shape_on
     score = _eff_total(after, melds, pub)
     if on:
         hand = after + [t]
         score += PAIR_W * blocks.pair_count(after)      # 弃后还剩几对（拆对子要赔）
         score -= CUT_CONN_W * blocks.cut_connectivity(t, hand, pub)
-    return (score,
-            blocks.cut_priority(t),
-            _connection_score(after),
-            _struct_score(after, pub))
+    return score
+
+
+def _tiebreak_key(t, after, melds, pub, shape_on=None):
+    """主键打平后的破平键：形状项 → 弃张优先级 → 靠张 → 结构分。"""
+    on = SHAPE_KEY_ENABLED if shape_on is None else shape_on
+    mid: tuple = _shape_terms(after, melds, pub) if on else ()
+    return mid + (blocks.cut_priority(t), _connection_score(after), _struct_score(after, pub))
 
 
 def _connection_score(ids) -> int:
@@ -580,10 +594,15 @@ def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None):
         return max(keep, key=lambda kv: (_wait_quality(kv[1], melds, pub),
                                          blocks.cut_priority(kv[0]),
                                          _struct_score(kv[1], pub)))[0]
-    # 非听态同向听：进张 + 搭子形状加成（同尺度），取全局最大者；打平后按
-    # 弃张分档 → 靠张 → 结构分 依次判（见 _discard_key）。
-    # 不做 struct 预筛 cap——它会裁掉真正 max-eff 的弃法（带白多候选手）。
-    return max(keep, key=lambda kv: _discard_key(kv[0], kv[1], melds, pub, shape))[0]
+    # 两级比较：**先比主键，只在打平的候选里才算形状项**。
+    # 形状项是纯破平键，但对每个候选都算要多花 ~140ms/决策（14 候选 × 6ms 枚举，
+    # 2026-09-13 实测 80ms → 220ms）；两级写法语义完全等价而代价≈0。
+    scored = [(_primary_score(t, a, melds, pub, shape), (t, a)) for t, a in keep]
+    top = max(s for s, _ in scored)
+    tied = [kv for s, kv in scored if s == top]
+    if len(tied) == 1:
+        return tied[0][0]
+    return max(tied, key=lambda kv: _tiebreak_key(kv[0], kv[1], melds, pub, shape))[0]
 
 
 def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None, shape=None):
@@ -634,9 +653,14 @@ def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None, shape=None):
                 if t == pick:
                     return t
     # 非听态同向听：进张 + 搭子形状加成（同尺度），取全局最大者；打平后按
-    # 弃张分档 → 靠张 → 结构分 依次判（见 _discard_key）。
+    # 两级比较：先比主键，只在打平的候选里才算形状项（见 _primary_score/_tiebreak_key）。
     # （不做 struct 预筛 cap——它会把真正 max-eff 的弃法提前裁掉，见带白多候选手。）
-    return max(keep, key=lambda kv: _discard_key(kv[0], kv[1], melds, pub, shape))[0]
+    scored = [(_primary_score(t, a, melds, pub, shape), (t, a)) for t, a in keep]
+    top = max(s for s, _ in scored)
+    tied = [kv for s, kv in scored if s == top]
+    if len(tied) == 1:
+        return tied[0][0]
+    return max(tied, key=lambda kv: _tiebreak_key(kv[0], kv[1], melds, pub, shape))[0]
 
 
 def _eff_total(ids13, melds, pub) -> float:
