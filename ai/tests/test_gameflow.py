@@ -268,6 +268,48 @@ class TurnVisibleTest(unittest.TestCase):
                          CODE2ID["5t"])
 
 
+class NewRoundLongPollTest(unittest.IsolatedAsyncioTestCase):
+    """局间（round_ended → 新局首快照）必须改挂**长轮询**（2026-09-12）。
+
+    门户 §2.1：「发牌那一刻**挂起中的轮询**被唤醒并收到新局全量快照」——说的是长轮询。
+    而 notify 的推帧清单是「出牌/摸牌/吃/碰/杠/胡/流局/超时」，**不含"发牌"**。
+    改 SSE 后若局间仍等 notify，只能等满 5s 兜底才去拉 → 新局第一手晚 2~5s →
+    撞 3s 出牌窗 → 服务端代打摸切（实测房 a_26eeee903170_r1_b1_t0 16:48 代打 5w，
+    而我方在 16:48:10 才"快照揭示轮到我"，发牌在 ~16:48:07）。
+    """
+
+    def _mk(self):
+        p = mk_player(["1w"] * 13)
+        p.seat, p.round_no = 0, 1
+        return p
+
+    async def test_round_ended_arms_longpoll(self):
+        p = self._mk()
+        self.assertFalse(p._await_new_round)
+        await p._apply_events([{"seq": 1, "type": "round_ended", "seat": 2,
+                                "data": {"draw": True}}])
+        self.assertTrue(p._await_new_round, "round_ended 后应改挂长轮询等发牌")
+
+    async def test_sync_new_round_clears_flag(self):
+        from hzbot.net.state import Board
+        p = self._mk()
+        await p._apply_events([{"seq": 1, "type": "round_ended", "seat": 2,
+                                "data": {"draw": True}}])
+        p._sync(Board({"seat": 0, "round_no": 2, "phase": "draw", "turn": 0,
+                       "my_hand": ["1w"] * 13, "wall_remaining": 80}))
+        self.assertFalse(p._await_new_round, "看到新局后应恢复常规摄入")
+
+    async def test_same_round_snapshot_keeps_flag(self):
+        # 局间的 settled 快照仍是【上一局】的 round_no → 不能清标志（还要继续等发牌）
+        from hzbot.net.state import Board
+        p = self._mk()
+        await p._apply_events([{"seq": 1, "type": "round_ended", "seat": 2,
+                                "data": {"draw": True}}])
+        p._sync(Board({"seat": 0, "round_no": 1, "phase": "settled", "turn": -1,
+                       "my_hand": ["1w"] * 3, "wall_remaining": 80}))
+        self.assertTrue(p._await_new_round, "settled 期（上一局终态）不能清标志")
+
+
 class SseDefaultTest(unittest.TestCase):
     """SSE 摄入默认开（2026-09-12）。
 

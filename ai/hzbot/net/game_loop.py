@@ -140,6 +140,12 @@ class GamePlayer:
         # state 的 16/s 额度、每用户并发连接 ≤32。`HZ_SSE_INGEST=0` 可退回长轮询（对照臂）。
         self._sse_ingest = os.environ.get("HZ_SSE_INGEST", "1") != "0"
         self._short_back = 0.0            # 短拉失败后的指数退避游标（见主循环）
+        # 局间（round_ended → 新局首快照）改挂【长轮询】：门户 §2.1 明说"发牌那一刻
+        # **挂起中的轮询**被唤醒并收到新局全量快照"——而 notify 的推帧清单是
+        # 出牌/摸牌/吃/碰/杠/胡/流局/超时，**不含"发牌"**。改 SSE 后若继续等 notify，
+        # 只能等满 5s 兜底才去拉 → 新局第一手必晚 2~5s → 撞 3s 出牌窗被服务端代打
+        # （实测房 a_26eeee903170_r1_b1_t0 16:48:07 发牌、16:48:10 才发现 → 409 → 代打摸切）。
+        self._await_new_round = False
         self._wake_ing = asyncio.Event()  # notify 帧置位，唤醒主循环立刻短拉
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
         # ---- 亚秒探针（M10 吃碰窗口排查用）----
@@ -348,6 +354,27 @@ class GamePlayer:
                 # 摄入：SSE notify 驱动（不挂长轮询）——等 notify 唤醒或兜底超时，再短拉增量。
                 # 服务端限的是“并发在飞请求(>~8 即 429)”，10 桌各挂长轮询必超；短 GET 并发≈0。
                 if self._sse_ingest:
+                    if self._await_new_round:
+                        # ★ 局间专用：挂长轮询等"发牌唤醒"（门户 §2.1），别等 notify（发牌不推帧）。
+                        # 否则 5s 兜底一到才去拉，新局第一手已经晚了 → 3s 出牌窗被代打。
+                        try:
+                            self._note_arm()
+                            res = await self._poll(self.cursor)
+                        except ApiError as e:
+                            if e.status in (0, 429):
+                                await asyncio.sleep(0.2)
+                                continue
+                            raise
+                        t_ret = time.monotonic()
+                        self._t_poll_return = t_ret
+                        snap = res.get("snapshot") or {}
+                        if snap:
+                            self.cursor = res.get("seq", self.cursor)
+                            b = Board(snap)
+                            self._sync(b)
+                            await self._decide_snapshot_turn(b)
+                        self._probe_add("apply", (time.monotonic() - t_ret) * 1000.0)
+                        continue
                     # 只在「本地 cursor 落后于 SSE 水位」时才需要拉；否则等帧/兜底，不空拉。
                     if self.cursor >= self._wake_seq:
                         try:
@@ -454,6 +481,11 @@ class GamePlayer:
         new_round = board.round_no != self.round_no
         begin = new_round or self._reset_kyoku   # 真服一桌多局：round_ended 后下一局也要重建 trace
         self._reset_kyoku = False
+        # 只有**真的换局**（round_no 变了）才清"等新局"标志。局间那份 settled 快照是上一局
+        # 的终态（round_no 仍相同），只是走 _reset_kyoku 分支重初始化 —— 不能在这里清，
+        # 否则下一步又会退回 notify 长等 5s，新局第一手照样晚。
+        if new_round:
+            self._await_new_round = False
         self.round_no = board.round_no
         self.hand = list(board.my_hand)
         self.melds = board.my_melds or []
@@ -598,6 +630,7 @@ class GamePlayer:
                 data = ev.get("data") or {}
                 # 一桌多局：本局结束 → 清本地记账并标记“下一快照重建 trace”
                 self._reset_kyoku = True
+                self._await_new_round = True   # 局间改挂长轮询（等发牌唤醒），见 __init__ 说明
                 self._tr = []
                 self._tr_ok = False
                 self.hand = []
