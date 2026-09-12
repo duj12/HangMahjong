@@ -15,12 +15,14 @@ from __future__ import annotations
 import random
 import unittest
 
+from hzbot.engine.eval_hand import win_any_draw
 from hzbot.engine.tiles import parse
 from hzbot.sim import game as S
 from hzbot.sim.game import play_round
-from hzbot.strategy.claim import ClaimCtx, GangCtx, protected_tiles, value_claim, value_gang
+from hzbot.strategy.claim import (ClaimCtx, GangCtx, claim_reform, protected_tiles,
+                                   value_claim, value_gang)
 from hzbot.strategy.hz import HzPolicy
-from hzbot.strategy.smart import SmartPolicy
+from hzbot.strategy.smart import SmartPolicy, SmartV3Policy
 
 _Z = [0] * 34
 _5B = parse(["5b"])[0]
@@ -537,6 +539,51 @@ class TenpaiChiNoOpTest(unittest.TestCase):
                 os.environ.pop("HZ_CLAIM_LIMITS", None)
             else:
                 os.environ["HZ_CLAIM_LIMITS"] = old
+
+
+class AlreadyBaotouNoClaimTest(unittest.TestCase):
+    """**已在爆头听 → 不吃不碰**（保住马上到手的那次摸牌 = 必胡）。用户 2026-09-12 发现。
+
+    现场：暗牌 `456w 345678b 白`（M=1），本就"摸任意即胡"。上家切 9b → 旧代码吃 789b、弃 3b，
+    吃后**仍是爆头** —— 但吃只可能来自上家，不吃就**立刻轮到自己摸、必胡**；吃了则把这次
+    摸牌顶掉、下次要等 4 张之后。等于拿必胡换一个不确定的延后。
+
+    要拦两条路：`claim_reform` 的"②弃非白进爆头听"与 `value_claim` 的吃碰。
+    **豁免**：①切白记飘（×2 升级）；明杠（杠后立刻补摸，不占摸牌机会且带杠上花）。
+    """
+
+    _CONC = ["4w", "5w", "6w", "3b", "4b", "5b", "6b", "7b", "8b", "白"]
+    _MELDS = [{"kind": "peng", "tiles": ["中"] * 3}]
+
+    def _ctx(self, tile, conc=None, melds=None, wall=80, tail=20):
+        return ClaimCtx(conc=tuple(self._CONC if conc is None else conc),
+                        melds=tuple(self._MELDS if melds is None else melds),
+                        tile=parse([tile])[0], visible=tuple(_Z),
+                        wall_remaining=wall, tail=tail, catch_play=False,
+                        up_player=True, chi_count=0)
+
+    def test_setup_is_baotou(self):
+        self.assertTrue(win_any_draw(parse(self._CONC), self._MELDS))
+
+    def test_no_claim_while_baotou(self):
+        # 三条路都不该动：claim_reform（②进爆头听）/ value_claim / smart3 整体
+        self.assertEqual(claim_reform(self._ctx("9b")), (None, None))
+        self.assertIsNone(value_claim(self._ctx("9b")))
+        self.assertIsNone(SmartV3Policy().decide_claim(self._ctx("9b")))
+
+    def test_ming_gang_exempt(self):
+        # 明杠不占摸牌机会（杠后立刻补摸、补摸必胡）→ 仍应杠
+        conc = ["5b", "5b", "5b", "4w", "5w", "6w", "7w", "8w", "9w", "白"]
+        self.assertTrue(win_any_draw(parse(conc), self._MELDS))
+        self.assertEqual(SmartV3Policy().decide_claim(self._ctx("5b", conc=conc)),
+                         {"action": "gang_ming", "tile": "5b"})
+
+    def test_normal_chi_unaffected_when_not_baotou(self):
+        # 非爆头手：正常吃不受影响（别把这个闸门做成"一律不吃"）
+        h = ["南", "6t", "9b", "3t", "1w", "7t", "2w", "4t", "4b", "8b", "8b", "3w", "4w"]
+        self.assertFalse(win_any_draw(parse(h), []))
+        act = SmartV3Policy().decide_claim(self._ctx("5w", conc=h, melds=[]))
+        self.assertEqual(act["action"], "chi")
 
 
 if __name__ == "__main__":

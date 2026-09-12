@@ -47,6 +47,21 @@ def has_draw_chance(ctx) -> bool:
     return (ctx.wall_remaining - ctx.tail) >= EvConfig().min_wall_after_tail
 
 
+def already_baotou(conc_ids, melds) -> bool:
+    """当前暗牌是否**已在爆头听**（摸任意一张即胡）。
+
+    用途：**爆头听时不要用副露换掉马上到手的那次摸牌**（用户 2026-09-12）。
+    吃只可能来自上家 —— 不吃就立刻轮到自己摸、**必胡**；吃了则把这次摸牌顶掉、下次要等
+    4 张之后（碰也要推后 1~3 张，视出牌者座次）。所以"吃进来再打一张、仍是爆头"是
+    拿一个必胡去换一个不确定的延后 —— 纯亏。
+
+    无财神不可能"任意摸即胡"（13 张无白至多单钓）→ 先按白预筛，省掉 34 次判胡。
+    """
+    if BAI not in conc_ids:
+        return False
+    return win_any_draw(conc_ids, list(melds or []))
+
+
 @dataclass(frozen=True)
 class ClaimCtx:
     """他人出牌窗口本座的一次可碰/吃/杠评估。conc = 13-3M 暗牌（不含被提出张）。"""
@@ -342,12 +357,16 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
     # **明杠豁免**：杠后立刻补摸，不消耗摸牌机会（见上面 n>=3 分支先返回）。
     # 非听牌不受此限 —— 本来也还没到能胡的形，副露推进牌效为先。
     tenpai_no_meld = (s0 == 0 and not can_draw)
+    # 已在爆头听 → 不吃不碰（明杠豁免，见下）。理由见 already_baotou 的 docstring：
+    # 吃只来自上家、不吃就立刻轮到自己摸且必胡，吃了等于把必胡换成延后。
+    baotou_now = already_baotou(conc_ids, melds)
 
     # ---- 暗刻(n==3，别家打第 4 张)：能明杠就明杠；否则先碰（留张浮张） ----
     if n >= 3:
         if ctx.wall_remaining > ctx.tail and _ming_gang_ok(conc_ids, melds, tile):
             return {"action": "gang_ming", "tile": _code(tile)}   # 已听 & 杠后仍听
-        if tenpai_no_meld:
+        # **明杠不占摸牌机会**（杠后立刻补摸，且补摸必胡=杠上花+爆头），故不受 baotou_now 限制
+        if baotou_now or tenpai_no_meld:
             return None
         if full or s0 >= 1:
             meld2 = {"kind": "peng", "tiles": [_code(tile)] * 3}
@@ -358,7 +377,7 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
 
     # ---- 对子(n==2，别家打第 3 张)：能吃碰去爆头一定碰；否则不退向听就碰 ----
     if n == 2:
-        if tenpai_no_meld:
+        if baotou_now or tenpai_no_meld:
             return None
         meld2 = {"kind": "peng", "tiles": [_code(tile)] * 3}
         # 能吃碰去爆头 → 一定碰（先于绝张等启发式，用户口径）；但要有摸牌机会才算数
@@ -375,8 +394,8 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
 
     # chi：全牌效——退向听不吃，其余都吃（两面好型远态不吃 / 听牌态非爆头不吃 已取消）
     if ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None:
-        if tenpai_no_meld:
-            return None                  # 听牌且副露后摸不到牌 → 保住这次摸牌，不吃
+        if baotou_now or tenpai_no_meld:
+            return None                  # 已在爆头听/摸不到牌 → 保住这次摸牌，不吃
         for paid in chi_consumes(_code(tile), ctx.conc):
             pay_ids = [parse([c])[0] for c in paid]
             tiles3 = sorted([tile] + pay_ids)
@@ -564,6 +583,9 @@ def claim_reform(ctx):
         return None, None
     tcode = ids2codes([ctx.tile])[0]
     m_after = len(melds) + 1
+    # 已在爆头听 → **只保留"切白记飘"这一条**（那是 ×2 升级）；②进爆头听 / ③换听保听 都失去意义
+    # ——手牌本来就已经"摸任意即胡"，副露只会把马上到手的那次摸牌顶掉（见 already_baotou）。
+    already = already_baotou(ids, melds)
 
     def _newness(discard_ok_ids):
         """在所有能保持听牌的弃张里，选进张面最窄（孤立/窄口优先）的那张。"""
@@ -597,6 +619,8 @@ def claim_reform(ctx):
             _wa.remove(BAI)
             if win_any_draw(_wa, melds + [{"kind": "peng", "tiles": [tcode] * 3}]):
                 return {"action": "peng", "tile": tcode}, "白"
+        if already:
+            return None, None            # 已爆头听：不吃不碰，保住本次摸牌（必胡）
         # ② 弃一张非白 → 立即任意即胡(爆头听)：副露后进爆头听，下一摸任意即胡（有爆必爆接到副露回合）
         _peng_meld = {"kind": "peng", "tiles": [tcode] * 3}
         for d in sorted(set(x for x in rem if x != BAI)):
@@ -629,6 +653,8 @@ def claim_reform(ctx):
                 _wa.remove(BAI)
                 if win_any_draw(_wa, melds + [{"kind": "chi", "tiles": sorted([tcode, c1, c2])}]):
                     return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]}, "白")
+            if already:
+                return None, None        # 已爆头听：不吃，保住本次摸牌（必胡）
             # ② 弃一张非白 → 立即任意即胡(爆头听)：副露后进爆头听，下一摸任意即胡
             _chi_meld = {"kind": "chi", "tiles": sorted([tcode, c1, c2])}
             for d in sorted(set(x for x in rem if x != BAI)):
