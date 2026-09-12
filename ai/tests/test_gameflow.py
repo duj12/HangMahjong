@@ -216,6 +216,58 @@ class SevenDiscardTest(unittest.TestCase):
         self.assertEqual(act["tile"], "北")
 
 
+class TurnVisibleTest(unittest.TestCase):
+    """真服出牌上下文必须带 **34 维可见计数**（2026-09-12 修）。
+
+    旧 `_decide` 写的是 `turn.pub_counts = list(self._pub)` —— 那是 Counter 的**键列表**
+    （长度 = 已亮出的不同牌种数），`smart._pub_counts` 的形状校验过不了 → 兜底返回全 0
+    → **真服每次出牌都在"看不见任何亮牌"的状态下决策**：绝张判不出、听牌剩余张数错、
+    进张存量错，平手退化成按 id 排序。sim 侧一直是对的（BoardView 传 visible=self.pub）。
+    实测房 a_731ae118cf52：手=3w5w5t北白、3 副露、北已现 3 → 应弃北（听 8 张），
+    全 0 时与弃 5t（听 7 张）算平 → max() 取 id 小的 5t。
+    """
+
+    def test_visible34_is_34_dim_counts(self):
+        p = mk_player(["3w", "5w", "5t", "北", "白"])
+        p._pub = Counter({"北": 3, "5t": 2, "9t": 4})
+        vis = p._visible34()
+        self.assertEqual(len(vis), 34)
+        self.assertEqual(vis[CODE2ID["北"]], 3)
+        self.assertEqual(vis[CODE2ID["5t"]], 2)
+
+    async def test_decide_attaches_real_visible_counts(self):
+        p = mk_player(["3w", "5w", "5t", "北", "白"])
+        p._pub = Counter({"北": 3, "5t": 2, "9t": 4})
+        t = _Turn(list(p.hand), "5t", False, [])
+        await p._decide(t)
+        self.assertTrue(hasattr(t, "pub_counts"))
+        self.assertEqual(len(t.pub_counts), 34)                  # 不是 Counter 的键列表
+        self.assertEqual(t.pub_counts[CODE2ID["北"]], 3)
+        # 策略实际读到的是非零可见计数（旧 bug 下这里是全 0）
+        from hzbot.strategy.smart import _pub_counts
+        self.assertEqual(_pub_counts(t)[CODE2ID["北"]], 3)
+
+    def test_blind_counts_flip_the_decision(self):
+        """端到端复现：同一手牌，可见计数缺失会把弃张从 北 翻成 5t。"""
+        from hzbot.strategy.smart import _pub_counts, _pick_discard_v3
+        melds = [{"kind": "peng", "tiles": ["3b"] * 3},
+                 {"kind": "chi", "tiles": ["1w", "2w", "3w"]},
+                 {"kind": "chi", "tiles": ["6b", "7b", "8b"]}]
+        p = mk_player(["3w", "5w", "5t", "北", "白"])
+        p._pub = Counter({"1w": 1, "2w": 3, "3w": 1, "5t": 2, "9t": 4,
+                          "北": 3, "中": 3, "发": 3})
+        ids = parse(list(p.hand))
+        turn = _Turn(list(p.hand), "5t", False, melds)
+        turn.pub_counts = p._visible34()          # 复刻修复后 _decide 挂的值
+        vis = _pub_counts(turn)
+        # 修复后：_Turn 挂的是 34 维真值 → 弃 北（听口 8 张 > 5t 的 7 张）
+        self.assertEqual(vis, p._visible34())
+        self.assertEqual(ids2codes([_pick_discard_v3(ids, melds, vis, set())])[0], "北")
+        # 复刻旧 bug（Counter 键列表 → 兜底全 0）：弃张翻成 5t
+        self.assertEqual(_pick_discard_v3(ids, melds, [0] * 34, set()),
+                         CODE2ID["5t"])
+
+
 class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_peng_claim_then_discard(self):
         # 暗牌里有 1w 对 + 其它；他人打出 1w → 我们 claim peng

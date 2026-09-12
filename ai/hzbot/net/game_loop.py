@@ -929,7 +929,15 @@ class GamePlayer:
 
     async def _decide(self, turn: _Turn, _retried: bool = False, _force_discard: bool = False):
         if not hasattr(turn, "pub_counts"):
-            turn.pub_counts = list(self._pub)   # 供 smart 等策略读公开计数
+            # 34 维"已亮出"计数（各家打出 + 副露翻出）——策略的绝张判断、听牌剩余张数、
+            # 进张存量加权全靠它。**旧写法 `list(self._pub)` 是 Counter 的键列表**（长度 =
+            # 已亮出的不同牌种数，不是 34）→ `smart._pub_counts` 的形状校验过不了 →
+            # 兜底返回全 0 → **真服每次出牌都在"看不见任何亮牌"的状态下决策**
+            # （绝张判不出、平手退化成按 id 排序）。实测 2026-09-12 房 a_731ae118cf52：
+            # 手=3w5w5t北白、3 副露、北已现 3，本该弃北（听 8 张 > 弃5t 的 7 张），
+            # 全 0 时两者算平（都 10）→ max() 取 id 小的 5t。
+            # sim 侧一直是对的（BoardView 传 visible=self.pub），只有 net 这条路径瞎了。
+            turn.pub_counts = self._visible34()
         # smart4(mortal)：挂上自视角记录流/局初手牌/庄位（其余策略不读，无开销）
         turn.seat = self.seat
         turn.dealer = self._dealer
