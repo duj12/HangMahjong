@@ -84,6 +84,35 @@ def advance_tiles(ids) -> tuple[int, ...]:
     return _advance_cached(_counts33(ids))
 
 
+def is_lone_tile(t: int, conc_ids) -> bool:
+    """``t`` 是否**真孤张**（用户口径 2026-09-13）。
+
+    > 靠张数量，是在这个牌真正完全没有相邻手牌的时候才对比的。如果这张牌已经有和它相邻的
+    > 其他搭子了，这张牌就记在那一搭里面、作为一组。
+
+    判据：``t`` **不属于任何 ≥3 张的同花色成组形**（用 `shape_dict` 的「成组 ⟺ 已收录」查表）。
+    反例：`889` 里的 `9` 属于「对子+相邻牌」这个成组形，**不是**孤张。
+
+    ⚠️ **当前未接线**（2026-09-13）：`smart._primary_score` 曾用它来给组内牌豁免靠张惩罚，
+    **净变差**（40 例靶误切 4 → 9）——因为靠张项还兼着"罚有靠张的牌 → 间接把字牌顶成最便宜的
+    切张"这份职责。正确的接法是给组内牌换一个**按被拆形强弱定价的拆形代价**（本模块的
+    单元价值思路），而非直接豁免。详见 `smart._primary_score` 的说明。
+    """
+    if t == BAI:
+        return False
+    if t >= 27:
+        return _counts33(conc_ids)[t] == 1
+    base = (t // 9) * 9
+    digit = t % 9 + 1
+    suit_digits = sorted(x % 9 + 1 for x in conc_ids if base <= x < base + 9)
+    for lo in range(max(1, digit - 4), digit + 1):
+        for hi in range(digit, min(9, lo + 4) + 1):
+            win = tuple(d for d in suit_digits if lo <= d <= hi)
+            if len(win) >= 3 and shape_dict.lookup(win) is not None:
+                return False
+    return True
+
+
 def _has_ryanmen(ids) -> bool:
     """这组牌里是否存在两面搭子（良形判据）。"""
     return any(b.kind == blocks.RYANMEN for b in blocks.decompose(ids))

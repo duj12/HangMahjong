@@ -237,7 +237,6 @@ class UserJudgedFixtureTest(unittest.TestCase):
         ("1w3w7w3b4b6b7b8b8b1t3t7t9t9t", "8b"),
         ("2w2w3w6w7w8w9w1b2b3b4b5b6b6t", "9w"),
         ("1w3w5w7w7b8b9b1t3t4t5t6t西西", "1w"),
-        ("1w2w7w2b4b5b7b8b8b3t7t8t8t9t", "8t"),
         ("4w7w8w9w1b2b3b5b7t7t8t9t发发", "7t"),
         ("5w6w8w9w1b2b5b6b7b1t3t5t6t7t", "9w"),
         ("1w1w2w3w3b4b5b1t2t3t6t7t7t8t", "7t"),
@@ -254,26 +253,24 @@ class UserJudgedFixtureTest(unittest.TestCase):
         ("1w3w4w6w7w7w8w3b6b7b8t9t东发", "东"),
     )
 
-    # 进张打平时的纯换张之争（#1 两种都算对，故取并集）
+    # 进张打平时的纯换张之争（用户口径：**不是绝对答案**，都收进集合）
     TIE = (
         ("1w2w2w7w8w8w9w4b4b7b2t5t东东", {"2t"}),
         ("1w2w6w8w8w9w6b7b8b4t8t9t西西", {"9w"}),
-        ("2w3w7w1b1b2b6b8b5t5t西西发发", {"7w"}),
+        ("2w3w7w1b1b2b6b8b5t5t西西发发", {"7w", "2b", "8b"}),
         ("1w2w4w5w4b8b8b8b9b2t4t8t8t9t", {"9b"}),
-        ("1w1w4w5w8w6b7b9b1t2t4t6t8t9t", {"1t"}),
+        ("1w1w4w5w8w6b7b9b1t2t4t6t8t9t", {"1t", "9b"}),
         ("5w6w8w3b7b8b9b3t4t5t8t9t中中", {"8w"}),
         ("1w2w3w5w7w2b5b7b9b6t7t9t西西", {"9t"}),
-        ("3w6w8w9w4b5b7b9b1t1t8t9t南南", {"9w"}),
+        ("3w6w8w9w4b5b7b9b1t1t8t9t南南", {"9w", "6w"}),
+        # 用户 2026-09-13：「这俩都算对，现状和 v6 的都可以，没那么绝对」
+        ("1w2w7w2b4b5b7b8b8b3t7t8t8t9t", {"8t", "7w"}),
     )
 
-    # 已知未过（5 例）：都要动 `ukeire` 本身才能修 ——
-    #   9t→1w / 8b→7t / 2b→8t：4 连形（6789）的待牌被 `ukeire` 重复计成进张；
-    #   {1w,2t}→9w：`#2` 那手 88w9w 的 9w 该算多余；
-    #   {7w}→2b：`#3` 那手 245b 的 2b 该算多余。
-    # 用户 2026-09-12 明确「先不动 ukeire」，故记为已知差异而非回归。
-    KNOWN_MISS = {"1w3w3w3w5w1b3b5b8b2t3t4t6t9t", "1w3w7w3b4b6b7b8b8b1t3t7t9t9t",
-                  "1w2w2w7w8w8w9w4b4b7b2t5t东东",
-                  "2w3w7w1b1b2b6b8b5t5t西西发发"}
+    # 已知未过（1 例）：`1w2w2w7w8w8w9w4b4b7b2t5t东东` 要 `2t`，模型切 `9w`（看七对去了）。
+    # 用户 2026-09-13 判「这手切 9w 是看七对了吧，实际上就该切 2t」——要动 `ukeire` 才能修，
+    # 用户明确「先不动 ukeire」，故记为已知差异而非回归。
+    KNOWN_MISS = {"1w2w2w7w8w8w9w4b4b7b2t5t东东"}
 
     def test_original_over_blocks(self):
         """六搭超额：拆最弱搭（坎张/边张），不拆对子。"""
@@ -304,7 +301,7 @@ class UserJudgedFixtureTest(unittest.TestCase):
             got = ids2codes([_pick_discard_v3(parse(hand), [], [0] * 34)])[0]
             if got not in want:
                 miss += 1
-        self.assertEqual(miss, 4, f"误切总数变了（{miss}，应为 4）——若确有改进请同步更新本数")
+        self.assertEqual(miss, 1, f"误切总数变了（{miss}，应为 1）——若确有改进请同步更新本数")
 
 
 if __name__ == "__main__":

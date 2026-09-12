@@ -1,7 +1,9 @@
 """smart —— 基于 eval_hand 的统一策略（P3a 弃牌 + P3b 副露/杠时机）。
 
-弃牌（P3a）：逐候选比较「弃后 13-张态」的向听（普通胡/七对取 min，自动含七对权衡），
-向听相同 → 听牌态比加权听牌张 + 爆头/任意胡，非听牌态用轻量结构分。
+弃牌（P3a）：min 向听（普通胡/七对取 min）→ 同向听的候选里比
+**主键** `进张 + 1.5×对子数(弃后) − 0.5×拆形代价(按 blocks.decompose 逐块计价)`，
+打平时再比 `良形受入 → 改良 → −重复 → 弃张优先级 → 靠张 → _struct_score`；
+听牌态比加权听牌张 + 爆头/任意胡。完整口径见 docs/STRATEGY.md §3。
 
 副露/杠（P3b，用户口径 2026-09-10，见 strategy/claim.py）：
 - 暗刻(手 3 张)+别人打第 4 张：**听牌圈(0 向听)→直接明杠**（杠后仍听才杠，博 ×2/杠上花）；
@@ -60,7 +62,7 @@ class SmartPolicy(Policy):
     hold_quad = True
     # 弃牌版别：v2=旧版门控进张（A/B 基线，对应“smart”）；v3=去门控存量化进张（smart3）
     efficiency = "v2"
-    # v3/v4 弃牌的「搭子形状层」开关（对碰/边张加成 + 5 搭收窄）。类级可覆盖以便消融 A/B，
+    # v3/v4 弃牌的「形状层」开关（对子权 + 拆形代价 + 形状破平项）。类级可覆盖以便消融 A/B，
     # 见 SmartV3NoShape；HZ_SHAPE_KEY=0 亦全局关闭（smart.SHAPE_KEY_ENABLED）。
     shape_key = True
 
@@ -102,8 +104,9 @@ class SmartPolicy(Policy):
 
 class SmartV3Policy(SmartPolicy):
     """迭代 v3（A/B 新版）：与 SmartPolicy 同副露/杠时机，但弃牌用 v3 ——
-    去门控、非听态同向听按“存量加权有效进张”排序、_struct 计入邻牌存量。
+    去门控；非听态同向听按「进张 + 对子权 − 拆形代价」排序，打平后比形状项与弃张优先级。
     E 追加：判胡点 EV 追番门（smart3 默认开，`HZ_NO_CHASE=1` 关闭，见 ev.py）。
+    完整排序链见 docs/STRATEGY.md §3。
     """
 
     name = "smart3"
@@ -198,7 +201,7 @@ class SmartV3NoBaotouChase(SmartV3Policy):
 
 
 class SmartV3NoShape(SmartV3Policy):
-    """smart3 但关闭**搭子形状层**（对碰/边张加成 + 5 搭收窄）——离线消融对照臂。
+    """smart3 但关闭**弃牌形状层**（对子权 + 拆形代价 + 形状破平项）——离线消融对照臂。
 
     等价于 `HZ_SHAPE_KEY=0`，但可**逐座位**启用（同一进程内同一桌四家分别开/关），
     故 bench/selfplay 能直接做「形状层 on vs off」的同桌对拍。sim/bench 用 `smart3ns`。
@@ -465,11 +468,11 @@ def _struct_score(ids, pub=None) -> int:
 #   字牌靠张恒 0（"发财只有自己"），多出的中张有邻牌靠着（`6788` 的多余 8 有 6/7/9），
 #   所以先切靠张少的。实测 29 例判定 24/29，且 10 例字牌翻切全对。
 SHAPE_KEY_ENABLED = os.environ.get("HZ_SHAPE_KEY") != "0"
-# 靠张损失权重（单位＝张）：切一张「墙上还有 N 张能靠」的牌，视同赔 N×本值 张进张
-CUT_CONN_W = 0.25
+# 拆形代价权重（单位＝张）：见 blocks.cut_loss（按拆分逐块计价）
+BLOCK_LOSS_W = 0.5
 # 对子权（单位＝张）：杭麻「碰了再杠」的收益。**必须留**——原始 H1/H2/H5 那类
 # 「六搭超额、拆最弱搭不拆对子」的局面只有它撑得住（靠张项会把`2t`判成"有靠张别切"）。
-PAIR_W = blocks.BONUS[blocks.PAIR]
+PAIR_W = blocks.PAIR_VALUE
 # 5 搭收窄开关。实测**默认关**：在 29 例靶上净亏 1，低向听时会把唯一的将拆掉
 # （听牌存量 10 → 6）。代码保留，`HZ_NARROW=1` 可开。
 NARROW_ENABLED = os.environ.get("HZ_NARROW") == "1"
@@ -490,13 +493,19 @@ def _shape_terms(after, melds=(), pub=None):
 
 
 def _primary_score(t, after, melds, pub, shape_on=None):
-    """主键：进张 + 对子权 − 靠张损失（同尺度，单位＝张）。"""
+    """主键：进张 + 对子权 − **拆形代价**（同尺度，单位＝张）。
+
+    ``blocks.cut_loss`` 按拆分逐块给「切这张的代价」：孤张比**打折后的**墙上靠张、
+    对子/搭子比**该块自己的完成张**、面子不可拆。这替掉了早期拍脑袋的
+    「0.25 × 对任何牌都算的靠张」——那条既没区分浮张与搭子（尺度错），
+    也看不见复合形（`889` 的 9 被当孤张）。
+    """
     on = SHAPE_KEY_ENABLED if shape_on is None else shape_on
     score = _eff_total(after, melds, pub)
     if on:
         hand = after + [t]
         score += PAIR_W * blocks.pair_count(after)      # 弃后还剩几对（拆对子要赔）
-        score -= CUT_CONN_W * blocks.cut_connectivity(t, hand, pub)
+        score -= BLOCK_LOSS_W * blocks.cut_loss(t, hand, pub)
     return score
 
 

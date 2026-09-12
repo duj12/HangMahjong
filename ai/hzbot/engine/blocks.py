@@ -41,21 +41,27 @@ FLOAT = "float"                   # 孤张
 # 故 789 会被读成 78+89（搭子读法）而不是 789+孤张 8；调到 13 可翻转为偏好成型面子。
 RANK = {FACE: 10.0, RYANMEN: 8.0, PAIR: 6.5, KANCHAN: 4.0, PENCHAN: 3.5, FLOAT: 0.0}
 
-# 打分用：单位＝「进张张数」，与 _eff_total 同尺度相加（见 ``best_bonus``）。
+# 对子权（单位＝「进张张数」）：杭麻「碰了再杠（杠 ×2 番）」的收益。
 #
-# **孤张在此恒为 0**（2026-09-12 修）：孤张价值是「留这张牌本身值多少」，而搭子那几项是
-# 「进张已另计，这里只补形状溢价」——两套语义混在一个和里会让**孤张压过搭子**：
-# 曾出现 坎张(0.0) < 中张孤张(1.0)、边张(-0.5) < 字牌孤张(0.2)、两面(0.5) < 8t(0.75)+东(0.2)，
-# 于是 AI 会「拆坎张/两面去留孤张字牌」，与「两面>对碰>边/坎>孤张」正好相反（实测 10 例靶 8 例错）。
-# 孤张的好坏（边 1/9 < 2/8 < 中张 3~7，字牌最低）改由次位键 `smart._struct_score` 承担。
-# 现在保证：任何搭子 ≥ 任何孤张。
+# 2026-09-13 起，**弃牌主键不再用这张表**——「这块值多少」改由 :func:`cut_loss`
+# 按**该块自己的完成张**算（那几个常数没有牌理依据，实测在 10 例字牌翻切上 0/10）。
+# 表本身保留：`best_bonus` 与 `test_blocks.BonusOrderingTest` 仍在用。
 BONUS = {FACE: 0.0, RYANMEN: 0.5, KANCHAN: 0.25, PENCHAN: 0.1, PAIR: 1.5}
+# 弃牌主键只取其中的对子权（碰/杠收益是「完成张」之外的额外价值，`cut_loss` 算不出来）
+PAIR_VALUE = BONUS[PAIR]
 
 # 收窄时「最好的那个对子」的额外权（雀头只有一个，其余对子才是可牺牲的对碰）
 PAIR_HEAD_BONUS = 3.0
 
 # 成型面子的贡献（远高于任何搭子 → 收窄永不会把面子列为最差搭）
 FACE_CONTRIB = 1e9
+
+# 「切这张的拆形代价」用（见 cut_loss）：浮张的靠张要**打折**——它离面子还差 2 步
+# （先成搭子、再成面子），而搭子的完成张只差 1 步；同尺度会让浮张显得比搭子更值钱、
+# 进而去拆搭子。实测 `3w6w8w9w4b5b7b9b1t1t8t9t南南`：不打折切 `6w`（拆 68w 坎张），
+# 打折后切 `9w`（用户判定）。
+FLOAT_LOSS_SCALE = 0.5
+FACE_LOSS = 30.0          # 拆面子的代价（远大于任何搭子）
 
 # 「真搭子」= 参与 5 搭计数的块；float 不算搭子（孤张随时可切，不吃槽位）。
 PROPER = frozenset((FACE, RYANMEN, KANCHAN, PENCHAN, PAIR))
@@ -135,6 +141,39 @@ def decompose(conc_ids) -> list[Block]:
 def rank_sum(blocks) -> float:
     """选读法用的目标函数值（调试/测试用）。"""
     return sum(RANK[b.kind] for b in blocks)
+
+
+def cut_loss(t: int, conc_ids, pub=None) -> float:
+    """切 ``t`` 的**拆形代价**——按拆分逐块计价（用户口径 2026-09-13）。
+
+    > 有了形状拆分搭子……就能更好去判断切某一张损的进张。
+
+    | 被切那张在块里的角色 | 代价 | 依据 |
+    |---|---|---|
+    | 孤张 | ``FLOAT_LOSS_SCALE ×`` 墙上靠张 | 浮张离面子还差 **2 步**（先成搭子再成面子），故打折 |
+    | 对子 | 该对的完成张（第 3/4 张，存量加权） | 碰/杠价值另由 `PAIR_VALUE` 在键里计 |
+    | 两面/坎张/边张 | **该块自己的完成张**（存量加权） | 差 **1 步** |
+    | 面子 | ``FACE_LOSS``（不可拆） | |
+
+    这是主键里唯一的形状项（``进张 + PAIR_VALUE×对子数 − BLOCK_LOSS_W×本值``）。
+    它替掉了早期「``0.25 ×`` 对**任何**牌都算的墙上靠张」——那条既没区分浮张与搭子（尺度错），
+    也看不见复合形（`889` 的 9 被当孤张、`6788` 的 88 被当独立对子）。
+    """
+    c = _counts33(conc_ids)
+    vis = list(pub) if pub else [0] * N_KINDS
+    for b in decompose(conc_ids):
+        if t not in b.tiles:
+            continue
+        if b.kind == FACE:
+            return FACE_LOSS
+        if b.kind == FLOAT:
+            return FLOAT_LOSS_SCALE * cut_connectivity(t, conc_ids, pub)
+        tot = 0.0
+        for w in _waits_of(b):
+            if 0 <= w < N_KINDS and suit_of(w) == suit_of(b.tiles[0]):
+                tot += max(0, 4 - vis[w] - c[w])
+        return tot
+    return 0.0
 
 
 # 打分**专用**读法目标：面子给巨大常数（永不拆面子），只用来取**搭子**部分的加成。

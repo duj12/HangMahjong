@@ -242,21 +242,19 @@ def _struct_name(digits: tuple[int, ...]) -> tuple[str, str]:
 
 
 def _is_grouped(digits: tuple[int, ...]) -> bool:
-    """这组牌是否**真的成组**（用户口径 2026-09-13）：
+    """这组牌是否真的**连成一串**（用户口径 2026-09-13）。
 
     > 4 张如果没啥相关的，根本不用放到一个组合里面吧……你是不是枚举了很多散乱的四张牌？
 
-    判据：**每张牌都必须有另一张牌在 ±2 之内**。散牌（如 `1478` 里的 1 和 4，
-    最近的同组牌都在 3 以外）不成组，不给牌形名——它们就是几张孤张。
-    保留的例：`4556`（中膨形）、`5556`（刻子+邻牌，6 挨着 5）、`34468`（8 距 6 为 2）、
-    `13579`（逐个相差 2）、`1245`（12 与 45 两段，各自连通）。
+    判据：去重排序后，**相邻两项的间隔都必须 ≤ 2**。于是 `4556/5556/34468/13579/1245`
+    成组，`1478`（间隔 3）、`159`（间隔 4）不成组。
+
+    ⚠️ **别退回「每张牌各自有邻牌在 ±2 内」**：那个判据会放过 `5599`——两对各自成团、
+    但彼此相隔 4，本不是"一个形"。它会污染 `shape.is_lone_tile`：`5599` 一进表，
+    H2 手 `…99b 55b…` 里的 `5b` 就被误判成"非孤张"→ 豁免靠张惩罚 → 去拆对子（实测打挂 H2）。
     """
-    s = sorted(digits)
-    for i, d in enumerate(s):
-        if any(abs(d - o) <= 2 for j, o in enumerate(s) if j != i):
-            continue
-        return False
-    return True
+    vals = sorted(set(digits))
+    return all(b - a <= 2 for a, b in zip(vals, vals[1:]))
 
 
 def _generate_all(max_size: int = 5) -> dict[tuple[int, ...], Shape]:
