@@ -310,6 +310,39 @@ class NewRoundLongPollTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(p._await_new_round, "settled 期（上一局终态）不能清标志")
 
 
+class PlanStartRaceTest(unittest.IsolatedAsyncioTestCase):
+    """`_decide` 的计时起点必须用**局部变量**，不能读共享的 `self._plan_start`。
+
+    同一桌可能有**并发**的 `_decide`：吃窗由 notify 任务与吃窗定时器两条路都能触发，
+    成功路径都会 `_book_meld_optimistic` → `_discard_after_meld` → `_decide`。
+    若 finally 里读共享字段，另一路已把它清成 None → `float - None` TypeError →
+    **整张桌静默死掉、服务端全程代打（"一直摸棋"）**。
+    实测 2026-09-12 房 a_7ddc43630682 的 b1 桌就是这么死的（17:33:32 起静默 5 分钟，
+    会话结束体检时才打出 `TypeError: unsupported operand type(s) for -: 'float' and 'NoneType'`）。
+    """
+
+    async def test_plan_start_cleared_by_other_path_is_harmless(self):
+        p = mk_player(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w",
+                       "9w", "1b", "2b", "3b", "东"])
+        p.seat, p.round_no = 0, 1
+        t = _Turn(list(p.hand), "东", False, [])
+        task = asyncio.create_task(p._decide(t))
+        await asyncio.sleep(0.01)          # 让它走到决策/提交之间
+        p._plan_start = None               # ← 模拟"另一路并发 _decide 已把它清空"
+        r = (await asyncio.gather(task, return_exceptions=True))[0]
+        self.assertFalse(isinstance(r, BaseException), f"不该抛：{r!r}")
+
+    async def test_two_concurrent_decides_both_survive(self):
+        p = mk_player(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w",
+                       "9w", "1b", "2b", "3b", "东"])
+        p.seat, p.round_no = 0, 1
+        rs = await asyncio.gather(
+            p._decide(_Turn(list(p.hand), "东", False, [])),
+            p._decide(_Turn(list(p.hand), "东", False, [])),
+            return_exceptions=True)
+        self.assertTrue(all(not isinstance(r, BaseException) for r in rs), rs)
+
+
 class SuperviseTablesTest(unittest.IsolatedAsyncioTestCase):
     """`net/supervise.supervise_tables`：异常桌必须**立即重连**，不是等其余桌跑完。
 

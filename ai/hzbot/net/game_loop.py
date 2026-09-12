@@ -1083,10 +1083,13 @@ class GamePlayer:
         # 出牌决策(可能含 mortal 咨询等阻塞同步逻辑)放线程执行：本桌等待不冻结主循环/其它桌。
         # 探针计时（_plan_start/_plan_ms 此前从未写入，是死字段——这里真正打点）：
         self._plan_start = time.monotonic()
-        try:
+        _t0 = self._plan_start          # ★ 起点必须存局部变量：同一桌可能有**并发**的 _decide
+        try:                            #   （吃窗由 notify 任务与吃窗定时器两条路都能触发，成功后
             action = await asyncio.to_thread(self._plan_action, turn, _force_discard)
-        finally:
-            self._plan_ms = (time.monotonic() - self._plan_start) * 1000.0
+        finally:                        #   都会经 _discard_after_meld 再进 _decide）。若在 finally 里
+            # 读共享的 self._plan_start，另一路已把它清成 None → `float - None` TypeError
+            # → 整张桌静默死掉、服务端全程代打（实测 2026-09-12 房 a_7ddc43630682 b1 桌）。
+            self._plan_ms = (time.monotonic() - _t0) * 1000.0
             self._plan_start = None
         if action is None:
             return
