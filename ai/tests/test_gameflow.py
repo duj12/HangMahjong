@@ -310,6 +310,62 @@ class NewRoundLongPollTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(p._await_new_round, "settled 期（上一局终态）不能清标志")
 
 
+class SuperviseTablesTest(unittest.IsolatedAsyncioTestCase):
+    """`net/supervise.supervise_tables`：异常桌必须**立即重连**，不是等其余桌跑完。
+
+    背景：旧写法 `gather(..., return_exceptions=True)` 要等**所有**桌结束才体检异常 ——
+    中途死掉的那桌在本会话余下时间里完全静默，服务端只能每手 timeout 代打（"一直摸棋"）。
+    实测 2026-09-12 房 a_7ddc43630682 的 b1 桌静默了 5 分钟。三个在线模式现已共用本模块。
+    """
+
+    async def test_dead_table_respawned_immediately(self):
+        from hzbot.net.supervise import supervise_tables
+        order = []
+        state = {"b": 0}
+
+        async def _slow_a():
+            await asyncio.sleep(0.5)              # 慢桌：0.5s 后才结束
+            order.append("a")
+
+        async def _flaky_b():
+            state["b"] += 1
+            if state["b"] == 1:
+                raise RuntimeError("boom")        # 第一次就死
+            await asyncio.sleep(0.02)
+            order.append("b-retry")
+
+        def _spawn(gid):
+            pl = SimpleNamespace(_last_seen=time.monotonic())
+            fn = _slow_a if gid == "a" else _flaky_b
+            return asyncio.create_task(fn()), pl
+
+        fails: dict[str, int] = {}
+        done = await supervise_tables(_spawn, ["a", "b"], role="测", fails=fails,
+                                      poll_secs=0.05, heartbeat=99)
+        # b 重连后【先于】慢桌 a 完成 → 证明没等 a
+        self.assertEqual(order[0], "b-retry", order)
+        self.assertEqual(state["b"], 2)
+        self.assertEqual(fails, {"b": 1})
+        self.assertEqual(done, {"a", "b"})
+
+    async def test_gives_up_after_max_fails(self):
+        from hzbot.net.supervise import supervise_tables
+        n = {"c": 0}
+
+        async def _always_dies():
+            n["c"] += 1
+            raise RuntimeError("always")
+
+        def _spawn(gid):
+            return asyncio.create_task(_always_dies()), SimpleNamespace(_last_seen=time.monotonic())
+
+        fails: dict[str, int] = {}
+        done = await supervise_tables(_spawn, ["c"], role="测", fails=fails,
+                                      max_fails=3, poll_secs=0.02, heartbeat=99)
+        self.assertEqual(n["c"], 3)               # 重试到上限就停
+        self.assertIn("c", done)
+
+
 class SubmitNeverRaisesTest(unittest.IsolatedAsyncioTestCase):
     """`_submit` 对**任何**错误都必须返回 False，绝不抛。
 

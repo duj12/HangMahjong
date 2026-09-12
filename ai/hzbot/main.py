@@ -89,16 +89,15 @@ class TestRoomLoop(TournamentBot):
             self._done_games.add(gid)
 
         from hzbot.net.game_loop import GamePlayer
+        from hzbot.net.supervise import supervise_tables
 
-        async def _one(gid):
-            try:
-                # 每桌独立 policy 实例：决策(可能含 mortal 咨询)可在线程并发，互不共享状态
-                pol = type(self.policy)()
-                await GamePlayer(self.client, gid, pol, self.cfg).run()
-            except Exception as e:  # noqa: BLE001 —— 单桌异常不拖垮其它桌
-                log.error("[%s] %s 异常退出: %r", self.cfg.role, gid, e)
+        def _spawn(gid):
+            # 每桌独立 policy 实例：决策(可能含 mortal 咨询)可在线程并发，互不共享状态
+            pl = GamePlayer(self.client, gid, type(self.policy)(), self.cfg)
+            return asyncio.create_task(pl.run()), pl
 
-        await asyncio.gather(*(_one(g) for g in new))
+        # 逐桌监督（与锦标赛/自由对战共用一份）：异常立即重连 + 心跳兜底，不再只是 try/except 吞掉
+        await supervise_tables(_spawn, new, role=self.cfg.role, fails=self._fails)
 
     async def run(self):
         if not self.stop_after_rounds:

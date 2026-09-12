@@ -11,6 +11,7 @@ import logging
 
 from hzbot.config import KNOWN_GUIDE_VERSION, PlayerConfig
 from hzbot.net.game_loop import GamePlayer
+from hzbot.net.supervise import supervise_tables
 from hzbot.strategy.base import Policy
 
 log = logging.getLogger("hzbot.lifecycle")
@@ -28,6 +29,7 @@ class TournamentBot:
         self.client = client
         self.policy = policy
         self._done_games: set[str] = set()
+        self._fails: dict[str, int] = {}   # 单桌异常重试计数（supervise_tables 用）
 
     async def run(self):
         await self._check_guide_version()
@@ -125,8 +127,16 @@ class TournamentBot:
             if not new:
                 return
             log.info("[%s] 活跃场: %s", self.cfg.role, new)
-            players = [GamePlayer(self.client, gid, self.policy, self.cfg) for gid in new]
-            await asyncio.gather(*(p.run() for p in players))
+
+            def _spawn(gid):
+                # **每桌独立 policy 实例**：SmartV3Policy 带每桌状态（_forced_discard 等），
+                # 10 桌共用一份会被别的桌串改（测试房早就是每桌新建，这里原来没有）。
+                pl = GamePlayer(self.client, gid, type(self.policy)(), self.cfg)
+                return asyncio.create_task(pl.run()), pl
+
+            done = await supervise_tables(_spawn, new, role=self.cfg.role, fails=self._fails)
             for gid in new:
                 self._done_games.add(gid)
+            if done:
+                log.debug("[%s] 正常结束 %d 张", self.cfg.role, len(done))
             await asyncio.sleep(0.3)  # 给结算/加赛新场留一拍
