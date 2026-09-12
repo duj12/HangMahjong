@@ -17,14 +17,17 @@ log = logging.getLogger("hzbot.http")
 # 每令牌请求上限（指南 §2.3：state 轮询与 action 同桶、跨对局聚合；notify SSE 不占额度）。
 # 实测顶到文档上限 16/s 会打出 409~1216 次 429/轮（每次退避 sleep 1s），反而拖慢摄入；
 # 收到 10/s 时 429 只有 47~111。故默认 10——速率不是并发那条约束，别顶满。
-TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "12"))
+# 令牌桶速率。**门户 §2.3 配额表**（权威）：state 轮询 16 次/秒、每用户并发挂起轮询 ≤32、
+# 自动匹配 10 次/分。曾经这里写 10、"并发上限 ~8"——那是**旧架构下的经验推断**，不是门户规定；
+# 按门户我们可以用满 16/s（留一点余量取 15），且 10 条长轮询远在 32 并发之内。
+TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "15"))
 # 2026-09-12 M10 专项：并发 6→10（10 桌各挂一条长轮询，6 个槽位意味着永远有 4 桌在排队）。
 # 速率同步 10→12：10 桌 × ~1 轮询/s 恰好占满 10/s，零余量；不提则测试结果会被令牌桶掩盖。
 TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
 # 并发在飞上限：服务端掐的是"并发在飞请求"，实测 >~8 即 429（顶到 10 会打出一千多次 429，
 # 每次退避 sleep 1s，反而把摄入拖慢）。默认 6——配合下方 SSE 驱动摄入（不再常挂长轮询）时
 # 根本用不满；HZ_MAX_CONC 可调。
-MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "10"))
+MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "10"))   # 门户 §2.3：并发挂起轮询 ≤32
 # 动作 POST 为并发槽位最多等多久（秒）。见 request() 里的说明：绝不为槽位久等。
 ACT_CONC_WAIT = float(os.environ.get("HZ_ACT_CONC_WAIT", "0.15"))
 # 动作 POST 吃到 429 后的退避（秒）。服务端给的建议退避是 1s，但碰/吃窗口只有 1s
