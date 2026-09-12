@@ -608,6 +608,51 @@ class HuProbeTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("hu-probe" in m for m in recs), recs)
 
 
+class FinalRoundDrainTest(unittest.IsolatedAsyncioTestCase):
+    """终局批次里的 `round_ended` 必须被兜住（2026-09-12）。
+
+    主循环的终局判定（`res["finished"]`）发生在 `_apply_events` **之前**，一满足就 `return`
+    → 最后一批 events 里的 `round_ended` 永远进不来。后果实测：一次 10 桌会话 **13 次 hu
+    提交只对账到 11** —— 差的 2 次正是各桌末轮；`stats['hu']` 同样漏记末局的胡。
+    """
+
+    class _Ok:
+        async def post(self, path, body):
+            return {"ok": True}
+
+        async def get(self, path, **kw):
+            raise AssertionError
+
+    def _mk(self, hand):
+        from hzbot.net.game_loop import GamePlayer
+        cfg = SimpleNamespace(role="测", rules={"config": {"M": 2}})
+        p = GamePlayer(FinalRoundDrainTest._Ok(), "g1", HzPolicy(), cfg)
+        p.seat, p.round_no = 0, 8
+        p.hand = list(hand)
+        p.last_drawn = hand[-1]
+        return p
+
+    _WIN = ["1w", "1w", "1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "9w", "9w"]
+
+    async def test_final_round_ended_is_drained(self):
+        p = self._mk(self._WIN + ["1w"])
+        await p._submit({"action": "hu", "tile": "1w"})
+        self.assertIsNotNone(p._hu_probe)
+        # 终局批次：round_ended（我是胡家）夹在 events 里，终局判定却先 return 了
+        p._drain_final_round([
+            {"type": "tile_drawn", "seat": 0, "tile": "1w"},
+            {"type": "round_ended", "seat": 0, "data": {"draw": False, "fan": 4, "round_no": 8}},
+        ])
+        self.assertIsNone(p._hu_probe)                       # 探针已对账，不再悬着
+        self.assertEqual(p.policy.stats["hu"], 1)            # 末局的胡也记上了（旧版会漏）
+
+    async def test_drain_ignores_non_round_ended_events(self):
+        # 兜底只补 round_ended，不碰手牌/决策（局已终）
+        p = self._mk(self._WIN + ["1w"])
+        p._drain_final_round([{"type": "tile_drawn", "seat": 0, "tile": "1w"}])
+        self.assertEqual(p.hand, self._WIN + ["1w"])         # 手牌没被动
+
+
 class SseDefaultTest(unittest.TestCase):
     """SSE 摄入默认开（2026-09-12）。
 

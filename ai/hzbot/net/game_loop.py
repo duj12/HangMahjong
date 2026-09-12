@@ -461,6 +461,7 @@ class GamePlayer:
                     self.end_scores = snap.get("scores")
                     net = self.end_scores[self.seat] if (self.end_scores
                                                          and 0 <= self.seat < len(self.end_scores)) else None
+                    self._drain_final_round(res.get("events") or [])   # 补末轮的 round_ended
                     log.info("[%s] %s 终局 seat=%d 我净=%s 积分=%s",
                              self.cfg.role, self.gid, self.seat, net, self.end_scores)
                     self.policy.on_game_end(self.gid, {"scores": self.end_scores,
@@ -654,36 +655,7 @@ class GamePlayer:
                     raise GameOverSignal()
                 continue
             if etype == "round_ended":
-                data = ev.get("data") or {}
-                # 一桌多局：本局结束 → 清本地记账并标记“下一快照重建 trace”
-                self._reset_kyoku = True
-                self._await_new_round = True   # 局间改挂长轮询（等发牌唤醒），见 __init__ 说明
-                self._tr = []
-                self._tr_ok = False
-                self.hand = []
-                self.melds = []
-                self.catch_discarder = -1
-                self._claimed.clear()
-                self._pub.clear()
-                self.last_drawn = None
-                self._close_window()      # 局间（v31 settled 5s）窗口全关
-                self._want_chi = None
-                self._booked.clear()
-                # 胡家 = **事件自身的 seat**（round_ended 的 data 只有 dealer/detail/draw/
-                # fan/round_no/scores，没有 winner 字段——曾按 data["winner"] 判，恒 None
-                # 导致 stats['hu'] 永远是 0）。draw=True 时 seat 不是胡家，故仍以 draw 为门。
-                winner = ev.get("seat", -1)
-                self._hu_reconcile(data, ev)      # hu 探针对账（要在清 hand/melds 之前调用）
-                if data.get("draw") is False and winner == self.seat:
-                    det = [str(x) for x in (data.get("detail") or [])]
-                    st = self.policy.stats
-                    st["hu"] += 1
-                    if any("七对" in x for x in det):
-                        st["seven"] += 1
-                    if any("爆头" in x for x in det):
-                        st["baotou"] += 1
-                    log.info("[%s] %s 我胡 fan=%s detail=%s", self.cfg.role, self.gid,
-                             data.get("fan"), det)
+                self._on_round_ended(ev)
             elif etype == "tile_drawn":
                 if seat == self.seat and tile:
                     # 本地算爆头听（摸前）：不依赖服务端 god.baotou（真服偶发没置 True → 摸真牌被追爆头误拒）
@@ -1285,6 +1257,56 @@ class GamePlayer:
                     self.gid, self.round_no, (resp or {}).get("ok"),
                     " ".join(self._hu_probe["hand"]), self._hu_probe["melds"] or "-",
                     self.last_drawn, self._hu_probe["local_win"])
+
+    def _on_round_ended(self, ev):
+        """本局结束的统一处理（记账 + hu 探针对账）。
+
+        **必须在 `_apply_events` 之外也能调**：主循环的终局判定（`res["finished"]`）发生在
+        `_apply_events` **之前**，一满足就 `return` → 最后那一批 events 里的 `round_ended`
+        永远进不来。后果实测：一次 10 桌会话 13 次 hu 提交只对账到 11 —— **差的 2 次正是
+        各桌的末轮**；`stats['hu']` 同样会漏记末局的胡。故终局路径也显式兜这一条。
+        """
+        data = ev.get("data") or {}
+        # 一桌多局：本局结束 → 清本地记账并标记“下一快照重建 trace”
+        self._reset_kyoku = True
+        self._await_new_round = True   # 局间改挂长轮询（等发牌唤醒），见 __init__ 说明
+        self._tr = []
+        self._tr_ok = False
+        self.hand = []
+        self.melds = []
+        self.catch_discarder = -1
+        self._claimed.clear()
+        self._pub.clear()
+        self.last_drawn = None
+        self._close_window()      # 局间（v31 settled 5s）窗口全关
+        self._want_chi = None
+        self._booked.clear()
+        # 胡家 = **事件自身的 seat**（round_ended 的 data 只有 dealer/detail/draw/
+        # fan/round_no/scores，没有 winner 字段——曾按 data["winner"] 判，恒 None
+        # 导致 stats['hu'] 永远是 0）。draw=True 时 seat 不是胡家，故仍以 draw 为门。
+        winner = ev.get("seat", -1)
+        # hu 探针对账：读的是**提交那一刻记下的快照**（_record_hu_probe），
+        # 与上面已清空的 self.hand 无关，所以放在清理之后也安全。
+        self._hu_reconcile(data, ev)
+        if data.get("draw") is False and winner == self.seat:
+            det = [str(x) for x in (data.get("detail") or [])]
+            st = self.policy.stats
+            st["hu"] += 1
+            if any("七对" in x for x in det):
+                st["seven"] += 1
+            if any("爆头" in x for x in det):
+                st["baotou"] += 1
+            log.info("[%s] %s 我胡 fan=%s detail=%s", self.cfg.role, self.gid,
+                     data.get("fan"), det)
+
+    def _drain_final_round(self, evs):
+        """终局收尾：本批 events 里可能带着**最后一轮的 round_ended**（见 `_on_round_ended`），
+        终局判定却抢在 `_apply_events` 之前 return 了。只补 round_ended 这一件事 ——
+        局已终，不再做任何本地手牌/决策处理。
+        """
+        for ev in evs or []:
+            if ev.get("type") == "round_ended":
+                self._on_round_ended(ev)
 
     def _hu_reconcile(self, data, ev):
         """本局 round_ended → 与最近一次 hu 提交对账：服务端到底认不认这一胡。
