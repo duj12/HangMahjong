@@ -310,6 +310,48 @@ class NewRoundLongPollTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(p._await_new_round, "settled 期（上一局终态）不能清标志")
 
 
+class SubmitNeverRaisesTest(unittest.IsolatedAsyncioTestCase):
+    """`_submit` 对**任何**错误都必须返回 False，绝不抛。
+
+    抛出去会穿过 `main_free` 的任务 → 整张桌静默死掉 → 服务端全程代打（"一直摸棋"）。
+    实测 2026-09-12 房 a_7ddc43630682 的 b1 桌：17:33:32 最后一次成功弃牌后彻底静默，
+    连 HTTP 请求都没有了，服务端替它摸切了整整 5 分钟才被（会话结束时）发现。
+    """
+
+    class _Boom:
+        def __init__(self, exc):
+            self.exc = exc
+
+        async def post(self, path, body):
+            raise self.exc
+
+        async def get(self, path, **kw):
+            raise AssertionError("不应触发快照拉取")
+
+    def _mk(self, exc):
+        from hzbot.net.game_loop import GamePlayer
+        cfg = SimpleNamespace(role="测", rules={"config": {"M": 2}})
+        p = GamePlayer(SubmitNeverRaisesTest._Boom(exc), "g1", HzPolicy(), cfg)
+        p.seat, p.round_no = 0, 1
+        p.hand = ["1w"] * 13
+        return p
+
+    async def test_server_error_returns_false(self):
+        from hzbot.net.http import ApiError
+        p = self._mk(ApiError(500, {"error": "INTERNAL"}))
+        self.assertFalse(await p._submit({"action": "discard", "tile": "1w"}))
+
+    async def test_bad_gateway_returns_false(self):
+        from hzbot.net.http import ApiError
+        p = self._mk(ApiError(502, {"error": "BAD_GATEWAY"}))
+        self.assertFalse(await p._submit({"action": "discard", "tile": "1w"}))
+
+    async def test_unexpected_exception_returns_false(self):
+        # 非 ApiError（如载荷解析炸了）也不能抛
+        p = self._mk(RuntimeError("boom"))
+        self.assertFalse(await p._submit({"action": "discard", "tile": "1w"}))
+
+
 class SseDefaultTest(unittest.TestCase):
     """SSE 摄入默认开（2026-09-12）。
 

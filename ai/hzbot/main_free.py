@@ -18,6 +18,7 @@ import argparse
 import asyncio
 import logging
 import sys
+import time
 
 from hzbot.config import PlayerConfig, load_tokens
 from hzbot.net.http import ApiError, Client
@@ -68,20 +69,47 @@ async def _free_session(cfg: PlayerConfig, policy: Policy):
                 # → 整轮 10 桌随 gather 一起死（实测会话只挂一桌 Server disconnected，9 桌陪葬，
                 # 且服务端随后不可达，18 轮全部空转烧完）。
                 # 失败桌**不记入 done** → 下一轮循环发现它仍在 my_games 里 → 自动重连重跑。
-                results = await asyncio.gather(*(p.run() for p in players),
-                                               return_exceptions=True)
-                for gid, r in zip(new, results):
-                    if isinstance(r, BaseException):
+                # ---- 逐桌监督：**某桌一结束就立刻处理**，不等其余桌 ----
+                # 旧写法 `gather(..., return_exceptions=True)` 要等 10 桌全跑完才体检异常，
+                # 于是中途死掉的那桌在本会话余下的几分钟里完全静默、服务端全程代打（"一直摸切"）——
+                # 实测 2026-09-12 房 a_7ddc43630682 的 b1 桌 17:33:32 静默死掉、5 分钟无人发现。
+                live: dict[asyncio.Task, tuple] = {}
+
+                def _spawn(gid: str):
+                    pl = GamePlayer(client, gid, _fresh(policy), cfg)
+                    tk = asyncio.create_task(pl.run())
+                    live[tk] = (gid, pl)
+                    return tk
+
+                for g in new:
+                    _spawn(g)
+                pending = set(live)
+                while pending:
+                    fin, pending = await asyncio.wait(
+                        pending, timeout=15.0, return_when=asyncio.FIRST_COMPLETED)
+                    for tk in fin:
+                        gid, _pl = live.pop(tk)
+                        exc = tk.exception()
+                        if exc is None:
+                            done.add(gid)                     # 正常打完（终局返回）
+                            continue
                         fails[gid] = fails.get(gid, 0) + 1
                         if fails[gid] >= 5:
-                            done.add(gid)        # 重试 5 次仍失败 → 放弃本桌，别空转
+                            done.add(gid)                     # 重试 5 次仍失败 → 放弃本桌
                             log.error("[%s] %s 连续 %d 次异常，放弃本桌: %r",
-                                      cfg.role, gid, fails[gid], r)
+                                      cfg.role, gid, fails[gid], exc)
                         else:
-                            log.error("[%s] %s 单桌异常退出（其余桌继续，稍后自动重连): %r",
-                                      cfg.role, gid, r)
-                    else:
-                        done.add(gid)
+                            log.error("[%s] %s 单桌异常退出 → **立即重连**（第 %d 次）: %r",
+                                      cfg.role, gid, fails[gid], exc)
+                            pending.add(_spawn(gid))
+                    # 心跳：还没结束的桌，超过 60s 没有任何"主循环转圈" → 告警（活着的僵死兜底）
+                    for tk in list(pending):
+                        gid, pl = live[tk]
+                        gap = time.monotonic() - getattr(pl, "_last_seen", 0)
+                        if gap > 60.0:
+                            log.warning("[%s] %s 心跳告警：%.0fs 无动作（任务未结束=%s）",
+                                        cfg.role, gid, gap, not tk.done())
+                            pl._last_seen = time.monotonic()   # 重置，避免每 15s 刷屏
             else:
                 idle += 1
                 if idle % 15 == 0:

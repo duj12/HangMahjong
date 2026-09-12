@@ -141,6 +141,7 @@ class GamePlayer:
         # （退回长轮询，作对照臂）。
         self._sse_ingest = os.environ.get("HZ_SSE_INGEST", "1") != "0"
         self._short_back = 0.0            # 短拉失败后的指数退避游标（见主循环）
+        self._last_seen = time.monotonic()   # 最近一次活着/心跳的时刻（main_free 心跳监控用）
         # 局间（round_ended → 新局首快照）改挂【长轮询】：门户 §2.1 明说"发牌那一刻
         # **挂起中的轮询**被唤醒并收到新局全量快照"——而 notify 的推帧清单是
         # 出牌/摸牌/吃/碰/杠/胡/流局/超时，**不含"发牌"**。改 SSE 后若继续等 notify，
@@ -334,6 +335,7 @@ class GamePlayer:
         prefetch: asyncio.Task | None = None   # 已发出、待消费的长轮询（流水线重武装，见下）
         try:
             while True:
+                self._last_seen = time.monotonic()   # 心跳：主循环每转一圈就算"活着"
                 if closed_at is not None:
                     closed_ms = (time.monotonic() - closed_at) * 1000.0
                     if closed_ms > 1200:
@@ -1222,5 +1224,14 @@ class GamePlayer:
                 log.warning("[%s] %s 动作 %s → %s（视为未提交）", self.cfg.role, self.gid, action,
                             "网络中断" if e.status == 0 else "429 退避耗尽")
                 return False
-            log.error("[%s] %s 提交 %s 失败: %s", self.cfg.role, self.gid, action, e)
-            raise
+            # 其余错误（5xx / 载荷异常…）**一律不抛**：上面的注释写着"绝不 raise"，但旧代码
+            # 在这里 raise 了 —— 抛出会穿过 main_free 的 gather 干掉整张桌（实测 2026-09-12
+            # 房 a_7ddc43630682 的 b1 桌就这样静默死掉 5 分钟，服务端全程代打 = 一直摸切）。
+            # 当作"没提交上"返回 False，由上层重同步/重试兜底。
+            log.error("[%s] %s 提交 %s 失败（视为未提交，不抛）: %s",
+                      self.cfg.role, self.gid, action, e)
+            return False
+        except Exception as e:  # noqa: BLE001 同上：任何异常都不能打死整张桌
+            log.error("[%s] %s 提交 %s 异常（视为未提交，不抛）: %r",
+                      self.cfg.role, self.gid, action, e)
+            return False
