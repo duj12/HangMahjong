@@ -23,6 +23,8 @@ TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
 # 每次退避 sleep 1s，反而把摄入拖慢）。默认 6——配合下方 SSE 驱动摄入（不再常挂长轮询）时
 # 根本用不满；HZ_MAX_CONC 可调。
 MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "6"))
+# 动作 POST 为并发槽位最多等多久（秒）。见 request() 里的说明：绝不为槽位久等。
+ACT_CONC_WAIT = float(os.environ.get("HZ_ACT_CONC_WAIT", "0.15"))
 
 
 class ApiError(Exception):
@@ -118,10 +120,7 @@ class Client:
         for attempt in range(self.max_429_retries + 1):
             self._tick_request(method, path)
             try:
-                async with self._conc:      # 并发在飞 ≤MAX_CONC（服务端 >~8 即 429 的根治）
-                    r = await self._client.request(
-                        method, str(url), json=body if body is not None else None, timeout=timeout
-                    )
+                r = await self._send(method, url, body, timeout, urgent)
             except httpx.HTTPError as e:
                 raise ApiError(0, {"error": "NETWORK", "message": str(e)}) from e
             if r.status_code == 429:
@@ -139,6 +138,34 @@ class Client:
                 raise ApiError(r.status_code, payload)
             return payload
         raise ApiError(429, {"error": "RATE_LIMITED", "message": "exhausted retries"})
+
+    async def _send(self, method: str, url, body, timeout, urgent: bool):
+        """发请求；并发在飞 ≤MAX_CONC（服务端 >~8 即 429 的根治）。
+
+        **动作 POST 绝不为了并发槽位久等**（2026-09-12，M10 碰窗专项）：10 桌各挂一条长轮询
+        （一挂几秒）会把 MAX_CONC 槽位长期占满，动作若老实排队就等于排到碰/吃窗口外——
+        实测 claim 的 POST 被拖到 587 / 1202 / 2336ms（正常只要 ~120ms）。故 urgent 只等
+        ``ACT_CONC_WAIT``（默认 0.15s），拿不到就**超发一个**：短暂 MAX_CONC+1 在飞，
+        远好过丢窗（429 有退避兜底，且窗口丢了不可追）。
+        """
+        if not urgent:
+            async with self._conc:
+                return await self._client.request(
+                    method, str(url), json=body if body is not None else None, timeout=timeout
+                )
+        acquired = False
+        try:
+            await asyncio.wait_for(self._conc.acquire(), timeout=ACT_CONC_WAIT)
+            acquired = True
+        except asyncio.TimeoutError:
+            pass                                  # 槽位被长轮询占满 → 超发，不排队
+        try:
+            return await self._client.request(
+                method, str(url), json=body if body is not None else None, timeout=timeout
+            )
+        finally:
+            if acquired:
+                self._conc.release()
 
     async def get(self, path: str, *, timeout: float | None = None):
         return await self.request("GET", path, timeout=timeout)

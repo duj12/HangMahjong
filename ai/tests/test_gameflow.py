@@ -268,6 +268,60 @@ class TurnVisibleTest(unittest.TestCase):
                          CODE2ID["5t"])
 
 
+class ProbeLogTest(unittest.TestCase):
+    """亚秒探针必须**真的能落盘**。
+
+    踩过的坑（2026-09-12）：`log.info("[probe] %s %s(ms) n=%d ...")` 少写了一个 `%s`，
+    结果 `key` 落进 `%d` → `TypeError: %d format: a real number is required, not str`。
+    该异常发生在 logging 的 `emit()` 里、**被 logging 自己吞掉**（只往 stderr 打一段
+    "Logging error" traceback），所以既不会打死对局、也**不会报错到调用方** —— 表现只是
+    "探针一整轮没有数据"。故这里绕开 emit，直接对捕获到的 record 调 `getMessage()`
+    （参数不匹配就会在这里抛），并且断言能被正常格式化。
+    """
+
+    def _capture(self, ms_list, key):
+        import logging
+
+        class Cap(logging.Handler):
+            def __init__(self):
+                super().__init__()
+                self.records = []
+
+            def emit(self, record):
+                self.records.append(record)
+
+        cap = Cap()
+        lg = logging.getLogger("hzbot.game")
+        old_level = lg.level
+        lg.addHandler(cap)
+        lg.setLevel(logging.INFO)
+        try:
+            p = mk_player(["1w"])
+            p._probe_poll_gap = []
+            p._probe_apply = []
+            for v in ms_list:
+                p._probe_add(key, float(v))
+        finally:
+            lg.removeHandler(cap)
+            lg.setLevel(old_level)
+        return cap.records
+
+    def test_probe_emits_and_args_match(self):
+        recs = self._capture(range(200), "poll_gap")
+        self.assertEqual(len(recs), 1)                     # 200 次采样 → 一行
+        msg = recs[0].getMessage()                         # ← 参数不匹配会在这里抛 TypeError
+        self.assertIn("[probe]", msg)
+        self.assertIn("poll_gap(ms)", msg)
+        self.assertIn("n=200", msg)
+        self.assertIn("p50=", msg)
+        self.assertIn("max=199", msg)
+
+    def test_apply_key_also_emits(self):
+        recs = self._capture(range(200), "apply")
+        self.assertEqual(len(recs), 1)
+        self.assertIn("apply(ms)", recs[0].getMessage())
+
+
 class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_peng_claim_then_discard(self):
         # 暗牌里有 1w 对 + 其它；他人打出 1w → 我们 claim peng

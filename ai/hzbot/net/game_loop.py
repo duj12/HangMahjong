@@ -165,7 +165,7 @@ class GamePlayer:
             def q(p):
                 return s[min(int(len(s) * p), len(s) - 1)]
 
-            log.info("[probe] %s %s(ms) n=%d p50=%.0f p90=%.0f p99=%.0f max=%.0f",
+            log.info("[probe] %s %s %s(ms) n=%d p50=%.0f p90=%.0f p99=%.0f max=%.0f",
                      self.cfg.role, self.gid, key, len(s), q(.5), q(.9), q(.99), s[-1])
             buf.clear()
 
