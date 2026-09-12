@@ -58,6 +58,52 @@ def _mk_client(conc: int, delay=0.05):
     return c
 
 
+class _Stub429:
+    """前 n 次返回 429（带 retry-after: 1），之后 200。"""
+
+    def __init__(self, n=2):
+        self.left, self.n = n, n
+        self.base_url = _BaseURL()
+
+    async def request(self, method, url, json=None, timeout=None):
+        if self.left > 0:
+            self.left -= 1
+            r = _Resp()
+            r.status_code = 429
+            r.headers = {"retry-after": "1"}
+            return r
+        return _Resp()
+
+
+class Backoff429Test(unittest.IsolatedAsyncioTestCase):
+    """429 后的退避必须**按 urgent 分开**（2026-09-12）。
+
+    服务端建议退避 `Retry-After: 1s`，但碰/吃窗口只有 1s —— 动作老实退 1s 等于判死刑
+    （实测 M10 下 429 达 ~9/分钟，每次让那一桌瞎掉 1 秒）。故动作改 0.1s 快退避；
+    长轮询不卡窗口，保持长退避（猛重试只会打出更多 429）。
+    """
+
+    async def test_action_backoff_is_short(self):
+        c = _mk_client(conc=2)
+        c.max_429_retries = 2
+        c._client = _Stub429(2)          # 前两次 429
+        t0 = time.monotonic()
+        r = await c.request("POST", "/x", body={}, urgent=True)
+        dt = time.monotonic() - t0
+        self.assertEqual(r, {"ok": True})
+        self.assertLess(dt, 1.0, f"动作 429 退避太长：{dt:.2f}s（应≈0.2s，非 2s）")
+        self.assertEqual(c._n_429, 2)
+
+    async def test_poll_backoff_stays_long(self):
+        c = _mk_client(conc=2)
+        c.max_429_retries = 1
+        c._client = _Stub429(1)
+        t0 = time.monotonic()
+        await c.request("GET", "/x", timeout=45)
+        dt = time.monotonic() - t0
+        self.assertGreater(dt, 0.9, f"长轮询 429 退避被改短了：{dt:.2f}s（应≈1s）")
+
+
 class ConcGateTest(unittest.IsolatedAsyncioTestCase):
     async def test_urgent_action_does_not_wait_for_saturated_slots(self):
         # 槽位被占满（模拟 10 条长轮询抢 6 个槽）→ 动作仍要立刻发出去

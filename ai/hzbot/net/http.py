@@ -27,6 +27,9 @@ TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
 MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "10"))
 # 动作 POST 为并发槽位最多等多久（秒）。见 request() 里的说明：绝不为槽位久等。
 ACT_CONC_WAIT = float(os.environ.get("HZ_ACT_CONC_WAIT", "0.15"))
+# 动作 POST 吃到 429 后的退避（秒）。服务端给的建议退避是 1s，但碰/吃窗口只有 1s
+# —— 老实退 1s 等于判死刑（实测 M10 下 429 达 ~9/分钟，每次瞎 1 秒）。故动作改短退避。
+ACT_429_BACKOFF = float(os.environ.get("HZ_ACT_429_BACKOFF", "0.1"))
 
 
 class ApiError(Exception):
@@ -149,9 +152,19 @@ class Client:
             if r.status_code == 429:
                 self._n_429 += 1
                 retry_after = float(r.headers.get("retry-after", 1))
-                log.warning("429 RATE_LIMITED on %s %s (attempt %d); backoff %.1fs",
-                            method, path, attempt + 1, retry_after)
-                await asyncio.sleep(min(retry_after, 1.5))
+                if urgent:
+                    # 动作（碰/吃/杠/出牌）：窗口只有 1s，服务端建议的 1s 退避等于判死刑。
+                    # 改短退避 + 用满重试次数，把"被挡一下"变成"还能赶上"。
+                    # 动作总量很小（一轮会话 ~150 次），多打几次不会把服务端压出更多 429。
+                    backoff = ACT_429_BACKOFF
+                    log.warning("429 RATE_LIMITED on %s %s (动作 attempt %d/%d); 快退避 %.2fs",
+                                method, path, attempt + 1, self.max_429_retries + 1, backoff)
+                else:
+                    # 长轮询：不卡窗口，猛重试只会打出更多 429（实测删退避 429 翻倍）→ 保持长退避。
+                    backoff = min(retry_after, 1.5)
+                    log.warning("429 RATE_LIMITED on %s %s (attempt %d); backoff %.1fs",
+                                method, path, attempt + 1, backoff)
+                await asyncio.sleep(backoff)
                 continue
             try:
                 payload = r.json()

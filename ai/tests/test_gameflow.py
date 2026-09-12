@@ -297,8 +297,7 @@ class ProbeLogTest(unittest.TestCase):
         lg.setLevel(logging.INFO)
         try:
             p = mk_player(["1w"])
-            p._probe_poll_gap = []
-            p._probe_apply = []
+            p._probes = {}
             for v in ms_list:
                 p._probe_add(key, float(v))
         finally:

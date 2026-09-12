@@ -144,8 +144,7 @@ class GamePlayer:
         # monotonic 毫秒并**全量**采样；每 200 次打一行分位数（避免每轮一行刷爆日志）。
         #   poll_gap = 上一次长轮询返回 → 本次长轮询发出（= 这桌"没在长轮询上挂着"的时间）
         #   apply    = 长轮询返回 → 本批事件处理完（含决策/记账/出牌提交）
-        self._probe_poll_gap: list[float] = []
-        self._probe_apply: list[float] = []
+        self._probes: dict[str, list[float]] = {}   # key → 样本（poll_rt / apply / poll_gap）
         self._t_poll_return: float | None = None   # 最近一次长轮询返回时刻
 
     def _note_arm(self):
@@ -157,7 +156,9 @@ class GamePlayer:
             self._probe_add("poll_gap", (time.monotonic() - self._t_poll_return) * 1000.0)
 
     def _probe_add(self, key: str, ms: float):
-        buf = self._probe_poll_gap if key == "poll_gap" else self._probe_apply
+        # 按 key 分桶。**别用 `if key == "poll_gap" else ...` 这种二选一**——新增第三个 key
+        # （poll_rt）时会被静默塞进别人的桶，把两个指标混在一起（踩过）。
+        buf = self._probes.setdefault(key, [])
         buf.append(ms)
         if len(buf) >= 200:
             s = sorted(buf)
