@@ -137,7 +137,8 @@ class GamePlayer:
         # SSE-notify 驱动摄入：不挂长轮询，改为"notify 唤醒 / 5s 兜底 → 短 GET 拉增量"。
         # **2026-09-12 提为默认**（实测 A/B：碰成率 65%→84%、吃 95%→98%；GET_bucket 689→123ms、
         # GET_net 12→212ms「不再落后」、apply p90 1279→1ms）。依据门户 §2.3：/notify **不占**
-        # state 的 16/s 额度、每用户并发连接 ≤32。`HZ_SSE_INGEST=0` 可退回长轮询（对照臂）。
+        # state 的 16/s 额度、每用户并发连接 ≤32。**默认开**；关掉用 HZ_SSE_INGEST=0
+        # （退回长轮询，作对照臂）。
         self._sse_ingest = os.environ.get("HZ_SSE_INGEST", "1") != "0"
         self._short_back = 0.0            # 短拉失败后的指数退避游标（见主循环）
         # 局间（round_ended → 新局首快照）改挂【长轮询】：门户 §2.1 明说"发牌那一刻
