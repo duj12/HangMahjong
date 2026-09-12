@@ -139,6 +139,36 @@ class GamePlayer:
         self._sse_ingest = os.environ.get("HZ_SSE_INGEST") == "1"
         self._wake_ing = asyncio.Event()  # notify 帧置位，唤醒主循环立刻短拉
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
+        # ---- 亚秒探针（M10 吃碰窗口排查用）----
+        # 碰窗只有 1s（PengTimeoutSec），秒级日志分辨不出是哪一段吃掉了它，故按段记
+        # monotonic 毫秒并**全量**采样；每 200 次打一行分位数（避免每轮一行刷爆日志）。
+        #   poll_gap = 上一次长轮询返回 → 本次长轮询发出（= 这桌"没在长轮询上挂着"的时间）
+        #   apply    = 长轮询返回 → 本批事件处理完（含决策/记账/出牌提交）
+        self._probe_poll_gap: list[float] = []
+        self._probe_apply: list[float] = []
+        self._t_poll_return: float | None = None   # 最近一次长轮询返回时刻
+
+    def _note_arm(self):
+        """记录「上一次长轮询返回 → 本次发出」的间隔 = 本桌**没挂在长轮询上**的时长。
+
+        这段就是碰窗的盲区：期间别人打出的牌要等我们重挂才收到，1s 碰窗易失守。
+        """
+        if self._t_poll_return is not None:
+            self._probe_add("poll_gap", (time.monotonic() - self._t_poll_return) * 1000.0)
+
+    def _probe_add(self, key: str, ms: float):
+        buf = self._probe_poll_gap if key == "poll_gap" else self._probe_apply
+        buf.append(ms)
+        if len(buf) >= 200:
+            s = sorted(buf)
+
+            def q(p):
+                return s[min(int(len(s) * p), len(s) - 1)]
+
+            log.info("[probe] %s %s(ms) n=%d p50=%.0f p90=%.0f p99=%.0f max=%.0f",
+                     self.cfg.role, self.gid, key, len(s), q(.5), q(.9), q(.99), s[-1])
+            buf.clear()
+
 
     # ---- 基础 ----
     def _jitter(self) -> float:
@@ -280,6 +310,7 @@ class GamePlayer:
         await self._decide_snapshot_turn(board)   # 初始：若已是我的回合（含庄家开牌）即决策
         notify_task = asyncio.create_task(self._notify_loop())
         closed_at = None   # 上批真实内容的处理起点（测“处理→决策→再武装”的摄入闭环时长）
+        prefetch: asyncio.Task | None = None   # 已发出、待消费的长轮询（流水线重武装，见下）
         try:
             while True:
                 if closed_at is not None:
@@ -290,6 +321,9 @@ class GamePlayer:
                                     self.cfg.role, self.gid, closed_ms)
                     closed_at = None
                 if self._needs_resync:
+                    if prefetch is not None:       # 重同步会跳 cursor → 在飞的那条作废
+                        prefetch.cancel()
+                        prefetch = None
                     self._needs_resync = False
                     try:
                         b = await self._full_snapshot()
@@ -315,18 +349,43 @@ class GamePlayer:
                         await asyncio.sleep(0.1)
                         continue
                 else:
-                    # 长轮询重挂前错峰：把 10 桌的同拍突发摊平（预防 429；兜底见 http.py 的 429 退避）
-                    await asyncio.sleep(self._jitter())
-                    try:
-                        res = await self._poll(self.cursor)
-                    except ApiError as e:
-                        if e.status in (0, 429):
-                            # 网络抖动/429：退避后重挂长轮询，**不打断本桌**
-                            log.warning("[%s] %s 轮询 %s，%.1fs 后重试", self.cfg.role, self.gid,
-                                        "网络中断" if e.status == 0 else "429 退避耗尽", 1.5)
-                            await asyncio.sleep(1.5)
-                            continue
-                        raise
+                    # ★ 流水线重武装（2026-09-12，M10 碰窗专项）：
+                    #   下一轮长轮询**在处理本批事件之前**就已经挂上了（见下方"先挂后处理"），
+                    #   这里直接消费。否则"处理本批（决策 p90≈430ms）+ 错峰 jitter(0~0.38s)"
+                    #   这段时间本桌没有长轮询挂着 —— 期间别人打出的牌要等我们重挂才收到，
+                    #   1s 的碰窗必失守（实测碰成率 71.9% vs 吃 91.9%）。
+                    if prefetch is not None:
+                        _p = prefetch
+                        prefetch = None
+                        try:
+                            res = await _p
+                        except ApiError as e:
+                            # 预取任务也要走同一套容错：它是在"先挂后处理"时发出的，
+                            # 若当时 429/断网，异常会在 await 这里才冒出来。
+                            if e.status in (0, 429):
+                                log.warning("[%s] %s 预取长轮询 %s，0.2s 后重挂",
+                                            self.cfg.role, self.gid,
+                                            "网络中断" if e.status == 0 else "429 退避耗尽")
+                                await asyncio.sleep(0.2)
+                                continue
+                            raise
+                    else:
+                        # 长轮询重挂前错峰：把 10 桌的同拍突发摊平（预防 429；兜底见 http.py 的 429 退避）
+                        await asyncio.sleep(self._jitter())
+                        try:
+                            self._note_arm()
+                            res = await self._poll(self.cursor)
+                        except ApiError as e:
+                            if e.status in (0, 429):
+                                # 429/网络抖动：只短暂让路就重挂。节流已由 http.py 的令牌桶 +
+                                # 429 退避承担，这里再 sleep 1.5s 等于把这桌多瞎 1.5 秒。
+                                log.warning("[%s] %s 轮询 %s，0.2s 后重挂", self.cfg.role, self.gid,
+                                            "网络中断" if e.status == 0 else "429 退避耗尽")
+                                await asyncio.sleep(0.2)
+                                continue
+                            raise
+                t_ret = time.monotonic()
+                self._t_poll_return = t_ret
                 snap = res.get("snapshot") or {}
                 if res.get("finished") or snap.get("phase") == "finished":
                     self.end_scores = snap.get("scores")
@@ -337,6 +396,8 @@ class GamePlayer:
                     self.policy.on_game_end(self.gid, {"scores": self.end_scores,
                                                        "net": net})
                     notify_task.cancel()
+                    if prefetch is not None:
+                        prefetch.cancel()
                     return
                 if res.get("pending"):
                     # 空等(≤30s 无新事件)回来：随机退避再重挂。10 桌的长轮询几乎同刻起步，
@@ -346,6 +407,12 @@ class GamePlayer:
                     # 代价可忽略：这是"已经白等 30s 之后"的重挂，不在出牌/吃碰窗口的关键路径上。
                     await asyncio.sleep(random.uniform(0.15, 0.9))
                     continue
+                # ★ 先挂下一次长轮询（用本批水位），**再**处理本批事件 → 处理期间本桌不瞎。
+                #   本批事件 seq ≤ res["seq"]，故用新水位重挂不会重收本批。
+                if not self._sse_ingest and prefetch is None and not self._needs_resync:
+                    self.cursor = res.get("seq", self.cursor)
+                    self._note_arm()
+                    prefetch = asyncio.create_task(self._poll(self.cursor))
                 closed_at = time.monotonic()   # 有真实内容：从此计“处理/决策/复核”时长
                 if res.get("snapshot"):
                     self.cursor = res.get("seq", self.cursor)
@@ -354,10 +421,13 @@ class GamePlayer:
                     await self._decide_snapshot_turn(b)   # 吞牌兜底：快照轮到我即决策
                 else:
                     await self._apply_events(res.get("events") or [])
+                self._probe_add("apply", (time.monotonic() - t_ret) * 1000.0)
                 # ② 吃窗只由 SSE/notify 侧驱动（_window_check 移到 notify 任务）——主循环批处理
                 #    尾部不再查窗，摄入闭环不再被吃窗快照占用；吃可丢、出牌窗口不能丢。
         except GameOverSignal:
             notify_task.cancel()
+            if prefetch is not None:
+                prefetch.cancel()
             self.policy.on_game_end(self.gid, {"scores": self.end_scores})
             return
 
@@ -772,6 +842,8 @@ class GamePlayer:
         )
 
     async def _try_claim(self, ev):
+        # claim 段探针（#1）：碰窗只有 1s，要把"决策"与"提交往返"分开量，才知道是谁吃掉了它。
+        t_claim0 = time.monotonic()
         if not getattr(self.policy, "claims", False):
             return
         seat = ev.get("seat", -1)
@@ -820,7 +892,11 @@ class GamePlayer:
         if (self._claimed_tile[0] == self.round_no and self._claimed_tile[1] == tile):
             return                     # SSE 窗已 claim 过这张 → 事件批迟到，别重复碰/杠
         self._claimed.add(key)
+        t_dec = time.monotonic()
         ok = await self._submit(action)
+        log.info("[claim-probe] %s %s %s tile=%s 决策=%.0fms 提交=%.0fms 全程=%.0fms ok=%s",
+                 self.cfg.role, self.gid, a, tile, (t_dec - t_claim0) * 1000.0,
+                 (time.monotonic() - t_dec) * 1000.0, (time.monotonic() - t_claim0) * 1000.0, ok)
         if ok:
             self._claimed_tile = (self.round_no, tile)
             log.info("[%s] %s claim %s", self.cfg.role, self.gid, action)
@@ -859,6 +935,7 @@ class GamePlayer:
         在本座手牌上现算；服务端纯验证，被拒也不重同步（吃没成、本地手牌不变）。协议 §2.1
         「窗口『已响应』状态须客户端本地跟踪」。
         """
+        t_claim0 = time.monotonic()      # claim 段探针起点：从"进吃窗判定"到"提交返回"
         if self._window_busy or self._want_chi is None:
             return
         want = self._want_chi
@@ -879,7 +956,13 @@ class GamePlayer:
                 self._want_chi = None
                 return
             payload = {"action": "chi", "tile": want["tile"], "tiles": cons}
-            if await self._submit(payload):
+            t_dec = time.monotonic()
+            _ok = await self._submit(payload)
+            log.info("[claim-probe] %s %s chi tile=%s 决策=%.0fms 提交=%.0fms 全程=%.0fms ok=%s",
+                     self.cfg.role, self.gid, want["tile"], (t_dec - t_claim0) * 1000.0,
+                     (time.monotonic() - t_dec) * 1000.0,
+                     (time.monotonic() - t_claim0) * 1000.0, _ok)
+            if _ok:
                 self._want_chi = None
                 self._close_window()             # 已响应 → 关窗，防重复提交
                 log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
