@@ -177,7 +177,12 @@ GET_bucket / GET_conc / GET_net   令牌桶等待 / 并发槽排队 / 实际网�
 6. **权威数据**：`/api/test-rooms/{room}/games` → `/api/test-rooms/{room}/games/{batch}/events`
    （免认证；auto 房会话结束会被回收，**趁早拉**）。⚠️ 每房 5/s 限流 + 大 payload 返回空 →
    **逐张抓 + 1.2s 间隔 + 空则重试**，否则会"少了几十局"。
-7. **房号是一次性快照**（`t_*` 会被回收），文档里记结论即可、别依赖房号复现。
+7. **hu 假阳怎么定性**：日志里 `[hu-probe]` 前缀是自洽探针 —— hu 提交时记「手牌+副露+摸张+
+   本地 `win_from_state`」，本局 `round_ended` 到达时**自动对账**：服务端认就 INFO `对账：服务端确认 ✅`，
+   不认就 **ERROR `hu 假阳` 并打出完整现场**。实测一次 10 桌会话 **hu 提交 32 全回 ok:True、实胡 27
+   （≈16%）**，当时只能看到计数差；现在照 ERROR 行把那手 POST 到 `fan-calc` 神谕即可定性
+   （本地判胡假阳？还是提交太晚幂等返回？）。
+8. **房号是一次性快照**（`t_*` 会被回收），文档里记结论即可、别依赖房号复现。
 8. **net 的“可见计数”曾是坏的（2026-09-12 修）**：`game_loop._decide` 里 `turn.pub_counts = list(self._pub)` —— `Counter` 的 `list()` 是**键列表**（长度 = 已亮出的牌种数），不是 34 维计数，`smart._pub_counts` 的形状校验过不了 → 兜底全 0 → **真服出牌全在“看不见亮牌”下决策**。症状极具迷惑性：不是崩溃、不是乱打，而是**平手时按 id 排序**（如该弃北却弃了 5t）。**sim 侧一直是对的**（`BoardView` 传 `visible=self.pub`）——所以“离线对、线上乱打”先查这里。
 
 ### 标准迭代流程（务必照做，别只改一处）
@@ -262,6 +267,9 @@ python -m tools.fan_calc_probe --offline
 
 # 平台权威规则全文（免认证）
 curl -sk https://10.240.169.190:18080/portal/api/guide
+# 番型/爆头/胡牌神谕（免认证，10/s/IP；AI 可程序化调用，口径与对局一致）
+#   POST /portal/api/tools/fan-calc  {"hand":[13码],"draw":"1张","chain":{"count":0,"piao":0}}
+#   → {hu, baotou, fan}   ← 判据分歧/假阳一律拿它定案
 ```
 
 ## 参考库（`/Users/mac/Code/mahjong-refs/`，非仓库内，13 项）

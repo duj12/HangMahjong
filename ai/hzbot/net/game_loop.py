@@ -160,6 +160,12 @@ class GamePlayer:
         # 连续提交失败计数：409（窗关了，正常）不计；其余错误累加，到 _SUBMIT_FAIL_LIMIT
         # 主动抛 TableUnhealthy 让监督层重连（见该类 docstring）。成功即清零。
         self._submit_fails = 0
+        # hu 探针：最近一次"已提交"的 hu 现场，等 round_ended 自动对账。
+        # 背景：实测一次自由对战 10 桌会话，hu 提交 32 条**全部回 ok:True**，但实际只胡
+        # 27 次（≈16% 差额）——"ok 但没算胡"定不了性（本地判胡假阳？提交太晚幂等返回？）。
+        # 只有把 **提交那一刻的手牌+副露+本地 win_from_state 判据** 跟"服务端最后认不认"
+        # 记在同一条线上，事后才能直接拿这些手过平台 fan-calc 神谕对拍。
+        self._hu_probe: dict | None = None
         # 局间（round_ended → 新局首快照）改挂【长轮询】：门户 §2.1 明说"发牌那一刻
         # **挂起中的轮询**被唤醒并收到新局全量快照"——而 notify 的推帧清单是
         # 出牌/摸牌/吃/碰/杠/胡/流局/超时，**不含"发牌"**。改 SSE 后若继续等 notify，
@@ -667,6 +673,7 @@ class GamePlayer:
                 # fan/round_no/scores，没有 winner 字段——曾按 data["winner"] 判，恒 None
                 # 导致 stats['hu'] 永远是 0）。draw=True 时 seat 不是胡家，故仍以 draw 为门。
                 winner = ev.get("seat", -1)
+                self._hu_reconcile(data, ev)      # hu 探针对账（要在清 hand/melds 之前调用）
                 if data.get("draw") is False and winner == self.seat:
                     det = [str(x) for x in (data.get("detail") or [])]
                     st = self.policy.stats
@@ -1232,6 +1239,7 @@ class GamePlayer:
             if action.get("action") == "hu":
                 log.warning("[%s] %s hu 提交响应: %s", self.cfg.role, self.gid,
                             str(resp)[:200])
+                self._record_hu_probe(resp)
             self._submit_fails = 0        # 提交成功 → 连续失败计数清零
             log.info("[%s] %s 提交 %s", self.cfg.role, self.gid, action)
             return True
@@ -1261,6 +1269,44 @@ class GamePlayer:
                       _SUBMIT_FAIL_LIMIT, e)
             self._note_submit_fail()
             return False
+
+    def _record_hu_probe(self, resp):
+        """hu 提交成功 → 记下现场，等本局 round_ended 对账（见 `_hu_reconcile`）。"""
+        from hzbot.engine.hu import win_from_state as _wfs  # noqa: PLC0415
+
+        self._hu_probe = {
+            "round_no": self.round_no,
+            "hand": sorted(self.hand),
+            "melds": [f"{m.get('kind')}:{''.join(m.get('tiles') or [])}" for m in self.melds],
+            "drawn": self.last_drawn,
+            "local_win": bool(_wfs(parse(self.hand), self.melds)),
+        }
+        log.warning("[hu-probe] %s r%s hu 已提交 ok=%s｜手=%s 副露=%s 摸=%s 本地win_from_state=%s",
+                    self.gid, self.round_no, (resp or {}).get("ok"),
+                    " ".join(self._hu_probe["hand"]), self._hu_probe["melds"] or "-",
+                    self.last_drawn, self._hu_probe["local_win"])
+
+    def _hu_reconcile(self, data, ev):
+        """本局 round_ended → 与最近一次 hu 提交对账：服务端到底认不认这一胡。
+
+        认 → INFO 一行；**不认 → ERROR 打出完整假阳现场**（手牌/副露/摸张/本地判据 + 服务端
+        的 draw 与胡家 seat），照着手过一遍 `POST /portal/api/tools/fan-calc` 就能定性。
+        """
+        probe = self._hu_probe
+        if probe is None:
+            return
+        self._hu_probe = None
+        if data.get("draw") is False and ev.get("seat", -1) == self.seat:
+            log.info("[hu-probe] %s r%s hu 对账：服务端确认 ✅（fan=%s detail=%s）",
+                     self.gid, probe["round_no"], data.get("fan"),
+                     [str(x) for x in (data.get("detail") or [])])
+            return
+        log.error(
+            "[hu-probe] %s r%s **hu 假阳**：本地判胡且提交回 ok，但服务端**未计胡**"
+            "（draw=%s 服务端胡家 seat=%s）｜手=%s 副露=%s 摸=%s 本地 win_from_state=%s"
+            " → 拿这手 POST /portal/api/tools/fan-calc 定性",
+            self.gid, probe["round_no"], data.get("draw"), ev.get("seat"),
+            " ".join(probe["hand"]), probe["melds"] or "-", probe["drawn"], probe["local_win"])
 
     def _note_submit_fail(self):
         """记一次提交失败；连续到阈值就抛 TableUnhealthy 让监督层重连本桌。

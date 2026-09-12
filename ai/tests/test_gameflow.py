@@ -534,6 +534,80 @@ class SubmitFailEscalationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p._submit_fails, 0)
 
 
+class HuProbeTest(unittest.IsolatedAsyncioTestCase):
+    """hu 探针：提交时记现场，`round_ended` 时自动对账（2026-09-12）。
+
+    背景：一次自由对战 10 桌会话里 **hu 提交 32 条全部回 ok:True，实际只胡 27 次**（≈16%）——
+    "ok 但没算胡"分不清是**本地判胡假阳**还是**提交太晚幂等返回**。探针把"提交那一刻的
+    手牌+副露+本地 win_from_state 判据"和"服务端最后认不认"记在同一条线上，事后可直接
+    拿这些手过 `POST /portal/api/tools/fan-calc` 神谕定性。
+    """
+
+    class _Ok:
+        async def post(self, path, body):
+            return {"ok": True}
+
+        async def get(self, path, **kw):
+            raise AssertionError("不应触发快照拉取")
+
+    def _mk(self, hand):
+        from hzbot.net.game_loop import GamePlayer
+        cfg = SimpleNamespace(role="测", rules={"config": {"M": 2}})
+        p = GamePlayer(HuProbeTest._Ok(), "g1", HzPolicy(), cfg)
+        p.seat, p.round_no = 0, 3
+        p.hand = list(hand)
+        p.last_drawn = hand[-1]
+        return p
+
+    _WIN = ["1w", "1w", "1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "9w", "9w"]
+    _IDLE = ["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "3b", "东"]
+
+    async def test_probe_recorded_on_hu_submit(self):
+        p = self._mk(self._WIN + ["1w"])
+        self.assertTrue(await p._submit({"action": "hu", "tile": "1w"}))
+        self.assertIsNotNone(p._hu_probe)
+        self.assertEqual(p._hu_probe["round_no"], 3)
+        self.assertEqual(p._hu_probe["hand"], sorted(self._WIN + ["1w"]))
+
+    async def test_confirmed_when_server_credits_me(self):
+        p = self._mk(self._WIN + ["1w"])
+        await p._submit({"action": "hu", "tile": "1w"})
+        p._hu_reconcile({"draw": False, "round_no": 3, "fan": 4}, {"seat": 0})
+        self.assertIsNone(p._hu_probe)               # 对账后清掉，不残留
+
+    async def test_false_positive_flagged_when_other_seat_wins(self):
+        p = self._mk(self._WIN + ["1w"])
+        await p._submit({"action": "hu", "tile": "1w"})
+        with self.assertLogs("hzbot.game", level="ERROR") as cm:
+            p._hu_reconcile({"draw": False, "round_no": 3}, {"seat": 2})   # 别家胡
+        self.assertTrue(any("hu 假阳" in m for m in cm.output), cm.output)
+        self.assertIsNone(p._hu_probe)
+
+    async def test_false_positive_flagged_on_draw(self):
+        # 我提交了 hu，本局却流局 → 同样是假阳（服务端没认这一胡）
+        p = self._mk(self._WIN + ["1w"])
+        await p._submit({"action": "hu", "tile": "1w"})
+        with self.assertLogs("hzbot.game", level="ERROR") as cm:
+            p._hu_reconcile({"draw": True, "round_no": 3}, {"seat": 1})
+        self.assertTrue(any("hu 假阳" in m for m in cm.output), cm.output)
+
+    async def test_no_probe_no_noise(self):
+        # 没提交过 hu → round_ended 不该打任何探针行（别把正常局刷成噪声）
+        # 注：assertLogs 要求"至少有日志"，断言"没有"得自己挂 handler 收。
+        import logging
+        p = self._mk(self._IDLE)
+        recs: list[str] = []
+        h = logging.Handler()
+        h.emit = lambda r: recs.append(r.getMessage())
+        lg = logging.getLogger("hzbot.game")
+        lg.addHandler(h)
+        try:
+            p._hu_reconcile({"draw": False, "round_no": 3}, {"seat": 0})
+        finally:
+            lg.removeHandler(h)
+        self.assertFalse(any("hu-probe" in m for m in recs), recs)
+
+
 class SseDefaultTest(unittest.TestCase):
     """SSE 摄入默认开（2026-09-12）。
 
