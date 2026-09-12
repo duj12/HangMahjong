@@ -50,6 +50,7 @@ async def _free_session(cfg: PlayerConfig, policy: Policy):
         await _dump_config(client, cfg, rid)
 
         done: set[str] = set()
+        fails: dict[str, int] = {}      # 单桌失败计数（限次放弃，避免死桌空转）
         idle = 0
         while True:
             t = await client.get(f"/api/tournaments/{rid}")
@@ -63,8 +64,24 @@ async def _free_session(cfg: PlayerConfig, policy: Policy):
                 idle = 0
                 log.info("[%s] 本会话 %d 场并发开打", cfg.role, len(new))
                 players = [GamePlayer(client, g, _fresh(policy), cfg) for g in new]
-                await asyncio.gather(*(p.run() for p in players))
-                done.update(new)
+                # 单桌异常**不拖垮其余桌**：原先直接 gather（无 return_exceptions），一桌网络抖动
+                # → 整轮 10 桌随 gather 一起死（实测会话只挂一桌 Server disconnected，9 桌陪葬，
+                # 且服务端随后不可达，18 轮全部空转烧完）。
+                # 失败桌**不记入 done** → 下一轮循环发现它仍在 my_games 里 → 自动重连重跑。
+                results = await asyncio.gather(*(p.run() for p in players),
+                                               return_exceptions=True)
+                for gid, r in zip(new, results):
+                    if isinstance(r, BaseException):
+                        fails[gid] = fails.get(gid, 0) + 1
+                        if fails[gid] >= 5:
+                            done.add(gid)        # 重试 5 次仍失败 → 放弃本桌，别空转
+                            log.error("[%s] %s 连续 %d 次异常，放弃本桌: %r",
+                                      cfg.role, gid, fails[gid], r)
+                        else:
+                            log.error("[%s] %s 单桌异常退出（其余桌继续，稍后自动重连): %r",
+                                      cfg.role, gid, r)
+                    else:
+                        done.add(gid)
             else:
                 idle += 1
                 if idle % 15 == 0:
@@ -121,7 +138,21 @@ async def _dump_config(client: Client, cfg: PlayerConfig, rid: str):
 
 
 async def _run_one(cfg: PlayerConfig, policy: Policy):
-    await _free_session(cfg, policy)
+    """跑一轮会话；异常（网络中断/服务端不可达等）**自动重开会话**，指数退避封顶 120s。
+
+    会话正常结束（status=finished/closed/void）才返回。SystemExit（令牌/入席等永久性
+    问题）不重试，直接上抛。
+    """
+    backoff = 10.0
+    while True:
+        try:
+            await _free_session(cfg, policy)
+            break
+        except Exception as e:  # noqa: BLE001 网络/服务端异常 → 重开会话，不让整轮白跑
+            log.warning("[%s] 会话异常（%s: %r），%.0fs 后自动重开会话",
+                        cfg.role, type(e).__name__, e, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 120.0)
     log.info("[%s] 战绩 stats=%s", cfg.role, policy.stats)
 
 

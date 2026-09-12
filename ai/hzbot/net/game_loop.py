@@ -320,9 +320,10 @@ class GamePlayer:
                     try:
                         res = await self._poll(self.cursor)
                     except ApiError as e:
-                        if e.status == 429:
-                            log.warning("[%s] %s 轮询 429 退避耗尽，%.1fs 后重试",
-                                        self.cfg.role, self.gid, 1.5)
+                        if e.status in (0, 429):
+                            # 网络抖动/429：退避后重挂长轮询，**不打断本桌**
+                            log.warning("[%s] %s 轮询 %s，%.1fs 后重试", self.cfg.role, self.gid,
+                                        "网络中断" if e.status == 0 else "429 退避耗尽", 1.5)
                             await asyncio.sleep(1.5)
                             continue
                         raise
@@ -1073,9 +1074,12 @@ class GamePlayer:
             if e.status == 409:
                 log.warning("[%s] %s 动作 %s → 409 %s", self.cfg.role, self.gid, action, e.code)
                 return False
-            if e.status == 429:
-                # 429 退避耗尽：当作“没提交上”，交上层重同步/重试；绝不抛死打断整场会话
-                log.warning("[%s] %s 动作 %s → 429 退避耗尽（视为未提交）", self.cfg.role, self.gid, action)
+            if e.status in (0, 429):
+                # 网络中断 / 429 退避耗尽：当作"没提交上"，交上层重同步/重试。
+                # **绝不 raise**——抛出去会穿过 main_free 的 gather 干掉整轮 10 桌
+                # （实测：会话里只有一桌 Server disconnected，另外 9 桌陪葬）。
+                log.warning("[%s] %s 动作 %s → %s（视为未提交）", self.cfg.role, self.gid, action,
+                            "网络中断" if e.status == 0 else "429 退避耗尽")
                 return False
             log.error("[%s] %s 提交 %s 失败: %s", self.cfg.role, self.gid, action, e)
             raise

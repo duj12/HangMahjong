@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from hzbot.engine.tiles import CODE2ID, ids2codes, parse
 from hzbot.net.game_loop import GamePlayer, _Turn
+from hzbot.net.http import ApiError
 from hzbot.strategy.hz import HzPolicy
 from hzbot.strategy.seven import pick_discard_seven, seven_committed
 
@@ -421,6 +422,38 @@ class RoundEndedStatsTest(unittest.TestCase):
         finally:
             st.clear()
             st.update(snap)
+
+
+class SubmitResilienceTest(unittest.TestCase):
+    """网络中断 / 429 退避耗尽 → `_submit` 返回 False（**不 raise**）。
+
+    抛出去会穿过 main_free 的 gather 干掉整轮 10 桌——实测一轮里只挂了一桌
+    `Server disconnected`，另外 9 桌陪葬。
+    """
+
+    class _ErrClient:
+        def __init__(self, status):
+            self.status = status
+
+        async def post(self, path, body):
+            raise ApiError(self.status, {"error": "NETWORK", "message": ""})
+
+        async def get(self, path, **kw):
+            raise AssertionError("本测试不应拉快照")
+
+    def _mk(self, status):
+        p = GamePlayer(self._ErrClient(status), "g1", HzPolicy(),
+                       SimpleNamespace(role="测", rules={"config": {"M": 2}}))
+        p.seat, p.round_no = 0, 1
+        return p
+
+    def test_network_error_returns_false_not_raise(self):
+        self.assertFalse(asyncio.run(self._mk(0)._submit(
+            {"action": "discard", "tile": "1w"})))
+
+    def test_429_exhausted_returns_false_not_raise(self):
+        self.assertFalse(asyncio.run(self._mk(429)._submit(
+            {"action": "discard", "tile": "1w"})))
 
 
 if __name__ == "__main__":
