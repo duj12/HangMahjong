@@ -57,10 +57,13 @@ python -m hzbot.main_free --token <全局token>          # 或 --tokens tokens_f
 cd .. && python smart_bot.py <参赛令牌>
 ```
 
-**限额要点（实测，别照文档旧口径）**：服务端掐的是**并发在飞请求**——稳速 ≤12/s 无害，
-**并发 >~8 即 429**（不是"16/s 速率墙"）。客户端默认 `MAX_CONC=6` + 令牌桶 `10/s`。
-**4 个真 AI 同机跑 A/B 要把桌数 M 降到 6~7**（否则自压出抖动）；正式赛单账号 M=10 无碍。
-详见 [ai/docs/PROGRESS.md](ai/docs/PROGRESS.md)。
+**限额（门户 §2.3 权威配额，别用旧的经验推断）**：`state` 轮询 **16 次/秒**、
+每用户**并发挂起轮询 ≤32**、`/notify` SSE **不占 state 额度**且 ≤32 并发、自动匹配 10 次/分。
+客户端默认 `TOTAL_RPS=15` + `MAX_CONC=10` + **SSE 摄入**（`HZ_SSE_INGEST=0` 退回长轮询）。
+
+> 早前 README/注释里写的"稳速 ≤12/s、并发 >~8 即 429"是**旧架构下的经验推断**，不是门户规定；
+> **M10 的正解是 SSE**：每桌一条长轮询会同时顶破并发与额度，导致持续落后、吃碰丢窗。
+> 详见 [ai/docs/PROGRESS.md](ai/docs/PROGRESS.md)「M10 吃碰窗口攻坚」。
 
 ## 策略族
 
