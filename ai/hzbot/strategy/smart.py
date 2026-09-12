@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 
+from hzbot.engine import blocks
 from hzbot.engine.eval_hand import shanten, tenpai_waits, ukeire, win_any_draw
 from hzbot.engine.tiles import BAI, counts, ids2codes, is_honor, parse, suit_of
 from hzbot.strategy.base import Policy
@@ -59,6 +60,9 @@ class SmartPolicy(Policy):
     hold_quad = True
     # 弃牌版别：v2=旧版门控进张（A/B 基线，对应“smart”）；v3=去门控存量化进张（smart3）
     efficiency = "v2"
+    # v3/v4 弃牌的「搭子形状层」开关（对碰/边张加成 + 5 搭收窄）。类级可覆盖以便消融 A/B，
+    # 见 SmartV3NoShape；HZ_SHAPE_KEY=0 亦全局关闭（smart.SHAPE_KEY_ENABLED）。
+    shape_key = True
 
     def decide(self, board):
         if not board.is_my_turn():
@@ -74,7 +78,8 @@ class SmartPolicy(Policy):
         hold = protected_tiles(hand, melds) if getattr(self, "hold_quad", True) else set()
         eff = getattr(self, "efficiency", "v2")
         fn = {"v2": _pick_discard_v2, "v3": _pick_discard_v3, "v4": _pick_discard_v4}[eff]
-        t = fn(ids, melds, pub, hold, ctx=self._mortal_pick(board))
+        t = fn(ids, melds, pub, hold, ctx=self._mortal_pick(board),
+               shape=getattr(self, "shape_key", True))
         if t is None:
             return {"action": "discard", "tile": hand[-1]}
         return {"action": "discard", "tile": ids2codes([t])[0]}
@@ -190,6 +195,17 @@ class SmartV3NoBaotouChase(SmartV3Policy):
 
     name = "smart3nb"
     enable_baotou_chase = False
+
+
+class SmartV3NoShape(SmartV3Policy):
+    """smart3 但关闭**搭子形状层**（对碰/边张加成 + 5 搭收窄）——离线消融对照臂。
+
+    等价于 `HZ_SHAPE_KEY=0`，但可**逐座位**启用（同一进程内同一桌四家分别开/关），
+    故 bench/selfplay 能直接做「形状层 on vs off」的同桌对拍。sim/bench 用 `smart3ns`。
+    """
+
+    name = "smart3ns"
+    shape_key = False
 
 
 def _mortal_pick_callback(board, variant: str):
@@ -430,17 +446,107 @@ def _struct_score(ids, pub=None) -> int:
             j = i + d
             if 0 <= j < 34 and suit_of(j) == s:
                 pot += c[j] + 3 * max(0, 4 - pub[j] - c[j])   # 自持邻 + 邻牌存量
-        base = 6 if i % 9 in (0, 8) else 14         # 一九孤张价值低、中张单张高
+        base = 6 if i % 9 in (0, 8) else (10 if i % 9 in (1, 7) else 14)
+        # 一九孤张价值低、2/8 次之、中张单张高（靠张能力：2 种 / 3 种 / 4 种邻牌）
         sc += base + 6 * pot
     return sc
 
 
-def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None):
-    """(v3) 新版弃牌：去门控 + 存量化进张排序 + 存量邻改良。
+# ---- 弃牌形状层（v3，2026-09-12）----
+# 修复背景：旧排序键 (_eff_total, _struct_score) 在进张数打平时靠 _struct_score 拆搭，
+# 而 _struct_score 是**逐张求和**、不是逐搭子比较——它的存量项让「两张相邻中张」(一个坎张,
+# 仅 4 张进张) 打分 ≈292，而对子只有 24*n*n=96，于是系统性**拆对子、留弱搭**。
+# 实测 123w456w 99b 55b 67t 24t 六候选进张全平在 16，旧码切 5b（拆对子）。
+#
+# 演进（结论以用户逐手判定为准，共 29 例靶）：
+#   中途试过「对子项 + 面/两/坎/边常数项」的加权和。对子项有效（落的是「对碰」口径），
+#   但那几个常数是临时拍的、没有牌理依据，在 10 例字牌翻切上**全错（0/10）**。
+#   最终改为**靠张框架**：主键里唯一的形状项是「**被切掉那张牌自己的靠张数**」——
+#   字牌靠张恒 0（"发财只有自己"），多出的中张有邻牌靠着（`6788` 的多余 8 有 6/7/9），
+#   所以先切靠张少的。实测 29 例判定 24/29，且 10 例字牌翻切全对。
+SHAPE_KEY_ENABLED = os.environ.get("HZ_SHAPE_KEY") != "0"
+# 靠张损失权重（单位＝张）：切一张「墙上还有 N 张能靠」的牌，视同赔 N×本值 张进张
+CUT_CONN_W = 0.25
+# 对子权（单位＝张）：杭麻「碰了再杠」的收益。**必须留**——原始 H1/H2/H5 那类
+# 「六搭超额、拆最弱搭不拆对子」的局面只有它撑得住（靠张项会把`2t`判成"有靠张别切"）。
+PAIR_W = blocks.BONUS[blocks.PAIR]
+# 5 搭收窄开关。实测**默认关**：在 29 例靶上净亏 1，低向听时会把唯一的将拆掉
+# （听牌存量 10 → 6）。代码保留，`HZ_NARROW=1` 可开。
+NARROW_ENABLED = os.environ.get("HZ_NARROW") == "1"
+
+
+# 非听态同向听的排序键（从主到次）：
+#   ① 进张 + 对子权 − 靠张损失   —— 主指标（同尺度，单位＝张）
+#   ② 弃张优先级                —— 字牌/边 先切；含筋牌「留中间切外侧」
+#   ③ 靠张（只数自持邻牌）        —— 弃后残牌的靠张，①打平时才看
+#   ④ _struct_score              —— 末位兜底
+def _discard_key(t, after, melds, pub, shape=None):
+    on = SHAPE_KEY_ENABLED if shape is None else shape
+    score = _eff_total(after, melds, pub)
+    if on:
+        hand = after + [t]
+        score += PAIR_W * blocks.pair_count(after)      # 弃后还剩几对（拆对子要赔）
+        score -= CUT_CONN_W * blocks.cut_connectivity(t, hand, pub)
+    return (score,
+            blocks.cut_priority(t),
+            _connection_score(after),
+            _struct_score(after, pub))
+
+
+def _connection_score(ids) -> int:
+    """靠张分（**只数自持邻牌**，不数墙内存量）：字牌近废 < 边 < 2/8 < 中张，有邻牌加成。
+
+    与 `_struct_score` 的唯一区别是**不数存量**。存量对「这张牌现在靠不靠得上」没有意义，
+    却会把孤张 9t（7t/8t 存量满）算得比握着 3w 的 1w 更活——实测该手因此错切。
+    """
+    c = counts(ids)
+    sc = 0
+    for i, n in enumerate(c):
+        if n == 0 or i == BAI:
+            continue
+        if is_honor(i):
+            sc += 60 * n * n if n >= 2 else 3
+            continue
+        if n >= 2:
+            sc += 24 * n * n
+            continue
+        s = suit_of(i)
+        pot = 0
+        for d in (-2, -1, 1, 2):
+            j = i + d
+            if 0 <= j < 34 and suit_of(j) == s:
+                pot += c[j]                        # 只数自持邻牌
+        base = 6 if i % 9 in (0, 8) else (10 if i % 9 in (1, 7) else 14)
+        sc += base + 6 * pot
+    return sc
+
+
+def _narrow_cands(ids, melds, cands, shape=None):
+    """收窄候选：真搭子 > 5 时只留「最差的几搭 + 全部孤张」（拆掉最差的一搭）。
+
+    真搭子 = 面子/对子/搭子（不含孤张；孤张随时可切、不吃槽位）；副露面子计入。
+    未超额或收窄后为空 → 保持原候选集。
+
+    **默认关**（``HZ_NARROW=1`` 才开）：实测在 29 例判定靶上净亏 1，低向听时会把
+    唯一的将拆掉（听牌存量 10→6）。
+    """
+    if not NARROW_ENABLED or not (SHAPE_KEY_ENABLED if shape is None else shape):
+        return cands
+    narrowed = blocks.narrowed_candidates(ids, melds)
+    if narrowed is None:
+        return cands
+    drop = set(narrowed) - {BAI}
+    keep = [t for t in cands if t in drop]
+    return keep or cands
+
+
+def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None):
+    """(v3) 新版弃牌：去门控 + 存量化进张排序 + 搭子形状加成 + 5 搭收窄。
 
     return 要打出的牌 id（含刚摸的 14-3M 张手牌）。永不出财神。
 
     hold：本轮不可打的牌 id 集（如“捏第 4 张等补杠/暗杠”）；若无其它可打再解禁。
+    shape：按实例覆盖形状层开关（消融 A/B）；None → 取 HZ_SHAPE_KEY。
     """
     m = len(melds)
     held = set(hold or ())
@@ -449,6 +555,7 @@ def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None):
         cands = [t for t in sorted(set(ids)) if t != BAI]
     if not cands:
         return ids[-1] if ids else None
+    cands = _narrow_cands(ids, melds, cands, shape)   # 真搭子 >5 → 只从最差的几搭 + 孤张里切
     best = 1 << 30
     keep = []
     for t in cands:
@@ -469,14 +576,17 @@ def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None):
             if win_any_draw(after, melds):
                 return t
     if best == 0:
-        return max(keep, key=lambda kv: _wait_quality(kv[1], melds, pub))[0]
-    # 非听态同向听：对全部候选直接算精确存量加权有效张(_eff_total)，取全局最大者。
+        # 听牌：先比听牌张存量，再比形状（同为 4 张听口时留两面、切坎/边，保改良）
+        return max(keep, key=lambda kv: (_wait_quality(kv[1], melds, pub),
+                                         blocks.cut_priority(kv[0]),
+                                         _struct_score(kv[1], pub)))[0]
+    # 非听态同向听：进张 + 搭子形状加成（同尺度），取全局最大者；打平后按
+    # 弃张分档 → 靠张 → 结构分 依次判（见 _discard_key）。
     # 不做 struct 预筛 cap——它会裁掉真正 max-eff 的弃法（带白多候选手）。
-    return max(keep, key=lambda kv: (_eff_total(kv[1], melds, pub),
-                                     _struct_score(kv[1], pub)))[0]
+    return max(keep, key=lambda kv: _discard_key(kv[0], kv[1], melds, pub, shape))[0]
 
 
-def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None):
+def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None, shape=None):
     """(v4/smart4) v3 骨架 + 非听态同向听池内由 mortal 顾问选牌。
 
     与 v3 唯一分歧点：非听态 final pick 先问 ``ctx(pool_tiles)``（mortal 在同向听池内取 argmax）；
@@ -491,6 +601,7 @@ def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None):
         cands = [t for t in sorted(set(ids)) if t != BAI]
     if not cands:
         return ids[-1] if ids else None
+    cands = _narrow_cands(ids, melds, cands, shape)   # 真搭子 >5 → 只从最差的几搭 + 孤张里切
     best = 1 << 30
     keep = []
     for t in cands:
@@ -511,7 +622,9 @@ def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None):
             if win_any_draw(after, melds):
                 return t
     if best == 0:
-        return max(keep, key=lambda kv: _wait_quality(kv[1], melds, pub))[0]
+        return max(keep, key=lambda kv: (_wait_quality(kv[1], melds, pub),
+                                         blocks.cut_priority(kv[0]),
+                                         _struct_score(kv[1], pub)))[0]
     # 非听态同向听：优先问 mortal（同向听池内）；失败回退 v3 的精确进张排序
     if len(keep) > 1 and ctx is not None:
         pool_tiles = [t for t, _ in keep]
@@ -520,10 +633,10 @@ def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None):
             for t, _ in keep:
                 if t == pick:
                     return t
-    # 非听态同向听：对全部候选直接算精确存量加权有效张(_eff_total)，取全局最大者。
+    # 非听态同向听：进张 + 搭子形状加成（同尺度），取全局最大者；打平后按
+    # 弃张分档 → 靠张 → 结构分 依次判（见 _discard_key）。
     # （不做 struct 预筛 cap——它会把真正 max-eff 的弃法提前裁掉，见带白多候选手。）
-    return max(keep, key=lambda kv: (_eff_total(kv[1], melds, pub),
-                                     _struct_score(kv[1], pub)))[0]
+    return max(keep, key=lambda kv: _discard_key(kv[0], kv[1], melds, pub, shape))[0]
 
 
 def _eff_total(ids13, melds, pub) -> float:
@@ -560,10 +673,11 @@ def _struct_score_v2(ids) -> int:
     return sc
 
 
-def _pick_discard_v2(ids, melds, pub, hold=None, ctx=None):
+def _pick_discard_v2(ids, melds, pub, hold=None, ctx=None, shape=None):
     """(v2/smart 基线) 旧版弃牌：向听最低 → 门控进张（候选≤6 且无财神）→ 结构分。
 
-    保持与“提交版 smart”相同的门控行为，作为 A/B 基线。
+    保持与“提交版 smart”相同的门控行为，作为 A/B 基线。``shape`` 收下但忽略
+    （v2 是旧口径基线，不参与形状层；仅为让 decide 的派发签名统一）。
     """
     m = len(melds)
     held = set(hold or ())

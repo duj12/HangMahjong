@@ -21,8 +21,8 @@ from hzbot.sim.runner import run_match
 from hzbot.strategy.base import BaselinePolicy, RandomPolicy
 from hzbot.strategy.hz import HzPolicy
 from hzbot.strategy.mc import MCPolicy
-from hzbot.strategy.smart import (SmartPolicy, SmartPolicyControl, SmartV3Policy,
-                                  SmartV3NoBaotouChase, SmartV4Policy,
+from hzbot.strategy.smart import (SmartPolicy, SmartPolicyControl, SmartV3NoShape,
+                                  SmartV3Policy, SmartV3NoBaotouChase, SmartV4Policy,
                                   SmartV4PolicyNet)
 
 REGISTRY = {
@@ -31,6 +31,7 @@ REGISTRY = {
     "smart2": SmartPolicy,            # v2 弃牌（A/B 基线）+ P3b 副露/杠
     "smart3": SmartV3Policy,          # 迭代 v3：存量化进张弃牌 + P3b 副露/杠
     "smart3nb": SmartV3NoBaotouChase,  # smart3 关“有爆必爆”追爆头（消融对照）
+    "smart3ns": SmartV3NoShape,        # smart3 关「搭子形状层」（消融对照，= HZ_SHAPE_KEY=0）
     "hz": HzPolicy,                   # 旧名别名
     "smart": SmartPolicy,             # 旧名别名
     "smartctl": SmartPolicyControl,   # smart2 弃牌 + 旧口径 碰/明杠/杠（P3b A/B 对照）
