@@ -46,11 +46,9 @@ def _build_policy(name: str) -> Policy:
         return (SmartV4PolicyNet if name == "smart4p" else SmartV4Policy)()
     if name not in POLICIES:
         raise SystemExit(f"未知策略: {name}（可选 {list(POLICIES) + ['smart4', 'smart4p']}）")
-    pol = POLICIES[name]()
-    # 线上真服 chi 载荷未对拍前，可用 HZ_NO_CHI=1 临时关掉 smart2/smart3 的吃（避免每吃 409）。
-    if name in ("smart", "smart2", "smart3") and os.environ.get("HZ_NO_CHI"):
-        pol.enable_chi = False
-    return pol
+    # 注意：策略开关（HZ_NO_CHI / HZ_NO_CHASE / HZ_NO_BAOTOU）**都是类级读 env**，
+    # 不要在这里改成实例属性 —— 每桌重建用 `type(policy)()`，实例级设置会被丢掉。
+    return POLICIES[name]()
 
 
 def _logger(debug: bool):
@@ -97,7 +95,11 @@ class TestRoomLoop(TournamentBot):
             return asyncio.create_task(pl.run()), pl
 
         # 逐桌监督（与锦标赛/自由对战共用一份）：异常立即重连 + 心跳兜底，不再只是 try/except 吞掉
-        await supervise_tables(_spawn, new, role=self.cfg.role, fails=self._fails)
+        _fin, _aband = await supervise_tables(_spawn, new, role=self.cfg.role,
+                                             fails=self._fails)
+        if _aband:
+            log.warning("[%s] %d 桌重试用尽被放弃：%s", self.cfg.role, len(_aband),
+                        sorted(_aband))
 
     async def run(self):
         if not self.stop_after_rounds:

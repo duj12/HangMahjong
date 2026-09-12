@@ -73,7 +73,11 @@ async def _free_session(cfg: PlayerConfig, policy: Policy):
                 # 某桌一结束就处理——正常则记 done，异常则**立即重连**，不等其余桌
                 #（旧写法 gather(..., return_exceptions=True) 要等 10 桌全跑完才体检，
                 #  中途死掉的桌会静默几分钟、服务端全程代打 = "一直摸切"）。
-                done |= await supervise_tables(_spawn, new, role=cfg.role, fails=fails)
+                fin, aband = await supervise_tables(_spawn, new, role=cfg.role, fails=fails)
+                done |= fin | aband        # 两者都表示"这桌不用再管"；但只把 fin 当"打完"
+                if aband:
+                    log.warning("[%s] %d 桌重试用尽被放弃（不计入完成）：%s",
+                                cfg.role, len(aband), sorted(aband))
             else:
                 idle += 1
                 if idle % 15 == 0:

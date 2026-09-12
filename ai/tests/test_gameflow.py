@@ -373,13 +373,14 @@ class SuperviseTablesTest(unittest.IsolatedAsyncioTestCase):
             return asyncio.create_task(fn()), pl
 
         fails: dict[str, int] = {}
-        done = await supervise_tables(_spawn, ["a", "b"], role="测", fails=fails,
-                                      poll_secs=0.05, heartbeat=99)
+        done, abandoned = await supervise_tables(_spawn, ["a", "b"], role="测", fails=fails,
+                                                 poll_secs=0.05, heartbeat=99)
         # b 重连后【先于】慢桌 a 完成 → 证明没等 a
         self.assertEqual(order[0], "b-retry", order)
         self.assertEqual(state["b"], 2)
         self.assertEqual(fails, {"b": 1})
         self.assertEqual(done, {"a", "b"})
+        self.assertEqual(abandoned, set())        # 两桌最终都正常结束，没有放弃的
 
     async def test_gives_up_after_max_fails(self):
         from hzbot.net.supervise import supervise_tables
@@ -393,10 +394,33 @@ class SuperviseTablesTest(unittest.IsolatedAsyncioTestCase):
             return asyncio.create_task(_always_dies()), SimpleNamespace(_last_seen=time.monotonic())
 
         fails: dict[str, int] = {}
-        done = await supervise_tables(_spawn, ["c"], role="测", fails=fails,
-                                      max_fails=3, poll_secs=0.02, heartbeat=99)
+        done, abandoned = await supervise_tables(_spawn, ["c"], role="测", fails=fails,
+                                                 max_fails=3, poll_secs=0.02, heartbeat=99)
         self.assertEqual(n["c"], 3)               # 重试到上限就停
-        self.assertIn("c", done)
+        # 关键：**放弃**必须与**正常结束**分开 —— 旧版把两者混进同一个集合，调用方打印
+        # "已打 N 场"时会把放弃的桌也算成打完了。
+        self.assertEqual(abandoned, {"c"})
+        self.assertNotIn("c", done)
+
+    async def test_cancelled_table_does_not_crash_supervisor(self):
+        # `Task.exception()` 对**被取消**的 task 会抛 CancelledError —— 不守卫的话监督器自己会挂
+        from hzbot.net.supervise import supervise_tables
+        tk_holder = {}
+
+        async def _cancel_self():
+            tk_holder["t"].cancel()
+            await asyncio.sleep(1)
+
+        def _spawn(gid):
+            tk = asyncio.create_task(_cancel_self())
+            tk_holder["t"] = tk
+            return tk, SimpleNamespace(_last_seen=time.monotonic())
+
+        fails: dict[str, int] = {}
+        done, abandoned = await supervise_tables(_spawn, ["x"], role="测", fails=fails,
+                                                 max_fails=3, poll_secs=0.02, heartbeat=99)
+        self.assertEqual(abandoned, {"x"})        # 取消 → 归入放弃，而不是把监督器打挂
+        self.assertEqual(done, set())
 
 
 class SubmitNeverRaisesTest(unittest.IsolatedAsyncioTestCase):
@@ -439,6 +463,75 @@ class SubmitNeverRaisesTest(unittest.IsolatedAsyncioTestCase):
         # 非 ApiError（如载荷解析炸了）也不能抛
         p = self._mk(RuntimeError("boom"))
         self.assertFalse(await p._submit({"action": "discard", "tile": "1w"}))
+
+
+class SubmitFailEscalationTest(unittest.IsolatedAsyncioTestCase):
+    """连续提交失败到阈值 → 抛 `TableUnhealthy`，让监督层重连本桌（2026-09-12）。
+
+    **为什么需要**：`_submit` 对所有异常返回 False（不抛）修好了"异常打死桌"，但引入了
+    对称风险 —— **"每次提交都失败"的桌既不抛、也不死**：主循环照转、心跳正常、监督层看不到
+    异常、不会重连 → 服务端全程代打（正是要消灭的"一直摸切"）。所以判失败要有计数、
+    到阈值就主动升级成异常，把"沉默失败"重新变成"监督层看得见的失败"。
+
+    单次失败仍返回 False（走上层重同步），**只有连续才升级** —— 别把正常重试打成重连。
+    """
+
+    def _mk(self, results):
+        """results: 每次 post 的返回值；Exception 实例表示抛它。"""
+        from hzbot.net.game_loop import GamePlayer
+
+        class _Client:
+            def __init__(self):
+                self.n = 0
+
+            async def post(self, path, body):
+                r = results[min(self.n, len(results) - 1)]
+                self.n += 1
+                if isinstance(r, Exception):
+                    raise r
+                return r
+
+            async def get(self, path, **kw):
+                raise AssertionError("不应触发快照拉取")
+
+        cfg = SimpleNamespace(role="测", rules={"config": {"M": 2}})
+        p = GamePlayer(_Client(), "g1", HzPolicy(), cfg)
+        p.seat, p.round_no = 0, 1
+        p.hand = ["1w"] * 13
+        return p
+
+    async def test_single_failure_returns_false(self):
+        from hzbot.net.http import ApiError
+        p = self._mk([ApiError(500, {"error": "INTERNAL"})])
+        self.assertFalse(await p._submit({"action": "discard", "tile": "1w"}))
+
+    async def test_consecutive_failures_escalate(self):
+        from hzbot.net.game_loop import TableUnhealthy, _SUBMIT_FAIL_LIMIT
+        from hzbot.net.http import ApiError
+        p = self._mk([ApiError(500, {"error": "INTERNAL"})])
+        for _ in range(_SUBMIT_FAIL_LIMIT - 1):
+            self.assertFalse(await p._submit({"action": "discard", "tile": "1w"}))
+        with self.assertRaises(TableUnhealthy):     # 到阈值 → 升级成异常
+            await p._submit({"action": "discard", "tile": "1w"})
+
+    async def test_success_resets_counter(self):
+        from hzbot.net.game_loop import _SUBMIT_FAIL_LIMIT
+        from hzbot.net.http import ApiError
+        boom = ApiError(500, {"error": "INTERNAL"})
+        # 失败 ×(limit-1) → 成功 → 再失败 ×(limit-1)：都不该升级（计数已被成功清零）
+        seq = [boom] * (_SUBMIT_FAIL_LIMIT - 1) + [{}] + [boom] * (_SUBMIT_FAIL_LIMIT - 1)
+        p = self._mk(seq)
+        for i in range(len(seq)):
+            ok = await p._submit({"action": "discard", "tile": "1w"})
+            self.assertEqual(ok, i == _SUBMIT_FAIL_LIMIT - 1, f"第 {i} 次")
+        self.assertEqual(p._submit_fails, _SUBMIT_FAIL_LIMIT - 1)   # 成功那次清零了，之后只累计到 limit-1
+
+    async def test_409_does_not_count(self):
+        from hzbot.net.http import ApiError
+        p = self._mk([ApiError(409, {"error": "INVALID_ACTION"})] * 10)
+        for _ in range(10):                          # 409 = 窗关了，正常，不该累计
+            self.assertFalse(await p._submit({"action": "discard", "tile": "1w"}))
+        self.assertEqual(p._submit_fails, 0)
 
 
 class SseDefaultTest(unittest.TestCase):

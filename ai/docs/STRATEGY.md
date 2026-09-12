@@ -164,8 +164,9 @@
 - **副露后进爆头听**：碰/吃后若能"弃一张非白 → 立即 `win_any_draw`"→ 弃那张进爆头听；
   须 `has_draw_chance`（活墙 ≥4）才有意义。
 - 否则按 **进张面最窄**切（对子 < 坎/边 < 两面），保持听牌、留 ≥1 白（`claim_reform`）。
-- 守卫：**承诺七对不 open**（见 §8"不自洽"）；绝张不碰；`HZ_NO_CHI=1` 禁吃（⚠️ 仅对
-  smart/smart2/smart3 生效，不含 smart1/smart4）；抓打圈不 claim；吃 ≤2 摊。
+- 守卫：**承诺七对不 open**（见 §8"不自洽"）；绝张不碰；`HZ_NO_CHI=1` 禁吃
+  （**类级读 env**：每桌重建走 `type(policy)()`，实例级设置会丢 —— 见 PROGRESS
+  「10 桌隔离与单桌自愈」）；抓打圈不 claim；吃 ≤2 摊。
 
 ### E. 弃张切法（`ev._most_expendable`）
 - 判胡点追番弃胡时的平手弃张：**字牌 → 孤张/边张 → 两面**依次优先切，**保留两面活搭**，
@@ -237,9 +238,8 @@
 - **热启动/手牌记忆**：上一手最佳拆块+白角色缓存，邻近手增量重验（减少每手全搜与相邻回合抖动）。
 - **P4 续**：MC rollout 提速（消融已做，结论**保持默认关闭**）+ 更稀的高杠杆触发态。
 - **P6**：MC 教师→BC→对手池（需 GPU/torch，依赖 P4 产数据）。
-- **真服对拍**：服务端 `wall_remaining` 是否含牌底 20 张死牌（net 侧已加**运行时自校准**，
-  局初 `raw>64` 即证明含 → 自动切 `tail=20`；`HZ_NET_TAIL` 可强制覆盖）；连庄口径可用
-  `round_ended.dealer` 对拍。
+- ~~真服对拍 `wall_remaining` 是否含死牌~~ **已结案（2026-09-12）**：实测局初 `raw=83 > 64`
+  → 服务端**含**牌底 20 张，net 自校准已切 `tail=20`。连庄口径仍可用 `round_ended.dealer` 对拍。
 
 > 参考库：`/Users/mac/Code/mahjong-refs/`（非 git 仓库，13 项）——MahjongRepository(已 vendored 向听)、
 > white0dew/majiang(进张/癞子思路)、esrrhs/majiang_algorithm(判胡/听牌)、CommitHu/Hangzhou-Mahjong-AI

@@ -47,8 +47,23 @@ _DEAD_WALL = 20
 _WALL_AFTER_DEAL = 136 - 4 * 13                 # = 84：发牌后整墙余量
 _WALL_MAX_IF_LIVE_ONLY = _WALL_AFTER_DEAL - _DEAD_WALL   # = 64：若已扣死牌，局初上限
 
+# 连续提交失败到几次就判定本桌已废（抛 TableUnhealthy 让监督层重连）。
+# 取 3：单次抖动/瞬时 5xx 仍能靠上层重同步自愈，连续 3 次才说明是系统性问题。
+_SUBMIT_FAIL_LIMIT = 3
+
 
 class GameOverSignal(Exception):
+    pass
+
+
+class TableUnhealthy(Exception):
+    """本桌**连续提交失败**到阈值 —— 主动抛出，让监督层（`net/supervise`）重连本桌。
+
+    为什么需要它：`_submit` 对所有异常一律 `return False`（不抛）是对的 —— 抛出去会打死整张桌。
+    但那样一来，**"每次提交都失败"的桌既不抛、也不死**：主循环照转（心跳正常）、
+    监督层看不到异常、不会重连 → 服务端全程超时代打（正是 2026-09-12 那次"一直摸切"的症状）。
+    所以判失败要**有计数、到阈值就主动升级成异常**，把"沉默失败"重新变成"可被监督层看见的失败"。
+    """
     pass
 
 
@@ -142,6 +157,9 @@ class GamePlayer:
         self._sse_ingest = os.environ.get("HZ_SSE_INGEST", "1") != "0"
         self._short_back = 0.0            # 短拉失败后的指数退避游标（见主循环）
         self._last_seen = time.monotonic()   # 最近一次活着/心跳的时刻（main_free 心跳监控用）
+        # 连续提交失败计数：409（窗关了，正常）不计；其余错误累加，到 _SUBMIT_FAIL_LIMIT
+        # 主动抛 TableUnhealthy 让监督层重连（见该类 docstring）。成功即清零。
+        self._submit_fails = 0
         # 局间（round_ended → 新局首快照）改挂【长轮询】：门户 §2.1 明说"发牌那一刻
         # **挂起中的轮询**被唤醒并收到新局全量快照"——而 notify 的推帧清单是
         # 出牌/摸牌/吃/碰/杠/胡/流局/超时，**不含"发牌"**。改 SSE 后若继续等 notify，
@@ -1214,6 +1232,7 @@ class GamePlayer:
             if action.get("action") == "hu":
                 log.warning("[%s] %s hu 提交响应: %s", self.cfg.role, self.gid,
                             str(resp)[:200])
+            self._submit_fails = 0        # 提交成功 → 连续失败计数清零
             log.info("[%s] %s 提交 %s", self.cfg.role, self.gid, action)
             return True
         except ApiError as e:
@@ -1231,10 +1250,26 @@ class GamePlayer:
             # 在这里 raise 了 —— 抛出会穿过 main_free 的 gather 干掉整张桌（实测 2026-09-12
             # 房 a_7ddc43630682 的 b1 桌就这样静默死掉 5 分钟，服务端全程代打 = 一直摸切）。
             # 当作"没提交上"返回 False，由上层重同步/重试兜底。
-            log.error("[%s] %s 提交 %s 失败（视为未提交，不抛）: %s",
-                      self.cfg.role, self.gid, action, e)
+            log.error("[%s] %s 提交 %s 失败（%d/%d）: %s",
+                      self.cfg.role, self.gid, action, self._submit_fails + 1,
+                      _SUBMIT_FAIL_LIMIT, e)
+            self._note_submit_fail()
             return False
         except Exception as e:  # noqa: BLE001 同上：任何异常都不能打死整张桌
-            log.error("[%s] %s 提交 %s 异常（视为未提交，不抛）: %r",
-                      self.cfg.role, self.gid, action, e)
+            log.error("[%s] %s 提交 %s 异常（%d/%d）: %r",
+                      self.cfg.role, self.gid, action, self._submit_fails + 1,
+                      _SUBMIT_FAIL_LIMIT, e)
+            self._note_submit_fail()
             return False
+
+    def _note_submit_fail(self):
+        """记一次提交失败；连续到阈值就抛 TableUnhealthy 让监督层重连本桌。
+
+        单次失败（含 5xx）仍按"没提交上"返回 False、走上层重同步 —— 不打散正常重试；
+        只有**连续**失败才说明这张桌已经废了（例如载荷性 4xx/服务端持续 5xx），
+        这时"活着但一直提交不上"比"死掉被重连"更糟（服务端会全程代打）。
+        """
+        self._submit_fails += 1
+        if self._submit_fails >= _SUBMIT_FAIL_LIMIT:
+            raise TableUnhealthy(
+                f"{self.gid} 连续 {self._submit_fails} 次提交失败 → 交监督层重连")

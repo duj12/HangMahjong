@@ -121,6 +121,9 @@ class TournamentBot:
 
     async def _harvest_running(self):
         """打完当前所有活跃场；期间自动发现决赛加赛新场。"""
+        # 每个 running 阶段都是**新的一批 gid**（含阶段段标识），上一阶段的重试计数对它无意义
+        # —— 不清就会跨场次一直累积。清在这里 = 每阶段重新给每桌 max_fails 次机会。
+        self._fails.clear()
         while True:
             act = await self._active_games()
             new = [g for g in act if g not in self._done_games]
@@ -134,7 +137,11 @@ class TournamentBot:
                 pl = GamePlayer(self.client, gid, type(self.policy)(), self.cfg)
                 return asyncio.create_task(pl.run()), pl
 
-            done = await supervise_tables(_spawn, new, role=self.cfg.role, fails=self._fails)
+            done, aband = await supervise_tables(_spawn, new, role=self.cfg.role,
+                                                fails=self._fails)
+            if aband:
+                log.warning("[%s] %d 桌重试用尽被放弃：%s", self.cfg.role, len(aband),
+                            sorted(aband))
             for gid in new:
                 self._done_games.add(gid)
             if done:

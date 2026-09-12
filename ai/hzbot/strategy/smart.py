@@ -49,9 +49,12 @@ class SmartPolicy(Policy):
     hu_on_win = True
     claims = True
     gangs = True
-    # 是否允许吃(chi)。离线/排位默认 True；线上真服 chi 载荷未对拍时置 False，
-    # 避免每吃必 409+重同步的系统性 handicap（见 main._build_policy 的 HZ_NO_CHI）。
-    enable_chi = True
+    # 是否允许吃(chi)。离线/排位默认 True；`HZ_NO_CHI=1` 关闭（历史遗留的线上逃生门，
+    # 现在 chi 已对拍、达成率 84%+，基本不用）。
+    # **必须类级读 env**（与 enable_chase/enable_baotou_chase 同款）：每桌重建走
+    # `type(policy)()` 无参构造，旧写法在 `main._build_policy` 里 `pol.enable_chi = False`
+    # 是**实例级**设置 → 重建后拿回类默认 True → **HZ_NO_CHI 在锦标赛/测试房被静默忽略**。
+    enable_chi = os.environ.get("HZ_NO_CHI") != "1"
     # P3b：自家回合杠时机 / 副露走 value_claim / value_gang；discard 侧保护“捏着的杠张”
     hold_quad = True
     # 弃牌版别：v2=旧版门控进张（A/B 基线，对应“smart”）；v3=去门控存量化进张（smart3）
