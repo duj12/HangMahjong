@@ -47,6 +47,7 @@ def _mk_client(conc: int, delay=0.05):
     c = H.Client.__new__(H.Client)          # 不走 __init__（避免真建 httpx/令牌）
     c._client = _StubHTTP(delay)
     c._conc = asyncio.Semaphore(conc)
+    c._probes = {}                           # 分段探针容器（http._probe 用）
     c._tok_lock = asyncio.Lock()
     c._tokens = 10 ** 6                      # 令牌桶给足，隔离出"并发闸"这一个变量
     c._tok_last = time.monotonic()

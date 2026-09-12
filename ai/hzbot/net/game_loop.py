@@ -255,7 +255,17 @@ class GamePlayer:
             log.debug("[%s] %s 吃窗定时器异常: %r", self.cfg.role, self.gid, e)
 
     async def _poll(self, seq: int):
-        return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}", timeout=45.0)
+        """长轮询一轮的完整耗时（**在任务内部量**，不含我们的批处理耗时）。
+
+        = 令牌桶等待 + 并发槽排队 + 长轮询挂起（等下一个事件）。三者都在这里面，
+        与 http 层的分段探针（`GET_bucket` / `GET_conc` / `GET_net`）对起来就知道卡在哪层。
+        健康时它应≈本桌的事件间隔（~1s）；若经常 2~5s，说明这桌在排队而不是在等事件。
+        """
+        t0 = time.monotonic()
+        try:
+            return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}", timeout=45.0)
+        finally:
+            self._probe_add("poll_rt", (time.monotonic() - t0) * 1000.0)
 
     async def _poll_short(self, seq: int):
         """短超时拉增量（不挂长轮询）：无新事件→超时→返回 None（当作无事，稍后再拉）。
