@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# 自由对战·连续轮（无人值守）——带看门狗。
+#
+#   ./run_free_forever.sh [日志目录]     日志目录默认 logs/free_forever_<日期>_<时分>
+#
+# 停止：touch <日志目录>/STOP  → 当前轮打完后不再开新轮（轮间检查，不打断在跑的那一局）
+#       急停：pkill -f run_free_forever.sh; pkill -f hzbot.main_free
+#
+# 三层保护：
+#   1) 开局前探 /api/me —— 不通就指数退避（30→600s 封顶），**不烧轮次**；
+#      令牌无效(401/403) 直接退出，不空转整夜。
+#   2) 单轮 <MIN_ROUND_SEC 视为无效（未开赛 / 网络不可达）→ 不计轮 + 退避。
+#      依据：2026-09-12 03:32 断网，17 轮各 ~5s 全烧光（日志只有 GET=1 POST=0）。
+#   3) 看门狗：会话日志 STALL_SECS 秒无增长 → 判定卡死 → 杀掉本会话重开。
+#      依据：2026-09-13 通宵轮，10 桌打完终局后客户端静默挂住——进程活着、%CPU 0、
+#      日志一行不出（socket 停在代理的 CLOSED 连接上，整晚 NETWORK 错误 0 次）。
+#      没有这层，脚本会一直 wait 到天亮。
+set -u
+
+D="${1:-logs/free_forever_$(date '+%m%d_%H%M')}"
+AI_DIR=/Users/mac/Code/HangMahjong/ai
+PY=/opt/miniconda3/envs/hzbot/bin/python
+TOKEN_FILE="${TOKEN_FILE:-tokens_free.json}"
+POLICY="${POLICY:-smart3}"
+SERVER="${HZ_SERVER:-https://10.240.169.190:18080}"
+
+mkdir -p "$D"
+D="$(cd "$D" && pwd)"                 # 转绝对路径：脚本会 cd 到 ai/
+LOG="$D/run.log"
+STOP="$D/STOP"
+
+MAX_HOURS="${MAX_HOURS:-12}"          # 兜底上限，防止忘了停
+MAX_FAIL="${MAX_FAIL:-30}"            # 连续失败上限（网络长时间不通就放弃）
+MIN_ROUND_SEC="${MIN_ROUND_SEC:-90}"  # 单轮最短有效时长
+STALL_SECS="${STALL_SECS:-180}"       # 看门狗：日志多久无增长算卡死
+POLL_SECS="${POLL_SECS:-30}"          # 看门狗巡检间隔
+
+cd "$AI_DIR" || { echo "找不到 $AI_DIR" >&2; exit 1; }
+
+_token() { python3 -c "import json;print(list(json.load(open('$TOKEN_FILE')).values())[0])"; }
+
+# 返回 0=可开局；1=网络不通（退避重试）；2=令牌无效（该退出）
+probe() {
+  local code
+  code=$(curl -sk -m 10 -o /dev/null -w '%{http_code}' \
+          -H "Authorization: Bearer $(_token)" "$SERVER/api/me" 2>/dev/null)
+  case "$code" in
+    200) return 0 ;;
+    401|403) echo "令牌无效（HTTP $code）——请更新 $TOKEN_FILE" >&2; return 2 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 跑一轮会话，带看门狗。日志超过 STALL_SECS 秒没增长就杀掉重开。
+run_one_session() {
+  /usr/bin/caffeinate -dims "$PY" -m hzbot.main_free \
+      --tokens "$TOKEN_FILE" --policy "$POLICY" >> "$LOG" 2>&1 &
+  local pid=$! last=0 stall=0 size
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$POLL_SECS"
+    kill -0 "$pid" 2>/dev/null || break
+    size=$(wc -c < "$LOG" | tr -d ' ')
+    if [ "$size" -le "$last" ]; then
+      stall=$(( stall + POLL_SECS ))
+      if [ "$stall" -ge "$STALL_SECS" ]; then
+        echo "  ⚠ 看门狗：会话日志 ${stall}s 无增长 → 判定卡死，杀掉本会话重开" >> "$LOG"
+        pkill -TERM -P "$pid" 2>/dev/null      # caffeinate 的子进程 = python
+        kill -TERM "$pid" 2>/dev/null
+        sleep 5
+        pkill -KILL -P "$pid" 2>/dev/null
+        kill -KILL "$pid" 2>/dev/null
+        break
+      fi
+    else
+      stall=0; last=$size
+    fi
+  done
+  wait "$pid" 2>/dev/null
+}
+
+START_TS=$(date +%s)
+round=0; fails=0; backoff=30
+echo "================ 连续对战启动 $(date '+%F %T') · commit=$(git -C "$AI_DIR/.." rev-parse --short HEAD) · policy=$POLICY · 上限 ${MAX_HOURS}h ================" >> "$LOG"
+
+while :; do
+  [ -f "$STOP" ] && { echo "================ 检测到 STOP：不再开新轮（已完成 $round 轮）$(date '+%F %T') ================" >> "$LOG"; break; }
+  if [ $(( ($(date +%s) - START_TS) / 3600 )) -ge "$MAX_HOURS" ]; then
+    echo "================ 已达 ${MAX_HOURS}h 上限，收工（已完成 $round 轮）$(date '+%F %T') ================" >> "$LOG"; break
+  fi
+
+  probe; rc=$?                      # 0=可开局 / 1=网络不通 / 2=令牌无效
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 2 ]; then
+      echo "================ 令牌无效，退出 $(date '+%F %T') ================" >> "$LOG"; break
+    fi
+    fails=$(( fails + 1 ))
+    echo "---- $(date '+%F %T') 平台探测失败（连续第 $fails 次），退避 ${backoff}s ----" >> "$LOG"
+    [ "$fails" -ge "$MAX_FAIL" ] && { echo "================ 连续 $MAX_FAIL 次探测失败，放弃 $(date '+%F %T') ================" >> "$LOG"; break; }
+    sleep "$backoff"; backoff=$(( backoff * 2 )); [ "$backoff" -gt 600 ] && backoff=600
+    continue
+  fi
+  fails=0; backoff=30
+
+  round=$(( round + 1 ))
+  t0=$(date +%s)
+  echo "================ 第 $round 轮开始 $(date '+%F %T') ================" >> "$LOG"
+  run_one_session
+  code=$?
+  dt=$(( $(date +%s) - t0 ))
+  { echo "================ 第 $round 轮结束 $(date '+%F %T') exit=$code 耗时=${dt}s"; } >> "$LOG"
+
+  if [ "$dt" -lt "$MIN_ROUND_SEC" ]; then
+    round=$(( round - 1 ))
+    fails=$(( fails + 1 ))
+    echo "  ⚠ 本轮仅 ${dt}s（疑似网络不可达/未开赛）——不计入完成轮数，退避 ${backoff}s" >> "$LOG"
+    [ "$fails" -ge "$MAX_FAIL" ] && { echo "  连续无效轮过多，放弃" >> "$LOG"; break; }
+    sleep "$backoff"; backoff=$(( backoff * 2 )); [ "$backoff" -gt 600 ] && backoff=600
+  else
+    fails=0; backoff=30
+    sleep 20
+  fi
+done
+
+echo "================ 连续对战结束：有效 $round 轮，历时 $(( ($(date +%s) - START_TS) / 60 )) 分钟 $(date '+%F %T') ================" >> "$LOG"
