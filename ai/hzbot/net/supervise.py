@@ -68,11 +68,28 @@ async def supervise_tables(spawn, gids, *, role: str, fails: dict[str, int],
                 log.error("[%s] %s 单桌异常退出 → 立即重连（第 %d/%d 次）: %r",
                           role, gid, fails[gid], max_fails, exc)
                 pending.add(_spawn(gid))
-        for tk in list(pending):                  # 心跳：活着但僵死
+        for tk in list(pending):                  # 心跳：活着但僵死 → 取消并重连
+            if tk not in live:
+                continue
             gid, pl = live[tk]
             gap = time.monotonic() - getattr(pl, "_last_seen", 0)
-            if gap > heartbeat:
-                log.warning("[%s] %s 心跳告警：%.0fs 无动作（任务未结束=%s）",
-                            role, gid, gap, not tk.done())
-                pl._last_seen = time.monotonic()  # 重置，避免每 poll_secs 刷屏
+            if gap <= heartbeat:
+                continue
+            # **只告警是不够的**：僵死的桌会一直卡到本局结束，期间服务端每手 3s 超时代打
+            # —— 正是监督层要防的「一直摸切」，可旧写法只 `log.warning` + 重置计时器。
+            # 实测 2026-09-13 通宵轮：`a_959df2718951_r1_b4_t0` 连告警 7 次（15:02→15:11，
+            # 每 60~74s 一次）、期间代打 4 次，一直卡到本局打完才自己缓过来。
+            # 现在与「任务抛异常」走同一条自愈路径：计一次 fails → 取消 → 重连。
+            fails[gid] = fails.get(gid, 0) + 1
+            pending.discard(tk)
+            live.pop(tk, None)
+            tk.cancel()
+            if fails[gid] >= max_fails:
+                abandoned.add(gid)
+                log.error("[%s] %s 心跳僵死 %.0fs 且重试用尽（%d/%d）→ 放弃本桌",
+                          role, gid, gap, fails[gid], max_fails)
+            else:
+                log.warning("[%s] %s 心跳僵死 %.0fs（任务未结束）→ 取消并重连（%d/%d）",
+                            role, gid, gap, fails[gid], max_fails)
+                pending.add(_spawn(gid))
     return done, abandoned
