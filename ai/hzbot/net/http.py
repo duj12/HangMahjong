@@ -33,12 +33,6 @@ ACT_CONC_WAIT = float(os.environ.get("HZ_ACT_CONC_WAIT", "0.15"))
 # 动作 POST 吃到 429 后的退避（秒）。服务端给的建议退避是 1s，但碰/吃窗口只有 1s
 # —— 老实退 1s 等于判死刑（实测 M10 下 429 达 ~9/分钟，每次瞎 1 秒）。故动作改短退避。
 ACT_429_BACKOFF = float(os.environ.get("HZ_ACT_429_BACKOFF", "0.1"))
-# SSE（/notify）的读超时（秒）——**两次数据之间**的上限，不是整条流的寿命。
-# 必须有限：`timeout=None` 会在 TCP 半开时让 `aiter_lines()` 永久阻塞 —— 不抛错、不返回、
-# 不触发重连，整局静默卡死。实测 2026-09-13 通宵轮：10 桌都打完终局后日志再无一行、
-# 进程 %CPU 0、socket 停在代理的 CLOSED 连接上，而整晚 NETWORK 错误 0 次。
-# 服务端会发 ':' keepalive，正常流远不会触发；真超时也只是让 `_notify_loop` 退避 1s 重连。
-SSE_READ_TIMEOUT = float(os.environ.get("HZ_SSE_READ_TIMEOUT", "60"))
 
 
 class ApiError(Exception):
@@ -228,15 +222,9 @@ class Client:
         return await self.request("POST", path, body=body, timeout=timeout, urgent=True)
 
     async def sse_frames(self, path: str):
-        """消费 /api/games/{id}/notify 的 SSE 流，逐帧 yield（dict 或原样 payload）。
-
-        **必须带有限读超时**（`SSE_READ_TIMEOUT`）：`timeout=None` 时 TCP 半开（经代理尤其常见）
-        会让 `aiter_lines()` 永久阻塞——不抛错、不返回、不触发重连，整局静默卡死（见常量注释）。
-        超时抛 `httpx.ReadTimeout`，由 `_notify_loop` 的 `except Exception` 接住并退避重连。
-        """
+        """消费 /api/games/{id}/notify 的 SSE 流，逐帧 yield（dict 或原样 payload）。"""
         url = self._client.base_url.join(path)
-        _t = httpx.Timeout(SSE_READ_TIMEOUT, connect=10.0)
-        async with self._client.stream("GET", str(url), timeout=_t) as resp:
+        async with self._client.stream("GET", str(url), timeout=None) as resp:
             async for line in resp.aiter_lines():
                 line = line.strip()
                 if not line.startswith("data:"):
