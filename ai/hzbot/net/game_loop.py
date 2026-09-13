@@ -143,6 +143,7 @@ class GamePlayer:
         self._round_t0 = 0.0              # 本局开始时刻（monotonic）
         self._my_discards = 0             # 本局我方已打出的手数（含被代打的）
         self._last_event_at = 0.0         # 最近一次成功 apply 事件的时刻（"我的视野多旧"）
+        self._last_closed_ms = 0.0        # 最近一次摄入闭环时长（"弃牌晚"归因用）
         self._last_act = None             # 最近一次成功提交的动作（代打现场用）
         self._want_chi = None             # 想吃但等 response_chi：{tile,key,consumes}
         self._window_busy = False         # 吃窗判定 single-flight
@@ -337,7 +338,7 @@ class GamePlayer:
         res = await self.client.get(f"/api/games/{self.gid}/state?seq=0", timeout=20.0)
         return Board(res.get("snapshot") or {})
 
-    async def _decide_snapshot_turn(self, b: Board) -> bool:
+    async def _decide_snapshot_turn(self, b: Board, where: str = "?") -> bool:
         """快照揭示“轮到我出牌/庄家开牌”却未走 tile_drawn 事件 → 补一次决策。
 
         吞牌场景：中途 seq=0 快照把 cursor 跳到最新后，自己的摸牌事件不会再增量投递，
@@ -354,10 +355,11 @@ class GamePlayer:
         catch = bool((b.god or {}).get("catch_play"))
         # `距上次事件 Xms` = 我方视野的陈旧度。这条兜底路径按定义就是"事件没到、靠快照补"，
         # 所以这个值直接量出"我们落后了多少"——越大越说明自家事件投递在丢/在晚。
-        # （原先这里打的是"本局已过Xms"，但 `_round_t0` 刚在 `_sync` 里重置、本函数紧接着
-        #  调用，恒为 0，量不到任何东西。）
-        log.info("[%s] %s 快照揭示轮到我(摸牌被吞) → 补决策 手=%d drawn=%s 距上次事件%.0fms",
-                 self.cfg.role, self.gid, len(self.hand), b.drawn_tile,
+        # `[where]` 是调用来源，用来分辨是哪条路径把 cursor 推过去了（吞牌的机制）：
+        # 「局初」「重同步后」走 `_full_snapshot`、「批次内快照」「吞牌兜底」都在设
+        # `cursor = res["seq"]` —— 那一跳就是自家 tile_drawn 被吞的地方。
+        log.info("[%s] %s 快照揭示轮到我(%s, 摸牌被吞) → 补决策 手=%d drawn=%s 距上次事件%.0fms",
+                 self.cfg.role, self.gid, where, len(self.hand), b.drawn_tile,
                  (time.monotonic() - self._last_event_at) * 1000.0 if self._last_event_at else -1.0)
         await self._decide(_Turn(list(self.hand), b.drawn_tile or None, catch, self.melds))
         return True
@@ -368,7 +370,7 @@ class GamePlayer:
         log.info("[%s] 进入比赛 %s", self.cfg.role, self.gid)
         board = await self._full_snapshot()
         self._sync(board)
-        await self._decide_snapshot_turn(board)   # 初始：若已是我的回合（含庄家开牌）即决策
+        await self._decide_snapshot_turn(board, "局初")   # 初始：若已是我的回合（含庄家开牌）即决策
         notify_task = asyncio.create_task(self._notify_loop())
         closed_at = None   # 上批真实内容的处理起点（测“处理→决策→再武装”的摄入闭环时长）
         prefetch: asyncio.Task | None = None   # 已发出、待消费的长轮询（流水线重武装，见下）
@@ -377,6 +379,7 @@ class GamePlayer:
                 self._last_seen = time.monotonic()   # 心跳：主循环每转一圈就算"活着"
                 if closed_at is not None:
                     closed_ms = (time.monotonic() - closed_at) * 1000.0
+                    self._last_closed_ms = closed_ms   # 供「弃牌晚」归因（见 _submit）
                     if closed_ms > 1200:
                         # 摄入闭环过长=长轮询重新武装偏晚，新事件会积压到窗口外（服务端代打高危）
                         log.warning("[%s] %s 摄入闭环 %.0fms(>1.2s)——长轮询重武装偏晚，新事件易积压超窗",
@@ -390,7 +393,7 @@ class GamePlayer:
                     try:
                         b = await self._full_snapshot()
                         self._sync(b)
-                        await self._decide_snapshot_turn(b)   # 重同步后若正轮到我 → 补决策
+                        await self._decide_snapshot_turn(b, "重同步后")   # 重同步后若正轮到我 → 补决策
                     except Exception:  # noqa: BLE001
                         pass
                 # 摄入：SSE notify 驱动（不挂长轮询）——等 notify 唤醒或兜底超时，再短拉增量。
@@ -414,7 +417,7 @@ class GamePlayer:
                             self.cursor = res.get("seq", self.cursor)
                             b = Board(snap)
                             self._sync(b)
-                            await self._decide_snapshot_turn(b)
+                            await self._decide_snapshot_turn(b, "批次内快照")
                         self._probe_add("apply", (time.monotonic() - t_ret) * 1000.0)
                         continue
                     # 只在「本地 cursor 落后于 SSE 水位」时才需要拉；否则等帧/兜底，不空拉。
@@ -514,7 +517,7 @@ class GamePlayer:
                     self.cursor = res.get("seq", self.cursor)
                     b = Board(res["snapshot"])
                     self._sync(b)
-                    await self._decide_snapshot_turn(b)   # 吞牌兜底：快照轮到我即决策
+                    await self._decide_snapshot_turn(b, "吞牌兜底")   # 吞牌兜底：快照轮到我即决策
                 else:
                     await self._apply_events(res.get("events") or [])
                 self._probe_add("apply", (time.monotonic() - t_ret) * 1000.0)
@@ -1252,13 +1255,19 @@ class GamePlayer:
 
     async def _submit(self, action: dict) -> bool:
         try:
+            _post_t0 = time.monotonic()
             resp = await self.client.post(f"/api/games/{self.gid}/action", action)
+            _post_ms = (time.monotonic() - _post_t0) * 1000.0
             if action.get("action") == "discard":
                 if self._pending_since is not None:
                     _dt = (time.monotonic() - self._pending_since) * 1000.0
                     if _dt > 1000:
-                        log.warning("[%s] %s 弃牌提交距摸牌 %.0fms(>1s)——决策/复核吃掉大部分出牌窗口",
-                                    self.cfg.role, self.gid, _dt)
+                        # 归因三段：`_dt`（摸牌事件处理完 → POST 返回）本身**不含**摄入延迟，
+                        # 所以拆成 决策 + POST；摄入延迟单列 `摄入闭环` 供对照。
+                        log.warning("[%s] %s 弃牌提交距摸牌 %.0fms(>1s)——"
+                                    "归因[决策 %.0fms + POST %.0fms; 摄入闭环 %.0fms]",
+                                    self.cfg.role, self.gid, _dt,
+                                    self._plan_ms, _post_ms, self._last_closed_ms)
                 self._await_self_discard = True   # 我方弃牌已提交，等对应 tile_discarded 事件
                 self._pending_since = None        # 已行动，不再计入待行动时长
                 self._last_act = f"discard:{action.get('tile')}"
