@@ -247,8 +247,13 @@ class TurnVisibleTest(unittest.TestCase):
         from hzbot.strategy.smart import _pub_counts
         self.assertEqual(_pub_counts(t)[CODE2ID["北"]], 3)
 
-    def test_blind_counts_flip_the_decision(self):
-        """端到端复现：同一手牌，可见计数缺失会把弃张从 北 翻成 5t。"""
+    def test_blind_counts_no_longer_flip_this_hand(self):
+        """端到端：可见计数确实传到了策略（护栏在下面 264-265 的两条断言）。
+
+        这一手曾用来演示「盲计数把弃张从 北 翻成 5t」。2026-09-12 搭子形状层上线后，
+        盲目计数**不再翻转**——北是字牌孤张（BONUS 0.2）比中张 5t（1.0）先切，
+        形状层不依赖存量就独立得出了与真值一致的正解。
+        """
         from hzbot.strategy.smart import _pub_counts, _pick_discard_v3
         melds = [{"kind": "peng", "tiles": ["3b"] * 3},
                  {"kind": "chi", "tiles": ["1w", "2w", "3w"]},
@@ -263,9 +268,8 @@ class TurnVisibleTest(unittest.TestCase):
         # 修复后：_Turn 挂的是 34 维真值 → 弃 北（听口 8 张 > 5t 的 7 张）
         self.assertEqual(vis, p._visible34())
         self.assertEqual(ids2codes([_pick_discard_v3(ids, melds, vis, set())])[0], "北")
-        # 复刻旧 bug（Counter 键列表 → 兜底全 0）：弃张翻成 5t
-        self.assertEqual(_pick_discard_v3(ids, melds, [0] * 34, set()),
-                         CODE2ID["5t"])
+        # 复刻旧 bug（Counter 键列表 → 兜底全 0）：形状层上线后仍是正解 北
+        self.assertEqual(ids2codes([_pick_discard_v3(ids, melds, [0] * 34, set())])[0], "北")
 
 
 class NewRoundLongPollTest(unittest.IsolatedAsyncioTestCase):

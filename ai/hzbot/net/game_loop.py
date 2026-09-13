@@ -1230,6 +1230,11 @@ class GamePlayer:
             tile = act.get("tile")
             if tile not in turn.my_hand:
                 tile = turn.my_hand[-1]
+            # `HZ_DECIDE_DEBUG=1`：把「这手牌切了哪张」打进日志——线上复核切牌质量用。
+            # 默认关（INFO 量级，单桌每局几十行；线上多桌会刷屏）。
+            if os.environ.get("HZ_DECIDE_DEBUG"):
+                log.info("[%s] 决策 %s | 手牌 %s | 切 %s",
+                         self.cfg.role, self.gid, " ".join(turn.my_hand), tile)
             return {"action": "discard", "tile": tile}
         return None
 
