@@ -142,6 +142,7 @@ class GamePlayer:
         # 没有一例 `-1`，说明当时的日志根本照不到庄家起手那一手。
         self._round_t0 = 0.0              # 本局开始时刻（monotonic）
         self._my_discards = 0             # 本局我方已打出的手数（含被代打的）
+        self._last_event_at = 0.0         # 最近一次成功 apply 事件的时刻（"我的视野多旧"）
         self._last_act = None             # 最近一次成功提交的动作（代打现场用）
         self._want_chi = None             # 想吃但等 response_chi：{tile,key,consumes}
         self._window_busy = False         # 吃窗判定 single-flight
@@ -351,11 +352,13 @@ class GamePlayer:
         if len(hand) < 13:
             return False
         catch = bool((b.god or {}).get("catch_play"))
-        # 「本局已过 Xms」= 从开局到这次补决策的间隔。庄家开局第一手若在这里就是几秒级，
-        # 说明新局事件到得太晚（3s 窗口已耗尽，提交必被代打）——开局第一手埋点的另一半。
-        log.info("[%s] %s 快照揭示轮到我(摸牌被吞) → 补决策 手=%d drawn=%s 本局已过%.0fms",
+        # `距上次事件 Xms` = 我方视野的陈旧度。这条兜底路径按定义就是"事件没到、靠快照补"，
+        # 所以这个值直接量出"我们落后了多少"——越大越说明自家事件投递在丢/在晚。
+        # （原先这里打的是"本局已过Xms"，但 `_round_t0` 刚在 `_sync` 里重置、本函数紧接着
+        #  调用，恒为 0，量不到任何东西。）
+        log.info("[%s] %s 快照揭示轮到我(摸牌被吞) → 补决策 手=%d drawn=%s 距上次事件%.0fms",
                  self.cfg.role, self.gid, len(self.hand), b.drawn_tile,
-                 (time.monotonic() - self._round_t0) * 1000.0 if self._round_t0 else -1.0)
+                 (time.monotonic() - self._last_event_at) * 1000.0 if self._last_event_at else -1.0)
         await self._decide(_Turn(list(self.hand), b.drawn_tile or None, catch, self.melds))
         return True
 
@@ -473,7 +476,14 @@ class GamePlayer:
                     self.end_scores = snap.get("scores")
                     net = self.end_scores[self.seat] if (self.end_scores
                                                          and 0 <= self.seat < len(self.end_scores)) else None
-                    self._drain_final_round(res.get("events") or [])   # 补末轮的 round_ended
+                    # 终局补拉一次尾巴：实测（2026-09-14 房 a_da573d4789fc）判终局的那次响应
+                    # `seq=1491` 比 `cursor=1487` 高、`events` 却是 **0** —— 事件是存在的，
+                    # 只是没随这次响应投递。按 cursor 再拉一次增量，把小尾巴（含末局
+                    # round_ended）捞回来。这就是「末局对账 0/84」的正解。
+                    tail_evs = await self._drain_final_tail()
+                    if tail_evs:
+                        self._log_final_batch(tail_evs, "poll-tail")
+                    self._drain_final_round((res.get("events") or []) + tail_evs)   # 补末轮 round_ended
                     self._log_final_batch(res.get("events"), "poll")
                     self._log_final_res(res, "poll")
                     self._warn_pending_hu_probe("poll 终局")
@@ -667,6 +677,8 @@ class GamePlayer:
     async def _apply_events(self, evs):
         self._pending_draw = False
         self._need_discard = False
+        if evs:
+            self._last_event_at = time.monotonic()   # 视野新鲜度（见 _decide_snapshot_turn 的日志）
         for ev in evs:
             self.cursor = max(self.cursor, ev.get("seq", 0))
             etype, seat = ev.get("type"), ev.get("seat", -1)
@@ -1340,6 +1352,21 @@ class GamePlayer:
                 st["baotou"] += 1
             log.info("[%s] %s 我胡 fan=%s detail=%s", self.cfg.role, self.gid,
                      data.get("fan"), det)
+
+    async def _drain_final_tail(self) -> list:
+        """终局时按 `cursor` 再拉一次增量，把小尾巴（含末局 `round_ended`）捞回来。
+
+        实测（2026-09-14 房 `a_da573d4789fc`）判终局那次响应 **`seq` 比 `cursor` 高、
+        `events` 却是 0** —— 事件存在，只是没随那次响应投递。所以末局 `round_ended`
+        不是"服务端没发"，是"没投递给我们"，补拉一次就能拿到。
+
+        补拉失败（超时/429/网络）不影响收尾：返回空，告警兜底照旧打。
+        """
+        try:
+            res = await self._poll_short(self.cursor)
+            return (res or {}).get("events") or []
+        except ApiError:
+            return []
 
     def _log_final_batch(self, evs, where: str):
         """终局收尾诊断：末局对账完全依赖这批 events 里有没有 `round_ended`。

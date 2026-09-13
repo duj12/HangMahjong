@@ -985,3 +985,89 @@ class SubmitResilienceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HeartbeatSelfHealTest(unittest.IsolatedAsyncioTestCase):
+    """心跳僵死必须**自愈**（取消重连），不能只告警。
+
+    实测 2026-09-13 通宵轮 `a_959df2718951_r1_b4_t0` 连告警 **7 次**（15:02→15:11，
+    每 60~74s 一次）、期间**代打 4 次**，一直卡到本局打完才自己缓过来 —— 旧写法只
+    `log.warning` + 重置计时器，桌还是卡着；而服务端每手 3s 超时代打，正是监督层要防的
+    「一直摸切」。
+    """
+
+    async def test_stuck_table_is_cancelled_and_respawned(self):
+        from hzbot.net.supervise import supervise_tables
+        state = {"n": 0}
+
+        async def _stuck():
+            state["n"] += 1
+            if state["n"] == 1:
+                await asyncio.sleep(10)       # 第一轮：僵死（_last_seen 永不刷新）
+            # 重连后正常返回
+
+        def _spawn(gid):
+            pl = SimpleNamespace(_last_seen=time.monotonic())
+            return asyncio.create_task(_stuck()), pl
+
+        fails: dict[str, int] = {}
+        done, abandoned = await supervise_tables(_spawn, ["s"], role="测", fails=fails,
+                                                 poll_secs=0.02, heartbeat=0.05)
+        self.assertEqual(state["n"], 2, "僵死的桌应被取消并重连，而不是只告警")
+        self.assertEqual(fails, {"s": 1})
+        self.assertEqual(done, {"s"})
+        self.assertEqual(abandoned, set())
+
+    async def test_stuck_table_gives_up_after_max_fails(self):
+        """一直僵死 → 到上限就放弃，别无限重连空转。"""
+        from hzbot.net.supervise import supervise_tables
+        state = {"n": 0}
+
+        async def _always_stuck():
+            state["n"] += 1
+            await asyncio.sleep(10)
+
+        def _spawn(gid):
+            return asyncio.create_task(_always_stuck()), SimpleNamespace(_last_seen=time.monotonic())
+
+        fails: dict[str, int] = {}
+        done, abandoned = await supervise_tables(_spawn, ["s"], role="测", fails=fails,
+                                                 max_fails=2, poll_secs=0.02, heartbeat=0.05)
+        self.assertEqual(state["n"], 2)
+        self.assertEqual(abandoned, {"s"})
+        self.assertNotIn("s", done)
+
+
+class FinalTailFetchTest(unittest.IsolatedAsyncioTestCase):
+    """终局补拉尾巴：末局 `round_ended` 靠它拿回来（末局对账 0/84 的正解）。
+
+    实测 2026-09-14 房 `a_da573d4789fc` 判终局那次响应 `seq=1491 > cursor=1487` 但
+    `events=0` —— 事件存在、只是没随那次响应投递。
+    """
+
+    async def test_tail_events_returned(self):
+        p = mk_player(["1w"] * 14)
+        p.cursor = 1487
+        seen = {}
+
+        class _C:
+            async def get(self, path, **kw):
+                seen["path"] = path
+                return {"events": [{"type": "round_ended", "seat": 0, "seq": 1491}],
+                        "seq": 1491}
+
+        p.client = _C()
+        evs = await p._drain_final_tail()
+        self.assertEqual([e["type"] for e in evs], ["round_ended"])
+        self.assertIn("seq=1487", seen["path"], "必须按本地 cursor 拉增量（不是 seq=0）")
+
+    async def test_tail_failure_is_swallowed(self):
+        """补拉失败（超时/429）不能拖垮收尾 —— 返回空，告警兜底照打。"""
+        p = mk_player(["1w"] * 14)
+
+        class _C:
+            async def get(self, path, **kw):
+                raise ApiError(429, {"error": "RATE_LIMITED"})
+
+        p.client = _C()
+        self.assertEqual(await p._drain_final_tail(), [])
