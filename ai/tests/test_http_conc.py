@@ -143,3 +143,59 @@ class ConcGateTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _SSEResp:
+    """最小 SSE 响应替身：async 上下文管理器 + aiter_lines。"""
+
+    def __init__(self, lines):
+        self._lines = lines
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def aiter_lines(self):
+        for l in self._lines:
+            yield l
+
+
+class _SSEStubHTTP:
+    def __init__(self, lines):
+        self.lines = lines
+        self.base_url = _BaseURL()
+        self.timeout_seen = "UNSET"
+
+    def stream(self, method, url, timeout=None):
+        self.timeout_seen = timeout
+        return _SSEResp(self.lines)
+
+
+class SseTimeoutTest(unittest.IsolatedAsyncioTestCase):
+    """SSE（/notify）**必须带有限读超时**（2026-09-13）。
+
+    `timeout=None` 会在 TCP 半开（经代理尤其常见）时让 `aiter_lines()` 永久阻塞——
+    不抛错、不返回、不触发重连。实测通宵轮：10 桌都打完终局后客户端静默挂住，
+    进程活着但 %CPU 0、日志一行不出，socket 停在代理的 CLOSED 连接上，
+    而整晚 `NETWORK` 错误 0 次（是静默阻塞，不是断网）。
+    """
+
+    async def test_sse_stream_timeout_is_finite(self):
+        stub = _SSEStubHTTP([': keepalive', '', 'data: {"seq": 7}'])
+        c = H.Client.__new__(H.Client)
+        c._client = stub
+
+        frames = [f async for f in c.sse_frames("/api/games/x/notify")]
+
+        self.assertEqual(frames, [{"seq": 7}], "非 data: 行（keepalive/空行）应被忽略")
+        self.assertIsNotNone(
+            stub.timeout_seen,
+            "SSE 流不能传 timeout=None：TCP 半开时会永久阻塞整局（不报错、不触发重连）")
+        read = stub.timeout_seen.read
+        self.assertIsNotNone(read, "SSE 必须配有限读超时")
+        self.assertGreater(read, 0)
+
+    def test_default_sse_read_timeout_is_finite(self):
+        self.assertGreater(H.SSE_READ_TIMEOUT, 0)
