@@ -133,6 +133,15 @@ class GamePlayer:
         self._pending_since = None        # 我方摸牌待行动时刻（探测代打/超时）
         self._plan_start = None           # 决策线程开始时刻
         self._plan_ms = 0.0               # 最近一次决策耗时(ms)
+        # ---- 开局第一手埋点（2026-09-14）----
+        # 「新局第一手必晚」是老问题（fe6616d 修过一次），但日志一直**分不出**它和普通
+        # 摸牌后超时：两者都打同一行「疑似服务端代打」，且都以 `距摸牌` 计。
+        # 关键区别是**第几手**：开局第一手（庄家 14 张起手、没有 tile_drawn 事件）如果
+        # 被代打，是"新局事件到得晚"；第 N 手被代打才是普通的窗口超时。
+        # 实测 2026-09-13 那轮 298 次代打全是 `距摸牌 0ms`（有摸牌事件、但事件到得太晚），
+        # 没有一例 `-1`，说明当时的日志根本照不到庄家起手那一手。
+        self._round_t0 = 0.0              # 本局开始时刻（monotonic）
+        self._my_discards = 0             # 本局我方已打出的手数（含被代打的）
         self._last_act = None             # 最近一次成功提交的动作（代打现场用）
         self._want_chi = None             # 想吃但等 response_chi：{tile,key,consumes}
         self._window_busy = False         # 吃窗判定 single-flight
@@ -342,8 +351,11 @@ class GamePlayer:
         if len(hand) < 13:
             return False
         catch = bool((b.god or {}).get("catch_play"))
-        log.info("[%s] %s 快照揭示轮到我(摸牌被吞) → 补决策 手=%d drawn=%s",
-                 self.cfg.role, self.gid, len(self.hand), b.drawn_tile)
+        # 「本局已过 Xms」= 从开局到这次补决策的间隔。庄家开局第一手若在这里就是几秒级，
+        # 说明新局事件到得太晚（3s 窗口已耗尽，提交必被代打）——开局第一手埋点的另一半。
+        log.info("[%s] %s 快照揭示轮到我(摸牌被吞) → 补决策 手=%d drawn=%s 本局已过%.0fms",
+                 self.cfg.role, self.gid, len(self.hand), b.drawn_tile,
+                 (time.monotonic() - self._round_t0) * 1000.0 if self._round_t0 else -1.0)
         await self._decide(_Turn(list(self.hand), b.drawn_tile or None, catch, self.melds))
         return True
 
@@ -462,6 +474,9 @@ class GamePlayer:
                     net = self.end_scores[self.seat] if (self.end_scores
                                                          and 0 <= self.seat < len(self.end_scores)) else None
                     self._drain_final_round(res.get("events") or [])   # 补末轮的 round_ended
+                    self._log_final_batch(res.get("events"), "poll")
+                    self._log_final_res(res, "poll")
+                    self._warn_pending_hu_probe("poll 终局")
                     log.info("[%s] %s 终局 seat=%d 我净=%s 积分=%s",
                              self.cfg.role, self.gid, self.seat, net, self.end_scores)
                     self.policy.on_game_end(self.gid, {"scores": self.end_scores,
@@ -499,6 +514,11 @@ class GamePlayer:
             notify_task.cancel()
             if prefetch is not None:
                 prefetch.cancel()
+            # 走到这里说明 game_ended 在本批里；`_apply_events` 已把同批的末局 round_ended
+            # 处理完才抛出（见那里的注释）。探针还挂着 = 这批确实没有 round_ended。
+            # （原始响应不在这里重复打：`_apply_events` 收到的是 events 列表、没有 res，
+            #   宁可少打一条，也不打拼出来的假字段。实测这条路径 334/334 次都没触发过。）
+            self._warn_pending_hu_probe("apply 终局")
             self.policy.on_game_end(self.gid, {"scores": self.end_scores})
             return
 
@@ -522,6 +542,8 @@ class GamePlayer:
         self._need_discard = False
         if begin:
             self.catch_discarder = -1
+            self._round_t0 = time.monotonic()   # 开局第一手埋点：本局计时/手数起点
+            self._my_discards = 0
             self._claimed.clear()
             self._claimed_tile = (-1, "")
             self._pub.clear()
@@ -652,6 +674,7 @@ class GamePlayer:
             if seat < 0:
                 if etype == "game_ended":
                     self.end_scores = (ev.get("data") or {}).get("scores")
+                    self._log_final_batch(evs, "apply")
                     raise GameOverSignal()
                 continue
             if etype == "round_ended":
@@ -671,6 +694,8 @@ class GamePlayer:
             elif etype == "tile_discarded":
                 if tile:
                     self._pub[tile] += 1  # 这张已亮出
+                if seat == self.seat:
+                    self._my_discards += 1        # 本局第几手（含被代打的），供开局埋点
                 if seat == self.seat and not self._await_self_discard:
                     # 没提交过弃牌却被服务端“打出”我们的牌 → 代打（响应超时）。打现场：
                     now = time.monotonic()
@@ -681,11 +706,23 @@ class GamePlayer:
                     # 近似“该胡没胡”：若代打张补回本地手即成胡（本地可胡但没来得及提交）
                     pre = list(self.hand) + ([tile] if tile else [])
                     would_hu = win_from_state(parse(pre), self.melds)
+                    # 开局第一手 = 本局我方第 1 手，且**没有摸牌事件**（庄家 14 张起手，
+                    # 走 `_decide_snapshot_turn`）。单独打一个可 grep 的标记，别和
+                    # 普通摸牌后超时混在一个计数里。
+                    opening = (self._my_discards == 1 and wait_ms < 0)
+                    if opening:
+                        log.warning("[%s] %s ⚠【开局第一手被代打】庄家=%s 本局已过 %.0fms; "
+                                    "手=%s; 若含代打张可胡=%s",
+                                    self.cfg.role, self.gid, self._dealer == self.seat,
+                                    (now - self._round_t0) * 1000.0 if self._round_t0 else -1.0,
+                                    hand_now, would_hu)
                     log.warning("[%s] %s 疑似服务端代打：我方未提交却被打出 %s "
-                                "(距摸牌 %.0fms; 决策耗时 %.0fms; 决策线程在跑=%s; last=%s; "
+                                "(距摸牌 %.0fms; 第%d手; 庄家=%s; 本局已过 %.0fms; "
+                                "决策耗时 %.0fms; 决策线程在跑=%s; last=%s; "
                                 "手=%s; 若含代打张可胡=%s)",
                                 self.cfg.role, self.gid, tile,
-                                wait_ms if wait_ms >= 0 else float("nan"),
+                                wait_ms, self._my_discards, self._dealer == self.seat,
+                                (now - self._round_t0) * 1000.0 if self._round_t0 else -1.0,
                                 plan_ms, in_plan,
                                 getattr(self, "_last_act", None), hand_now, would_hu)
                     self._pending_since = None
@@ -1298,6 +1335,55 @@ class GamePlayer:
                 st["baotou"] += 1
             log.info("[%s] %s 我胡 fan=%s detail=%s", self.cfg.role, self.gid,
                      data.get("fan"), det)
+
+    def _log_final_batch(self, evs, where: str):
+        """终局收尾诊断：末局对账完全依赖这批 events 里有没有 `round_ended`。
+
+        以前这条链是**黑盒**——只在事后数「825 提交 / 723 对账」才发现末局 100% 没对上，
+        却看不出是哪一步丢的。把批次的事件类型打出来，一眼就能分辨：
+        批次里没有 round_ended（服务端没发/被别处消费掉） vs 有但没走到对账。
+        """
+        types = [f"{e.get('type')}(seat={e.get('seat', -1)})" for e in (evs or [])]
+        log.info("[%s] %s 终局批次[%s] n=%d: %s", self.cfg.role, self.gid, where,
+                 len(types), " ".join(types[-10:]) or "-")
+
+    def _log_final_res(self, res, where: str):
+        """终局那一刻的**原始响应**——定「末局对账为何拿不到 round_ended」用的。
+
+        实测（2026-09-13 两次运行）末局对账 **0/83、0/102**，而 `终局批次` 一律 `n=0`
+        —— 判终局的那批 events 是空的，且全部诊断行都来自 `[poll]`、`apply` 路径从未出现。
+        要分辨下面几种可能，就得看原始响应：
+
+        - 服务端**根本没发**末局 round_ended（快照直接翻 phase=finished）；
+        - 发了但被别处消费掉 / `cursor` 被 `_full_snapshot`（会把 cursor 跳到最新）
+          越过去，事件再也不会增量投递。
+
+        `seq` vs `cursor` 是关键：若 `seq > cursor` 却有 0 个 events，说明事件被服务端
+        或本地某条路径吞了；若 `seq == cursor`，说明确实无新事件。
+        """
+        try:
+            evs = res.get("events") or []
+            log.info("[%s] %s 终局响应[%s]: keys=%s finished=%s pending=%s seq=%s "
+                     "cursor=%s wake_seq=%s events=%d",
+                     self.cfg.role, self.gid, where, sorted(res.keys()),
+                     res.get("finished"), res.get("pending"), res.get("seq"),
+                     self.cursor, self._wake_seq, len(evs))
+        except Exception:  # noqa: BLE001 纯诊断，绝不能拖垮终局收尾
+            pass
+
+    def _warn_pending_hu_probe(self, where: str):
+        """终局收尾时 hu 探针还挂着 → 说明本局 hu 没等到 `round_ended` 对账。
+
+        显式留痕（而不是静默丢弃）：这正是「末局对账 0/102」的现场。
+        没有 round_ended 时无法断言是假阳还是真胡，故只 WARNING,不当 ERROR。
+        """
+        probe = self._hu_probe
+        if probe is None:
+            return
+        log.warning("[hu-probe] %s r%s 末局未对账（%s）——本局 round_ended 没到，"
+                    "hu 无法与服务端核对｜手=%s 副露=%s 摸=%s",
+                    self.gid, probe["round_no"], where,
+                    " ".join(probe["hand"]), probe["melds"] or "-", probe["drawn"])
 
     def _drain_final_round(self, evs):
         """终局收尾：本批 events 里可能带着**最后一轮的 round_ended**（见 `_on_round_ended`），
