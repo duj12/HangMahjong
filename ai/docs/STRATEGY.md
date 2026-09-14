@@ -1,7 +1,16 @@
 # 杭麻 AI 策略说明（策略族：smart1(原hz) / smart2(原v2) / smart3(v3) / smart4(v4+mortal) / smartctl）
 
-> **当前主推：smart3(v3)**（`run_comp.sh` 已切）。正式参数房整场验证：异常 0、代打≈0、
-> 吃窗 1s SSE 命中、chi 409≈0。smart2 保留为 A/B 基线；smart4(mortal) 为实验臂。
+> **当前主推：smart3(v3)**。正式参数房整场验证：异常 0、代打≈0、
+> 吃窗 1s SSE 命中、chi 409≈0。smart2 保留为 A/B 基线；smart4(mortal) 为实验臂；
+> **smart5(v5) 见 §9**（已实现并对拍，是否参赛待定）。
+>
+> **参赛策略怎么切**：`ai/run_comp.sh` 的策略由 **`COMP_POLICY` 环境变量**决定（默认 `smart3`）：
+> ```
+> nohup ./run_comp.sh >/dev/null 2>&1 &                    # smart3（默认）
+> COMP_POLICY=smart5 nohup ./run_comp.sh >/dev/null 2>&1 & # 换 smart5
+> ```
+> 脚本启动时会先校验策略名在 `hzbot/main.py` 的 `POLICIES` 里，写错立刻退出
+> （否则守护循环会把 `SystemExit` 当成崩溃、8 秒一次无限重启，开赛时安静空转一整轮）。
 >
 > 本文**梳理当前打法定调**：规则口径、牌效地基、判胡、弃牌、副露/杠决策分层与代码入口。
 > 面向"杭麻竞技"（M=10、Rounds 按房间 config（8/10/16 都见过）、底分 1、只自摸；
