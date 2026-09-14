@@ -143,3 +143,89 @@ class ConcGateTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _StreamCtx:
+    """`async with client.stream(...)` 的替身：立刻 EOF（一帧都没有）。"""
+
+    def __init__(self, seen, timeout):
+        self._seen, self._timeout = seen, timeout
+        seen["timeout"] = timeout
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def aiter_lines(self):
+        for _ in ():
+            yield _
+
+
+class _StreamStub:
+    def __init__(self, seen):
+        self.base_url = _BaseURL()
+        self._seen = seen
+
+    def stream(self, method, url, timeout=None):
+        return _StreamCtx(self._seen, timeout)
+
+
+class SSETransportTest(unittest.IsolatedAsyncioTestCase):
+    """SSE 流的传输参数（2026-09-14）。
+
+    旧写法 `stream("GET", url, timeout=None)` 的语义是"**没有任何超时**"：httpx 会把
+    connect/read/pool 一起关掉，TCP 半开时 `aiter_lines()` 永久阻塞 —— 不抛错、不返回、
+    不触发重连（实测 2026-09-13 通宵轮第 37 轮就这样静默卡死到天亮）。
+    `ccc393e` 的教训是"读超时不能取小"（60s 会把空闲但健康的流反复掐断），
+    但"完全不给"是另一个极端。这里锁死：read 必须是有限值，且 pool/connect 都有限。
+    """
+
+    async def test_sse_stream_gets_explicit_finite_timeout(self):
+        c = _mk_client(conc=2)
+        c._sse_slots = asyncio.Semaphore(H.MAX_SSE)
+        seen: dict = {}
+        c._client = _StreamStub(seen)
+        async for _ in c.sse_frames("/api/games/g/notify"):
+            pass
+        to = seen.get("timeout")
+        self.assertIsNotNone(to, "SSE 流拿到了 timeout=None —— connect/read/pool 全裸奔")
+        for field in ("connect", "read", "write", "pool"):
+            self.assertIsNotNone(getattr(to, field), f"SSE 的 {field} 超时不能为 None")
+        self.assertGreaterEqual(to.read, 60.0,
+                                "SSE 读超时取得太小会把空闲但健康的流反复掐断（见 ccc393e）")
+
+    async def test_sse_releases_slot_on_eof(self):
+        c = _mk_client(conc=2)
+        c._sse_slots = asyncio.Semaphore(1)
+        c._client = _StreamStub({})
+        async for _ in c.sse_frames("/api/games/g/notify"):
+            pass
+        self.assertEqual(c._sse_live, 0, "流结束后必须把槽位还回去")
+        self.assertEqual(c._sse_slots._value, 1)
+
+
+class ConcWaitBoundTest(unittest.IsolatedAsyncioTestCase):
+    """非 urgent 请求等并发槽也要**有上限**（2026-09-14）。
+
+    旧写法是裸 `async with self._conc`：只要 MAX_CONC 个请求卡在网络上，其余请求
+    永久排队、主循环再也转不动（实测 0914 夜場冻结期那两桌触发 `心跳僵死 60s/74s`）。
+    """
+
+    async def test_non_urgent_gives_up_instead_of_hanging_forever(self):
+        c = _mk_client(conc=1)
+        await c._conc.acquire()               # 占满，且测试期间不放
+        c._client = _StubHTTP(delay=0.0)
+        old = H.CONC_WAIT
+        H.CONC_WAIT = 0.2
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(H.ApiError) as cm:
+                await c.request("GET", "/api/games/g/state?seq=1", timeout=45)
+            dt = time.monotonic() - t0
+        finally:
+            H.CONC_WAIT = old
+            c._conc.release()
+        self.assertEqual(cm.exception.status, 0)
+        self.assertLess(dt, 1.0, f"并发槽等太久（{dt:.2f}s）—— 又变成无限期阻塞了")

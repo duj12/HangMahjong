@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import time
 
 import httpx
@@ -33,6 +34,42 @@ ACT_CONC_WAIT = float(os.environ.get("HZ_ACT_CONC_WAIT", "0.15"))
 # 动作 POST 吃到 429 后的退避（秒）。服务端给的建议退避是 1s，但碰/吃窗口只有 1s
 # —— 老实退 1s 等于判死刑（实测 M10 下 429 达 ~9/分钟，每次瞎 1 秒）。故动作改短退避。
 ACT_429_BACKOFF = float(os.environ.get("HZ_ACT_429_BACKOFF", "0.1"))
+# 动作 POST 自身的超时（秒）。出牌窗 DiscardTimeoutSec=3s，超过这个再返回也已经丢窗，
+# 但不设超时的后果**严重得多**：半开连接上它既不返回也不抛错 → `_submit` 的
+# `except ApiError` 永不触发 → 该桌整局静默、无异常无日志、只有 heartbeat 才救得回。
+ACT_TIMEOUT = float(os.environ.get("HZ_ACT_TIMEOUT", "5.0"))
+# httpx 连接池上限。**必须显式配置**：默认值 100 在"泄漏的 SSE 流 + 池等待无超时"
+# 组合下会让**所有**请求永久阻塞（httpx 的 `Timeout(None)` 连 pool 获取超时一起关掉）。
+MAX_CONN = int(os.environ.get("HZ_MAX_CONN", "32"))
+# 同时挂着的 SSE（/notify）流上限。正常 = 桌数 M（一轮会话 1 个 token 带 M 张桌）。
+# 留一点余量，但**不能不管**：泄漏的任务会一直开新流，实测单桌打出 12208 条 /notify。
+MAX_SSE = int(os.environ.get("HZ_MAX_SSE", "12"))
+# SSE 流的**空闲**读超时（秒）：两次数据之间的上限，不是整条流的寿命。
+# 取值必须**宽**——/notify 的推帧清单不含"发牌"，局间/局末空闲几分钟是正常的，
+# 取小了会把健康流反复掐断（`ccc393e` 用 60s，实测重连数 5.6×，随即被回退）。
+# 这里只负责最终发现 TCP 半开；活跃性由 `_notify_loop` 的退避负责。
+SSE_IDLE = float(os.environ.get("HZ_SSE_IDLE", "300"))
+# 取 SSE 流槽位的等待上限（秒）；拿不到就报错让 `_notify_loop` 退避重试。
+SSE_SLOT_WAIT = float(os.environ.get("HZ_SSE_SLOT_WAIT", "5.0"))
+# 非 urgent 请求等并发槽位的上限（秒）。超时抛 ApiError(0) 交给上层退避——
+# 宁可少打一次，也不能让 MAX_CONC 个卡住的请求把整桌主循环永久堵死。
+CONC_WAIT = float(os.environ.get("HZ_CONC_WAIT", "5.0"))
+# ---- 链路级共享退避 ----
+# 任一请求吃到"连接层错误"就**全体让路**：10 桌各退各的会合成持续压力，把恢复拖长
+# （实测 0914 夜場冻结期 10 桌 × 每 2.5s 重试 ≈ 4 次/秒的无效请求，持续 6 分钟）。
+LINK_BACKOFF_BASE = float(os.environ.get("HZ_LINK_BACKOFF_BASE", "1.0"))
+LINK_BACKOFF_CAP = float(os.environ.get("HZ_LINK_BACKOFF_CAP", "15.0"))
+# **连续**失败到这个数才启动全会话退避。门限不能是 1：实测 2026-09-14 12:12 那轮，
+# 孤立的一次 ConnectTimeout 每 ~20s 就出现一次（平台/代理侧抖动），若第一次就全体让路
+# 1 秒，等于把"某一桌抖一下"放大成"10 桌每 20s 集体停 1 秒"——反而制造了更多晚提交。
+# 真正的断链是"多桌在同一秒一起失败"（实测 12:12:25 一次 7 桌），那时才该全体让路。
+LINK_MIN_FAILS = int(os.environ.get("HZ_LINK_MIN_FAILS", "3"))
+# 算作"链路不可达"的异常。**不含裸 ReadTimeout**：短轮询本来就是靠读超时表示
+# "这段时间没事件"，把它当断链会让正常空闲被判成故障。
+_LINK_ERRORS = frozenset({"ConnectError", "ConnectTimeout", "PoolTimeout",
+                          "RemoteProtocolError", "WriteError", "WriteTimeout"})
+# 读超时算不算断链，看这次请求本来的超时值：长轮询（≥10s）读到超时=长时间无事件=异常。
+_LINK_READ_TIMEOUT_MIN = float(os.environ.get("HZ_LINK_READ_TIMEOUT_MIN", "10.0"))
 
 
 class ApiError(Exception):
@@ -46,6 +83,14 @@ class ApiError(Exception):
 
 
 class Client:
+    # 类级兜底：单测常用 `Client.__new__` 绕过 `__init__`（避免真建 httpx/令牌桶），
+    # 这里保证 `default_timeout` 一定存在。实例化时会被 `__init__` 覆盖。
+    default_timeout: "httpx.Timeout" = httpx.Timeout(45.0, connect=10.0)
+    _link_until: float = 0.0
+    _link_fails: int = 0
+    _link_kinds: dict = {}
+    _sse_live: int = 0
+
     def __init__(
         self,
         server: str,
@@ -58,16 +103,29 @@ class Client:
         self.token = token
         self.timeout = timeout
         self.max_429_retries = max_429_retries
+        # ★ `timeout=None` 的语义是"**没有任何超时**"（httpx 连 connect/pool 一起关掉），
+        #   不是"用默认值"。旧代码 `get()/post()` 的默认参数就是 `None`，于是**所有**
+        #   没显式传超时的调用（含出牌/吃/碰/杠的动作 POST、/notify 流）都在裸奔。
+        #   这里把它显式化成"用客户端默认超时"——一处修好所有调用点。
+        self.default_timeout = httpx.Timeout(timeout, connect=10.0)
         self._client = httpx.AsyncClient(
             base_url=self.server,
             verify=False,  # 自签证书
-            timeout=httpx.Timeout(timeout, connect=10.0),
+            timeout=self.default_timeout,
+            limits=httpx.Limits(max_connections=MAX_CONN,
+                                max_keepalive_connections=min(MAX_CONN, 16)),
             headers={"Authorization": f"Bearer {token}"},
             follow_redirects=False,
         )
         self._probes: dict[str, list[float]] = {}
         self._tok_lock = asyncio.Lock()
         self._conc = asyncio.Semaphore(MAX_CONC)   # 并发在飞上限（服务端 >~8 即 429）
+        self._sse_slots = asyncio.Semaphore(MAX_SSE)   # SSE 流槽位（治泄漏任务刷连接）
+        self._sse_live = 0                             # 当前活着的 SSE 流数（探针/告警用）
+        # 链路级共享退避（见 `_note_link_fail`）
+        self._link_until = 0.0
+        self._link_fails = 0
+        self._link_kinds: dict[str, int] = {}
         self._tokens = TOTAL_BURST           # 令牌桶：全请求(GET+POST)共享，容量=BURST
         self._tok_last = 0.0
         # ---- 每秒请求剖面（429/代打归因用；每 5s 一行）----
@@ -136,12 +194,45 @@ class Client:
                      self._n_seq0, self._n_post, self._n_429)
             self._stat_at = now
 
+    def _note_link_fail(self, kind: str, path: str) -> None:
+        """连接层失败 → 连续够多次才启动会话级共享退避（全体让路）。
+
+        门限见 `LINK_MIN_FAILS`：孤立单次失败只记数、不拦请求（各桌自己那 0.2~1s 退避
+        已经够了）；多桌同时失败才是真断链，这时让全体一起等，别合成 4 次/秒的重试压力。
+        """
+        self._link_fails += 1
+        self._link_kinds[kind] = self._link_kinds.get(kind, 0) + 1
+        if self._link_fails < LINK_MIN_FAILS:
+            return
+        delay = min(LINK_BACKOFF_BASE * (2 ** (self._link_fails - LINK_MIN_FAILS)), LINK_BACKOFF_CAP)
+        self._link_until = max(self._link_until, time.monotonic() + delay)
+        if self._link_fails == LINK_MIN_FAILS or self._link_fails % 10 == 0:
+            log.error("[net-health] 链路不可达（%s on %s，连续 %d 次）→ 全会话退避 %.1fs",
+                      kind, path, self._link_fails, delay)
+
+    def _note_link_ok(self) -> None:
+        if self._link_fails:
+            log.warning("[net-health] 链路恢复（此前连续 %d 次连接层失败：累计 %s）",
+                        self._link_fails, dict(self._link_kinds))
+        self._link_fails = 0
+        self._link_kinds = {}
+        self._link_until = 0.0
+
+    async def _link_gate(self) -> None:
+        """共享退避闸：把"10 桌各自狂重试"变成"全体一起等"。加抖动避免同刻齐醒。"""
+        now = time.monotonic()
+        if now < self._link_until:
+            wait = self._link_until - now + random.uniform(0.0, 0.3)
+            self._probe("link_wait", wait * 1000.0)
+            await asyncio.sleep(wait)
+
     async def close(self):
         await self._client.aclose()
 
     async def request(self, method: str, path: str, *, body=None, timeout: float | None = None,
                       urgent: bool = False):
         url = self._client.base_url.join(path)
+        await self._link_gate()
         # 全请求(GET+POST)走共享令牌桶；urgent(POST 动作)最多等 0.10s 即放行。
         _t0 = time.monotonic()
         await self._acquire(urgent)
@@ -151,7 +242,16 @@ class Client:
             try:
                 r = await self._send(method, url, body, timeout, urgent)
             except httpx.HTTPError as e:
-                raise ApiError(0, {"error": "NETWORK", "message": str(e)}) from e
+                kind = type(e).__name__
+                # 判"链路不可达"：连接类错误一律算；读超时只在"这次本来等很久"时算
+                # （短轮询靠读超时表示"这段时间没事件"，那是正常空闲，不是断链）。
+                if kind in _LINK_ERRORS or (kind == "ReadTimeout"
+                                            and (timeout is None
+                                                 or timeout >= _LINK_READ_TIMEOUT_MIN)):
+                    self._note_link_fail(kind, path)
+                raise ApiError(0, {"error": "NETWORK", "kind": kind,
+                                   "message": str(e)}) from e
+            self._note_link_ok()
             if r.status_code == 429:
                 self._n_429 += 1
                 retry_after = float(r.headers.get("retry-after", 1))
@@ -186,15 +286,30 @@ class Client:
         实测 claim 的 POST 被拖到 587 / 1202 / 2336ms（正常只要 ~120ms）。故 urgent 只等
         ``ACT_CONC_WAIT``（默认 0.15s），拿不到就**超发一个**：短暂 MAX_CONC+1 在飞，
         远好过丢窗（429 有退避兜底，且窗口丢了不可追）。
+
+        **非 urgent 等待也必须有上限**（2026-09-14 修）：旧版是裸 `async with self._conc`。
+        只要有 MAX_CONC 个请求卡在网络上（半开连接、池等待），**其余所有请求永久排队**，
+        主循环再也转不动（实测 0914 夜場冻结期那两桌触发 `心跳僵死 60s/74s`）。
+        现在超时即抛 `ApiError(0)`，让上层退避重试 —— 宁可少打一次，不可全局僵死。
         """
+        to = self.default_timeout if timeout is None else timeout
         if not urgent:
             t0 = time.monotonic()
-            async with self._conc:
+            try:
+                await asyncio.wait_for(self._conc.acquire(), timeout=CONC_WAIT)
+            except asyncio.TimeoutError as e:
                 self._probe(f"{method}_conc", (time.monotonic() - t0) * 1000.0)
-                t1 = time.monotonic()
+                raise ApiError(0, {"error": "CONC_BUSY",
+                                   "message": f"并发槽 {MAX_CONC} 全满，等满 "
+                                              f"{CONC_WAIT:.1f}s 仍无位"}) from e
+            self._probe(f"{method}_conc", (time.monotonic() - t0) * 1000.0)
+            t1 = time.monotonic()
+            try:
                 r = await self._client.request(
-                    method, str(url), json=body if body is not None else None, timeout=timeout
+                    method, str(url), json=body if body is not None else None, timeout=to
                 )
+            finally:
+                self._conc.release()
             self._probe(f"{method}_net", (time.monotonic() - t1) * 1000.0)
             return r
         acquired = False
@@ -208,7 +323,7 @@ class Client:
         t1 = time.monotonic()
         try:
             return await self._client.request(
-                method, str(url), json=body if body is not None else None, timeout=timeout
+                method, str(url), json=body if body is not None else None, timeout=to
             )
         finally:
             self._probe(f"{method}_net", (time.monotonic() - t1) * 1000.0)
@@ -222,18 +337,47 @@ class Client:
         return await self.request("POST", path, body=body, timeout=timeout, urgent=True)
 
     async def sse_frames(self, path: str):
-        """消费 /api/games/{id}/notify 的 SSE 流，逐帧 yield（dict 或原样 payload）。"""
+        """消费 /api/games/{id}/notify 的 SSE 流，逐帧 yield（dict 或原样 payload）。
+
+        **超时必须显式给全**：旧版 `stream(..., timeout=None)` 的语义是"没有任何超时"
+        （httpx 把 connect/read/pool 一起关掉），TCP 半开时 `aiter_lines()` 永久阻塞 ——
+        不抛错、不返回、不触发重连。实测 2026-09-13 通宵轮第 37 轮就是这样静默卡死到天亮。
+        这里给 `read=SSE_IDLE`（**宽**值，只管最终发现半开），connect/pool 都有限 ——
+        活跃性由 `_notify_loop` 的退避负责，不靠读超时。
+        （反例：`ccc393e` 曾用 60s 读超时，把空闲但健康的流反复掐断、重连数 5.6×，
+          已被 `4137504` 回退。读超时的值只能往宽了取。）
+
+        **另设连接槽位上限**：`/notify` 不吃 state 的 16/s 额度（门户 §2.3），所以它既不受
+        令牌桶约束、也不占 `_conc` —— 一个泄漏的循环能无限刷连接（实测 12208 条）。
+        拿不到槽位就抛错，让 `_notify_loop` 退避重试。
+        """
+        t_slot = time.monotonic()
+        try:
+            await asyncio.wait_for(self._sse_slots.acquire(), timeout=SSE_SLOT_WAIT)
+        except asyncio.TimeoutError as e:
+            raise ApiError(0, {"error": "SSE_SLOT_BUSY",
+                               "message": f"SSE 流已达上限 {MAX_SSE}（疑似有泄漏的订阅）"}) from e
+        self._probe("sse_slot", (time.monotonic() - t_slot) * 1000.0)
+        self._sse_live += 1
+        if self._sse_live > 0 and self._sse_live == MAX_SSE:
+            log.warning("SSE 流已达上限 %d（正常应≈桌数）—— 查是否有泄漏的 notify 任务",
+                        MAX_SSE)
         url = self._client.base_url.join(path)
-        async with self._client.stream("GET", str(url), timeout=None) as resp:
-            async for line in resp.aiter_lines():
-                line = line.strip()
-                if not line.startswith("data:"):
-                    continue                       # ':' keepalive / 空行忽略
-                payload = line[5:].strip()
-                if not payload:
-                    continue
-                try:
-                    import json  # noqa: PLC0415
-                    yield json.loads(payload)
-                except Exception:  # noqa: BLE001
-                    yield payload
+        to = httpx.Timeout(connect=10.0, read=SSE_IDLE, write=10.0, pool=10.0)
+        try:
+            async with self._client.stream("GET", str(url), timeout=to) as resp:
+                async for line in resp.aiter_lines():
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue                       # ':' keepalive / 空行忽略
+                    payload = line[5:].strip()
+                    if not payload:
+                        continue
+                    try:
+                        import json  # noqa: PLC0415
+                        yield json.loads(payload)
+                    except Exception:  # noqa: BLE001
+                        yield payload
+        finally:
+            self._sse_live -= 1
+            self._sse_slots.release()

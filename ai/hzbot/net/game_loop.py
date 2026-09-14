@@ -33,7 +33,7 @@ from collections import Counter
 
 from hzbot.engine.hu import win_from_state
 from hzbot.engine.tiles import BAI, ids2codes, parse
-from hzbot.net.http import ApiError
+from hzbot.net.http import ACT_TIMEOUT, ApiError
 from hzbot.net.state import Board
 
 log = logging.getLogger("hzbot.game")
@@ -50,6 +50,9 @@ _WALL_MAX_IF_LIVE_ONLY = _WALL_AFTER_DEAL - _DEAD_WALL   # = 64：若已扣死�
 # 连续提交失败到几次就判定本桌已废（抛 TableUnhealthy 让监督层重连）。
 # 取 3：单次抖动/瞬时 5xx 仍能靠上层重同步自愈，连续 3 次才说明是系统性问题。
 _SUBMIT_FAIL_LIMIT = 3
+# 一条 /notify 流"活得够久"的判定线：活过这么久（或收到过帧）就当作正常生命周期结束、
+# 立刻重连；秒开秒断才退避。见 `_notify_loop` 的说明。
+_SSE_HEALTHY_SECS = float(os.environ.get("HZ_SSE_HEALTHY_SECS", "30"))
 
 
 class GameOverSignal(Exception):
@@ -68,14 +71,22 @@ class TableUnhealthy(Exception):
 
 
 class _Turn:
-    """本地行动上下文（对齐 Board 可行动相位）。"""
+    """本地行动上下文（对齐 Board 可行动相位）。
+
+    **构造时复制 hand 与 melds**：`_decide` 会在 `asyncio.to_thread(_plan_action)` 上让出
+    事件循环，而 notify 任务里的吃窗回执（`_window_check` → `_book_meld_optimistic`）
+    会**原地**改 `self.hand`/`self.melds`。持有活引用 = 策略算到一半手上牌变了
+    （实测 0914 夜場 `_decide` 时刻 33 条手长异常、5 次 `shanten` 抛 ValueError）。
+    复制放进构造函数里，调用方漏了也不会错。
+    """
 
     def __init__(self, hand_codes: list[str], drawn_tile: str | None, catch_play: bool,
                  melds: list[dict] | None = None):
-        self.my_hand = hand_codes
+        self.my_hand = list(hand_codes)
         self.drawn_tile = drawn_tile
         self.catch_play = catch_play
-        self.melds = melds or []
+        # 连内层 tiles 一起复制：浅拷 dict 仍与调用方共享同一个 list
+        self.melds = [dict(m, tiles=list(m.get("tiles") or [])) for m in (melds or [])]
         self.phase = "draw"
 
     def is_my_turn(self):
@@ -184,6 +195,15 @@ class GamePlayer:
         # （实测房 a_26eeee903170_r1_b1_t0 16:48:07 发牌、16:48:10 才发现 → 409 → 代打摸切）。
         self._await_new_round = False
         self._wake_ing = asyncio.Event()  # notify 帧置位，唤醒主循环立刻短拉
+        self._closed = False              # run() 收摊标志（finally 置位）→ _notify_loop 自查退出
+        self._notify_reconnects = 0       # 本桌 notify 重连次数（健康度指标：正常应个位数）
+        # 短拉失败分类计数（旧版是全静默的，见 `_note_poll_miss`）
+        self._poll_miss: dict[str, int] = {}
+        self._poll_miss_n = 0
+        self._poll_miss_t = 0.0
+        # cursor 被跳过的量（补拉埋点，见 `_advance_cursor`）
+        self._cursor_gap_n = 0
+        self._cursor_gap_ev = 0
         self._claimed_tile = (-1, "")     # 本局已 claim 过的 (round_no, tile)——防事件迟到重复碰
         # ---- 亚秒探针（M10 吃碰窗口排查用）----
         # 碰窗只有 1s（PengTimeoutSec），秒级日志分辨不出是哪一段吃掉了它，故按段记
@@ -319,17 +339,68 @@ class GamePlayer:
 
         这样 10 桌不再各挂一条长轮询（并发 10 > 服务端 ~8 上限 → 429）；改由 SSE notify 唤醒
         后立刻短拉，既避免并发超限，又保持“有事件即刻摄入”。
+
+        **不许静默**（2026-09-14 修）：旧版把 `status in (0, 429)` 一律 `return None`，
+        一行日志都没有 —— 于是 6 分钟"服务端零响应"在日志里只表现为 `[req]` 计数在爬，
+        夜间健康指标「NETWORK 错误 0 次」是**假的**（长轮询路径有 warning，只有 SSE 这条没有）。
+        现在按异常类型分类计数，首次与每 30s 打一条 `[net-health]`。
         """
         try:
             return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}", timeout=1.5)
         except ApiError as e:
             if e.status in (0, 429):     # 超时(无事件) / 429 → 本轮无数据
+                self._note_poll_miss(e)
                 return None
             raise
 
+    def _note_poll_miss(self, e: ApiError) -> None:
+        """短拉失败分类计数 + 限频日志（「零响应」必须看得见）。"""
+        kind = (e.body or {}).get("kind") if isinstance(e.body, dict) else None
+        kind = kind or ("RATE_LIMITED" if e.status == 429 else "NETWORK?")
+        self._poll_miss[kind] = self._poll_miss.get(kind, 0) + 1
+        self._poll_miss_n += 1
+        now = time.monotonic()
+        # ReadTimeout（短轮询的常态：这段时间本来就没事）不刷屏；其它一律要看见。
+        notable = e.status != 0 or kind not in ("ReadTimeout",)
+        if notable and (self._poll_miss_n == 1 or now - self._poll_miss_t >= 30.0):
+            self._poll_miss_t = now
+            log.warning("[net-health] %s 短拉失败 ×%d（分类 %s）",
+                        self.gid, self._poll_miss_n, dict(self._poll_miss))
+
+    async def _advance_cursor(self, seq, where: str) -> None:
+        """推进轮询 cursor；**推进前先把跳掉的那段事件补拉回来**（2026-09-14 修）。
+
+        旧写法一律 `self.cursor = res.get("seq", ...)` —— 一跳推到最新，中间未消费的事件
+        （**含自家 `tile_drawn`**）就永远拿不到了。这正是「摸牌被吞」的来源：0914 夜場
+        `快照揭示轮到我(批次内快照…)` 出现 **668 次 / 378 局 ≈ 1.8 次/局**，而兜底补决策
+        总比正常路径晚，离 3s 出牌窗更近 → 更容易被服务端代打。
+
+        补拉是 best-effort：拉不到不影响主流程，但会记数并限频告警（好知道它到底拉不拉得到）。
+        """
+        seq = int(seq or 0)
+        if seq <= self.cursor:
+            return
+        gap = seq - self.cursor
+        self._cursor_gap_n += 1
+        self._cursor_gap_ev += gap
+        inc = None
+        try:
+            inc = await self._poll_short(self.cursor)
+        except Exception:  # noqa: BLE001 补拉只帮忙，不该影响主流程
+            inc = None
+        evs = (inc or {}).get("events") or []
+        if evs:
+            await self._apply_events(evs)      # GameOverSignal 照常上抛
+            log.info("[net-health] %s cursor 补拉回 %d 条（跳过 %d 条，来源=%s）",
+                     self.gid, len(evs), gap, where)
+        elif self._cursor_gap_n == 1 or self._cursor_gap_n % 50 == 0:
+            log.warning("[net-health] %s cursor 跳 %d 条但补拉为空（累计 %d 次/%d 条，来源=%s）",
+                        self.gid, gap, self._cursor_gap_n, self._cursor_gap_ev, where)
+        self.cursor = max(self.cursor, seq)
+
     async def _full_snapshot(self) -> Board:
         res = await self.client.get(f"/api/games/{self.gid}/state?seq=0", timeout=20.0)
-        self.cursor = res.get("seq", self.cursor)
+        await self._advance_cursor(res.get("seq"), "全量快照")
         return Board(res.get("snapshot") or {})
 
     async def _peek_snapshot(self) -> Board:
@@ -414,7 +485,7 @@ class GamePlayer:
                         self._t_poll_return = t_ret
                         snap = res.get("snapshot") or {}
                         if snap:
-                            self.cursor = res.get("seq", self.cursor)
+                            await self._advance_cursor(res.get("seq"), "批次内快照")
                             b = Board(snap)
                             self._sync(b)
                             await self._decide_snapshot_turn(b, "批次内快照")
@@ -514,7 +585,7 @@ class GamePlayer:
                     prefetch = asyncio.create_task(self._poll(self.cursor))
                 closed_at = time.monotonic()   # 有真实内容：从此计“处理/决策/复核”时长
                 if res.get("snapshot"):
-                    self.cursor = res.get("seq", self.cursor)
+                    await self._advance_cursor(res.get("seq"), "吞牌兜底")
                     b = Board(res["snapshot"])
                     self._sync(b)
                     await self._decide_snapshot_turn(b, "吞牌兜底")   # 吞牌兜底：快照轮到我即决策
@@ -534,6 +605,21 @@ class GamePlayer:
             self._warn_pending_hu_probe("apply 终局")
             self.policy.on_game_end(self.gid, {"scores": self.end_scores})
             return
+        finally:
+            # ★ 本桌所有子任务必须有归宿（2026-09-14 修）。
+            # 旧版只在「正常终局」与 `GameOverSignal` 两处 cancel，而另外两条退出路径
+            # 都会把 `notify_task` 孤儿化：
+            #   ① 策略抛异常（本夜实测 5 次 `conc 张数须为 13-3M`）直接冒泡出 run()；
+            #   ② supervise.py 心跳自愈用 `tk.cancel()`，`CancelledError` 绕过 `except`。
+            # 孤儿任务持有 self 引用（对象不回收）并**活到进程结束**，此前的热重连循环
+            # 会一直打着连接。铁证：0914 夜場 5 个崩溃点与该夜 /notify 请求数 top5
+            # 一一对应（最高 12208 次），第 6、7 名正是冻结期被心跳取消的两桌。
+            self._closed = True
+            notify_task.cancel()
+            if prefetch is not None:
+                prefetch.cancel()
+            if self._chi_task is not None:
+                self._chi_task.cancel()
 
     # ---- 快照同步（唯一真相）----
     def _sync(self, board: Board) -> bool:
@@ -547,6 +633,14 @@ class GamePlayer:
         # 否则下一步又会退回 notify 长等 5s，新局第一手照样晚。
         if new_round:
             self._await_new_round = False
+            # ★ 每**真·换局**打一行 INFO（2026-09-14 加）。
+            # 此前局号只出现在 `log.debug`（正常跑批 INFO 级永远不打）与 hu-probe 里，
+            # 于是"用户在平台回放里看到第 5 局被代打"这件事**没法与日志对齐** ——
+            # 只能靠 `[hu-probe] rN` 的稀疏锚点反推（本次复盘就差 1~2 局说不清）。
+            # 注意必须挂在 `new_round` 上：`begin` 还包含 `_reset_kyoku`（上一局的
+            # 结算快照，round_no 不变），挂在 begin 上会把同一局打两次。
+            log.info("[%s] %s ===== 第 %d 局开始 =====",
+                     self.cfg.role, self.gid, board.round_no)
         self.round_no = board.round_no
         self.hand = list(board.my_hand)
         self.melds = board.my_melds or []
@@ -732,10 +826,10 @@ class GamePlayer:
                                     (now - self._round_t0) * 1000.0 if self._round_t0 else -1.0,
                                     hand_now, would_hu)
                     log.warning("[%s] %s 疑似服务端代打：我方未提交却被打出 %s "
-                                "(距摸牌 %.0fms; 第%d手; 庄家=%s; 本局已过 %.0fms; "
+                                "(r%d; 距摸牌 %.0fms; 第%d手; 庄家=%s; 本局已过 %.0fms; "
                                 "决策耗时 %.0fms; 决策线程在跑=%s; last=%s; "
                                 "手=%s; 若含代打张可胡=%s)",
-                                self.cfg.role, self.gid, tile,
+                                self.cfg.role, self.gid, tile, self.round_no,
                                 wait_ms, self._my_discards, self._dealer == self.seat,
                                 (now - self._round_t0) * 1000.0 if self._round_t0 else -1.0,
                                 plan_ms, in_plan,
@@ -876,23 +970,58 @@ class GamePlayer:
         etype, tile = ev.get("type"), ev.get("tile")
         data = ev.get("data") or {}
         tiles = data.get("tiles") or []
+        ok = True
         if etype == "peng":
             if tile:
-                _state.apply_peng(self.hand, self.melds, tile)
+                ok = _state.apply_peng(self.hand, self.melds, tile)
             self._need_discard = True
         elif etype == "chi":
             used = [t for t in tiles if t != tile]  # 河牌不来自手
-            _state.apply_chi(self.hand, self.melds, tile, used,
-                             run_tiles=tiles or [tile])
+            ok = _state.apply_chi(self.hand, self.melds, tile, used,
+                                  run_tiles=tiles or [tile])
             self._need_discard = True
         elif etype == "gang":
             kind = data.get("kind", "ming")
             if tile:
-                _state.apply_gang(self.hand, self.melds, tile, kind)
+                ok = _state.apply_gang(self.hand, self.melds, tile, kind)
             # 杠后服务端补摸 tile_drawn → 不在此处出牌
             self._need_discard = False
         else:
             log.warning("[%s] %s 未识别副露事件 %s", self.cfg.role, self.gid, ev)
+        if not ok:
+            # 手牌里没有该副露要付的牌 = 本地账已经和"这一次副露"对不上。
+            # 继续下去手会比 14-3M 长（付 2 张只删掉 0~1 张），之后 shanten 直接抛
+            # `conc 张数须为 13-3M`。这里必须响：它是"哪条路径把账写坏"的唯一线索。
+            log.error("[%s] %s 副露记账对不上：%s %s 手=%s 副露=%s 事件=%s",
+                      getattr(self.cfg, "role", "?"), getattr(self, "gid", "?"), etype, tile,
+                      "".join(ids2codes(sorted(parse(self.hand)))),
+                      ";".join(f"{m.get('kind')}:{''.join(m.get('tiles') or [])}"
+                               for m in self.melds) or "-", ev)
+            self._needs_resync = True
+
+    def _meld_key(self, action: dict) -> tuple:
+        return (self.round_no, action.get("action"), action.get("tile"))
+
+    def _reserve_meld_echo(self, action: dict) -> tuple:
+        """**提交之前**先占住"回声消账位"，返回 key 供失败时撤销。
+
+        必须早于 `await self._submit(...)`。`_submit` 是 await，期间主摄入循环会继续
+        跑 `_apply_events`；它判断"这条副露回声要不要本地记账"**只看 `_booked`**。
+        旧顺序是「先 await 提交 → 成功后才记 `_booked`」，于是回声若抢在提交返回前被
+        消费掉，就**记了两遍**：melds 多一条、手却只减了一次 → 手比 14-3M 长 3 张。
+        实测铁证：0914 夜場 33 条「手长异常」的副露里都带一条**只有两张的 `chi:XXYY`**
+        —— 那正是第二次（乐观）记账写下的形态（服务端回声写的是三张）。
+        """
+        key = self._meld_key(action)
+        self._booked[key] = self._booked.get(key, 0) + 1
+        return key
+
+    def _release_meld_echo(self, key: tuple) -> None:
+        """提交失败 → 撤销占位（没占上就是 no-op）。"""
+        if self._booked.get(key, 0) > 0:
+            self._booked[key] -= 1
+            if self._booked[key] <= 0:
+                del self._booked[key]
 
     def _book_meld_optimistic(self, action: dict):
         """吃/碰提交成功即本地记账（*不等*权威回声）。
@@ -901,12 +1030,13 @@ class GamePlayer:
         等回声再出牌会把窗口耗光、被服务端代打。提交返回 200 即服务端已执行（协议 §2.1
         「合法即执行」），此刻本地按同一份 `_book_meld` 记账是安全的；回声到达时按
         `_booked` 跳过重复记账。
+
+        **注意顺序**：`_booked` 的占位由调用方在 `_submit` **之前**
+        `_reserve_meld_echo()`，本函数只做本地记账 —— 见那里的说明。
         """
         etype, tile = action.get("action"), action.get("tile")
         self._book_meld({"type": etype, "tile": tile,
                          "data": {"tiles": action.get("tiles") or []}})
-        key = (self.round_no, etype, tile)
-        self._booked[key] = self._booked.get(key, 0) + 1
 
     async def _discard_after_meld(self):
         """副露成功后立刻出牌（不等回声）。"""
@@ -993,6 +1123,9 @@ class GamePlayer:
         if (self._claimed_tile[0] == self.round_no and self._claimed_tile[1] == tile):
             return                     # SSE 窗已 claim 过这张 → 事件批迟到，别重复碰/杠
         self._claimed.add(key)
+        # 碰要在提交成功后**立刻**本地记账，所以消账位必须占在 await 之前 ——
+        # 否则回声可能抢在提交返回前被消费掉，同一次碰被记两遍（见 _reserve_meld_echo）。
+        _resv = self._reserve_meld_echo(action) if a == "peng" else None
         t_dec = time.monotonic()
         ok = await self._submit(action)
         log.info("[claim-probe] %s %s %s tile=%s 决策=%.0fms 提交=%.0fms 全程=%.0fms ok=%s",
@@ -1009,6 +1142,8 @@ class GamePlayer:
             # 不变 → **不必重同步**。全量 seq=0 会把 cursor 跳到最新、吞掉期间事件（含自家
             # 摸牌），代价大于收益；真漂移由"出牌 409 的重同步"与局界/落后快照兜底。
             # 措辞避开 "claim {…}" 前缀，免得被指标脚本当成成功 claim 统计。
+            if _resv is not None:
+                self._release_meld_echo(_resv)
             log.info("[%s] %s %s 被服务端拒绝（跳过重同步）", self.cfg.role, self.gid, action)
 
     # ---- SSE notify + 本地窗口状态机：吃等碰窗走满再提交，全程不拉 seq=0 快照 ----
@@ -1016,17 +1151,47 @@ class GamePlayer:
         """订阅 /api/games/{id}/notify：每次状态变更收到 seq 即唤醒（摄入 + 判吃窗）。
 
         SSE 断开无害：短暂等待后自动重连；主轮询仍负责收事件兜底。
+
+        **退避按"这条流活了多久"决定**（2026-09-14 修）：
+        旧版 `sleep(1.0)` 只在 `except` 里，而服务端把 SSE **正常关闭**时
+        `aiter_lines()` 是正常结束、不抛异常的 → `while True` 立刻重连，
+        实测泄漏出去的任务打出 **~75 条 `/notify` 连接/秒**。
+        现在：活得够久（或至少收到过一帧）= 正常生命周期的结束 → 立即重连（
+        保住 SSE 的低延迟收益）；活得短 = 连不上 → 指数退避。
+        **不要**改用"给流加读超时"来治这个 —— 空闲但健康的流畅达数分钟不发帧
+        （推帧清单不含"发牌"），读超时会把好流反复掐断（`ccc393e` 实测重连 5.6×、
+        随即被 `4137504` 回退）。缺的是退避，不是超时。
         """
-        while True:
+        backoff = 0.0
+        while not self._closed:
+            t_conn = time.monotonic()
+            frames = 0
             try:
                 async for frame in self.client.sse_frames(f"/api/games/{self.gid}/notify"):
+                    frames += 1
                     if isinstance(frame, dict):
                         self._wake_seq = frame.get("seq", self._wake_seq)
                     self._wake_ing.set()          # 唤醒主循环：立刻短拉增量（SSE 驱动摄入）
                     if self._want_chi is not None:
                         await self._window_check()
-            except Exception:  # noqa: BLE001 SSE 断开/网络抖动：退避后重连
-                await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                raise                             # 本桌收摊：不是"重连"，直接出栈
+            except Exception as e:  # noqa: BLE001 SSE 断开/网络抖动：退避后重连
+                log.info("[%s] %s notify 断开 %r，退避重连", self.cfg.role, self.gid, e)
+            self._notify_reconnects += 1
+            alive = time.monotonic() - t_conn
+            # 判"健康"只看**活了多久**，不看收没收到帧 —— 实测局末服务端是"推一帧就关流"，
+            # 若给"收到过帧"开免退避的口子就会变成热重连：0914 14:21 那轮 b9 桌
+            # 在 **2 秒内开了 118 条连接**（每局末每桌都来一次）。缺退避才是 bug。
+            if alive >= _SSE_HEALTHY_SECS:
+                backoff = 0.0                     # 正常生命周期的结束（服务端换局/关流）→ 立刻重连
+                continue
+            backoff = min(max(backoff * 2, 0.5), 8.0)   # 秒开秒断 → 指数退避，别打连接风暴
+            if self._notify_reconnects == 1 or self._notify_reconnects % 20 == 0:
+                log.warning("[%s] %s notify 反复短命（本次 %.1fs 收 %d 帧，累计 %d 次）→ 退避 %.1fs",
+                            self.cfg.role, self.gid, alive, frames,
+                            self._notify_reconnects, backoff)
+            await asyncio.sleep(backoff)
 
     async def _window_check(self):
         """本地判吃窗：碰窗固定走满后进入吃窗，本座为上家且手握可行顺子即提交 chi。
@@ -1058,6 +1223,8 @@ class GamePlayer:
                 return
             payload = {"action": "chi", "tile": want["tile"], "tiles": cons}
             t_dec = time.monotonic()
+            # 消账位占在 await 之前：回声可能抢在提交返回前被消费掉（见 _reserve_meld_echo）。
+            _resv = self._reserve_meld_echo(payload)
             _ok = await self._submit(payload)
             log.info("[claim-probe] %s %s chi tile=%s 决策=%.0fms 提交=%.0fms 全程=%.0fms ok=%s",
                      self.cfg.role, self.gid, want["tile"], (t_dec - t_claim0) * 1000.0,
@@ -1074,6 +1241,7 @@ class GamePlayer:
             # 失败不再重试：实测失败几乎都是「越过吃窗」（本地起点=事件摄入时刻，本就偏晚），
             # 晚 50ms 再交一次救不回来，只是多一条废 POST。也不重同步——吃没成、本地手牌不变，
             # 而 seq=0 会跳 cursor 吞事件。
+            self._release_meld_echo(_resv)
             self._want_chi = None
             log.info("[%s] %s 吃被服务端拒绝（跳过重同步）", self.cfg.role, self.gid)
         finally:
@@ -1112,6 +1280,22 @@ class GamePlayer:
         return None
 
     async def _decide(self, turn: _Turn, _retried: bool = False, _force_discard: bool = False):
+        # ★ 不变式：决策入口的手牌恒为 14-3M（`_pick_discard` 会先切一张得到 13-3M，
+        #   再喂给 `shanten`/`ukeire`）。这条一破，策略深处就抛
+        #   `ValueError: conc 张数须为 13-3M`，整张桌当场重启（0914 夜場 5 次、
+        #   每次都泄漏一个 notify 任务 —— 见 run() 的说明）。
+        #   这里拦下并用权威快照重建本地手，同时把**现场**打出来：报错要响。
+        #   （真修在 `_reserve_meld_echo` 的占位顺序 + `_Turn` 构造时复制，本条是护栏。）
+        _n_hand, _n_meld = len(turn.my_hand), len(turn.melds)
+        if _n_hand != 14 - 3 * _n_meld:
+            log.error("[%s] %s 决策入口手牌账对不上：手=%d 副露=%d（应为 14-3M=%d）"
+                      " 手=%s 副露=%s → 触发重同步重建本地手",
+                      self.cfg.role, self.gid, _n_hand, _n_meld, 14 - 3 * _n_meld,
+                      " ".join(turn.my_hand),
+                      ";".join(f"{m.get('kind')}:{''.join(m.get('tiles') or [])}"
+                               for m in turn.melds) or "-")
+            self._needs_resync = True
+            return
         if not hasattr(turn, "pub_counts"):
             # 34 维"已亮出"计数（各家打出 + 副露翻出）——策略的绝张判断、听牌剩余张数、
             # 进张存量加权全靠它。**旧写法 `list(self._pub)` 是 Counter 的键列表**（长度 =
@@ -1256,7 +1440,11 @@ class GamePlayer:
     async def _submit(self, action: dict) -> bool:
         try:
             _post_t0 = time.monotonic()
-            resp = await self.client.post(f"/api/games/{self.gid}/action", action)
+            # 动作 POST **必须给显式超时**：出牌/吃/碰/杠都在 3s 窗口内，
+            # 而"没有超时"的后果不是"慢"而是"整局静默"——半开连接上它既不返回也不抛错，
+            # `except ApiError` 永不触发、无日志、不触发监督，只有 heartbeat 60s 才救得回。
+            resp = await self.client.post(f"/api/games/{self.gid}/action", action,
+                                          timeout=ACT_TIMEOUT)
             _post_ms = (time.monotonic() - _post_t0) * 1000.0
             if action.get("action") == "discard":
                 if self._pending_since is not None:
@@ -1370,12 +1558,28 @@ class GamePlayer:
         不是"服务端没发"，是"没投递给我们"，补拉一次就能拿到。
 
         补拉失败（超时/429/网络）不影响收尾：返回空，告警兜底照旧打。
+
+        **无论结果如何都打一行「补拉结果=timeout|empty|n条」**（2026-09-14 修）：
+        旧版只在拿到事件时打 `终局批次[poll-tail]`，于是"拉取返回 None（超时/429）"与
+        "拉取成功但服务端拒绝回放（events 为空）"在日志里长得一模一样 ——
+        `终局批次[poll-tail] = 0` 到底是哪一种，无从分辨，补拉也就无法验证/改进。
         """
+        _cur = self.cursor
         try:
             res = await self._poll_short(self.cursor)
-            return (res or {}).get("events") or []
-        except ApiError:
+        except ApiError as e:
+            log.warning("[%s] %s 补拉结果=timeout（HTTP %s）cursor=%s",
+                        self.cfg.role, self.gid, e.status, _cur)
             return []
+        if res is None:
+            log.warning("[%s] %s 补拉结果=timeout（短拉无返回）cursor=%s",
+                        self.cfg.role, self.gid, _cur)
+            return []
+        evs = res.get("events") or []
+        log.info("[%s] %s 补拉结果=%s cursor=%s seq=%s",
+                 self.cfg.role, self.gid,
+                 f"{len(evs)}条" if evs else "empty", _cur, res.get("seq"))
+        return evs
 
     def _log_final_batch(self, evs, where: str):
         """终局收尾诊断：末局对账完全依赖这批 events 里有没有 `round_ended`。

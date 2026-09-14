@@ -20,7 +20,7 @@ class FakeClient:
     def __init__(self):
         self.posted = []
 
-    async def post(self, path, body):
+    async def post(self, path, body, **kw):
         self.posted.append(body)
         return {}
 
@@ -439,7 +439,7 @@ class SubmitNeverRaisesTest(unittest.IsolatedAsyncioTestCase):
         def __init__(self, exc):
             self.exc = exc
 
-        async def post(self, path, body):
+        async def post(self, path, body, **kw):
             raise self.exc
 
         async def get(self, path, **kw):
@@ -488,7 +488,7 @@ class SubmitFailEscalationTest(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.n = 0
 
-            async def post(self, path, body):
+            async def post(self, path, body, **kw):
                 r = results[min(self.n, len(results) - 1)]
                 self.n += 1
                 if isinstance(r, Exception):
@@ -548,7 +548,7 @@ class HuProbeTest(unittest.IsolatedAsyncioTestCase):
     """
 
     class _Ok:
-        async def post(self, path, body):
+        async def post(self, path, body, **kw):
             return {"ok": True}
 
         async def get(self, path, **kw):
@@ -621,7 +621,7 @@ class FinalRoundDrainTest(unittest.IsolatedAsyncioTestCase):
     """
 
     class _Ok:
-        async def post(self, path, body):
+        async def post(self, path, body, **kw):
             return {"ok": True}
 
         async def get(self, path, **kw):
@@ -757,8 +757,11 @@ class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_catch_play_forces_drawn_discard(self):
         # 抓打圈内本座摸牌 → 只能打刚摸的
+        # 手牌须是**摸牌前**的 13-3M（`tile_drawn` 会自己 append 一张 →14-3M），
+        # 且不能本身就是胡牌型（否则走的是胡而不是抓打弃牌）。旧夹具给 14 张，
+        # 事件再 append 就成 15 张，真实牌局不可能出现。
         p = mk_player(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w",
-                       "9w", "1b", "2b", "3b", "白", "5t"])
+                       "9w", "1b", "2b", "3b", "东"])
         p.catch_discarder = 2  # 别人打过财神，抓打圈内
         ev = {"seq": 6, "type": "tile_drawn", "seat": 0, "tile": "5t"}
         await p._apply_events([ev])
@@ -962,7 +965,7 @@ class SubmitResilienceTest(unittest.TestCase):
         def __init__(self, status):
             self.status = status
 
-        async def post(self, path, body):
+        async def post(self, path, body, **kw):
             raise ApiError(self.status, {"error": "NETWORK", "message": ""})
 
         async def get(self, path, **kw):
@@ -981,6 +984,250 @@ class SubmitResilienceTest(unittest.TestCase):
     def test_429_exhausted_returns_false_not_raise(self):
         self.assertFalse(asyncio.run(self._mk(429)._submit(
             {"action": "discard", "tile": "1w"})))
+
+
+
+# ============================================================================
+# 2026-09-14：复盘 0914 夜場定位到的四类缺陷的回归
+#   ① 手/副露记账在决策进行中被就地改写（33 条手长漂移 → 5 次 shanten 抛错）
+#   ② notify 任务在非正常退出时被孤儿化（5 个崩溃点 = /notify 数 top5）
+#   ③ `_notify_loop` 正常结束不退避 → ~75 条连接/秒的热重连
+#   ④ `_poll_short` 把网络错误静默吞掉（"整晚 NETWORK 0 次"是假的）
+# ============================================================================
+
+
+class TurnSnapshotTest(unittest.TestCase):
+    """`_Turn` 必须**复制** hand 与 melds。
+
+    `_decide` 在 `asyncio.to_thread` 上让出事件循环，notify 任务里的吃窗回执会
+    **原地**改 `self.hand`/`self.melds`；持有活引用 = 策略算到一半手上的牌变了。
+    实测 0914 夜場决策态手长偏离 33 条（另有 0913 夜場 39 条，与策略无关）。
+    """
+
+    def test_hand_and_melds_are_copied(self):
+        hand = ["1w", "2w"]
+        melds = [{"kind": "peng", "tiles": ["3t", "3t", "3t"]}]
+        t = _Turn(hand, None, False, melds)
+        hand.append("9w")                       # 原表被就地改（模拟另一条协程）
+        melds.append({"kind": "chi", "tiles": ["1b", "2b", "3b"]})
+        melds[0]["tiles"].append("X")
+        self.assertEqual(t.my_hand, ["1w", "2w"])
+        self.assertEqual(len(t.melds), 1)
+        self.assertEqual(t.melds[0]["tiles"], ["3t", "3t", "3t"])
+
+    def test_default_melds_is_fresh_list(self):
+        t1 = _Turn(["1w"], None, False)
+        t1.melds.append({"kind": "peng", "tiles": []})
+        t2 = _Turn(["1w"], None, False)
+        self.assertEqual(t2.melds, [])
+
+
+class _SlowPostClient:
+    """post 会挂住，好让测试在"提交已发出、还没返回"的窗口里塞事件进去。"""
+
+    def __init__(self):
+        self.posted = []
+        self.sent = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def post(self, path, body, **kw):
+        self.posted.append(body)
+        self.sent.set()
+        await self.release.wait()
+        return {}
+
+    async def get(self, path, **kw):
+        raise AssertionError("本测试不应触发快照拉取")
+
+
+class EchoDuringSubmitTest(unittest.IsolatedAsyncioTestCase):
+    """回声若抢在"提交返回"之前被消费，**不得**与乐观记账各记一次。
+
+    这是 0914 夜場 5 次 `ValueError: conc 张数须为 13-3M` 的根因：旧顺序是
+    「先 await 提交 → 成功后才写 `_booked`」，而主摄入循环判断"这条回声要不要记账"
+    **只看 `_booked`** —— 于是同一次吃被记两遍：melds 多一条、手却只减了一次。
+    指纹是那 33 条异常副露里都带着一条**只有两张的 `chi:XXYY`**（第二次记账写的）。
+    """
+
+    def _player(self, client):
+        cfg = SimpleNamespace(role="测", rules={"config": {"PengTimeoutSec": 1,
+                                                          "ChiTimeoutSec": 1}})
+        p = GamePlayer(client, "g1", HzPolicy(), cfg)
+        p.seat, p.round_no = 0, 1
+        p.hand = ["1w", "2w", "3w", "5w", "5w", "6w", "7w", "8w", "9w",
+                  "1b", "2b", "3b", "9t"]
+        p.melds = []
+        return p
+
+    async def test_echo_arriving_during_submit_is_not_double_booked(self):
+        cli = _SlowPostClient()
+        p = self._player(cli)
+        p._open_window(3, "4w")
+        p._want_chi = {"tile": "4w", "key": (1, 5), "consumes": ["2w", "3w"]}
+        p._win_phase, p._win_deadline = "response_chi", time.monotonic() + 1.0
+
+        task = asyncio.create_task(p._window_check())
+        await cli.sent.wait()                    # 提交已发出、还没返回
+        # 回声抢在提交返回前到达并被消费（旧代码会在这里先记一次账）
+        await p._apply_events([{"seq": 9, "type": "chi", "seat": 0, "tile": "4w",
+                                "data": {"tiles": ["2w", "3w", "4w"]}}])
+        cli.release.set()
+        await task
+
+        self.assertEqual(len(p.melds), 1, f"吃被记了两遍：{p.melds}")
+        # 13 - 2（付出去的两张）= 11 = 14-3M ✓
+        self.assertEqual(len(p.hand), 11, f"手长对不上：{p.hand}")
+
+    async def test_rejected_claim_releases_the_echo_slot(self):
+        """提交失败要撤销占位 —— 否则会把之后真到来的回声错吃掉。"""
+        cli = FakeClient()
+        cli.post = lambda path, body, **kw: _fail()
+        p = self._player(cli)
+        p._open_window(3, "4w")
+        p._want_chi = {"tile": "4w", "key": (1, 5), "consumes": ["2w", "3w"]}
+        p._win_phase, p._win_deadline = "response_chi", time.monotonic() + 1.0
+        await p._window_check()
+        self.assertEqual(p._booked, {}, "提交失败后占位必须清空")
+
+
+async def _fail():
+    raise ApiError(409, {"error": "INVALID_ACTION"})
+
+
+class DecideInvariantTest(unittest.IsolatedAsyncioTestCase):
+    """`_decide` 入口的手牌恒为 14-3M（27328 条实测无一例外）。
+
+    破了就会在策略深处抛 `ValueError: conc 张数须为 13-3M`（0914 夜場 5 次，
+    每次都连带泄漏一个 notify 任务）。护栏要**报错 + 重同步**，不能放行。
+    """
+
+    async def test_drifted_hand_is_rejected_and_resyncs(self):
+        p = mk_player(["1w"] * 13, melds=[{"kind": "peng", "tiles": ["2t"] * 3}])
+        # 13 张手 + 1 副露 → 应为 11，实际 13：漂移
+        with self.assertLogs("hzbot.game", level="ERROR") as cm:
+            await p._decide(_Turn(list(p.hand), None, False, p.melds))
+        self.assertTrue(any("手牌账对不上" in m for m in cm.output))
+        self.assertTrue(p._needs_resync, "漂移必须触发重同步")
+        self.assertEqual(p.client.posted, [], "漂移时不许带着坏账去决策")
+
+    async def test_legal_hand_passes(self):
+        p = mk_player(["1w", "2w", "3w", "5w", "5w", "6w", "7w", "8w", "9w",
+                       "1b", "2b", "3b", "9t", "东"])   # 14 张 = 摸牌后
+        await p._decide(_Turn(list(p.hand), None, False, p.melds))
+        self.assertFalse(p._needs_resync)
+
+
+class _SSEStormGuard:
+    """热重连护栏：连接数超上限就抛错。
+
+    没有它的话，回归版的循环**没有 await 点**（`continue` 一路到底），会把事件循环整段
+    卡死 —— 测试表现为"卡住"而不是"报红"，排查成本高得多。
+    """
+
+    MAX_OPENS = 40
+
+    def __init__(self):
+        self.opens = []
+
+    def _open(self):
+        self.opens.append(time.monotonic())
+        if len(self.opens) > self.MAX_OPENS:
+            raise RuntimeError("notify 热重连：连接数超过护栏上限")
+
+    async def sse_frames(self, path):
+        self._open()
+        for _ in ():
+            yield _
+
+
+class _InstantSSEClient(_SSEStormGuard):
+    """`sse_frames` 立刻 EOF（服务端把流正常关掉，**不抛异常**）。"""
+
+
+class _OneFrameSSEClient(_SSEStormGuard):
+    """**推一帧就关流** —— 局末服务端的真实行为。
+
+    第一版修复给"收到过帧"开了免退避的口子，结果 2026-09-14 14:21 那轮
+    b9 桌在 2 秒里开了 118 条连接。下面这条用例就是钉住这个回归。
+    """
+
+    async def sse_frames(self, path):
+        self._open()
+        yield {"seq": 1}          # 收到一帧……
+        # ……然后流就结束了（不抛异常）
+
+
+class NotifyBackoffTest(unittest.IsolatedAsyncioTestCase):
+    """流"秒开秒断"时必须退避 —— 缺退避就是那 ~75 条连接/秒的热重连循环。"""
+
+    async def _opens_in(self, client_factory, secs: float) -> int:
+        p = mk_player(["1w"] * 14)
+        p.client = client_factory()
+        task = asyncio.create_task(p._notify_loop())
+        await asyncio.sleep(secs)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        return len(p.client.opens)
+
+    async def test_instant_eof_does_not_storm(self):
+        # 无退避时 1.5s 能打上千次；有退避（0.5→1→2→4→8 封顶）应只有个位数
+        n = await self._opens_in(_InstantSSEClient, 1.5)
+        self.assertLess(n, 8, f"notify 在热重连：1.5s 开了 {n} 条流")
+
+    async def test_one_frame_then_eof_does_not_storm(self):
+        """**收到过帧不构成免退避的理由**（局末就是推一帧就关）。
+
+        实测回归：0914 14:21 那轮 b9 桌 2 秒开了 118 条 —— 判"健康"只能看活了多久。
+        """
+        n = await self._opens_in(_OneFrameSSEClient, 1.5)
+        self.assertLess(n, 8, f"「推一帧就关」被当成健康流，1.5s 开了 {n} 条")
+
+    async def test_closed_flag_stops_the_loop(self):
+        p = mk_player(["1w"] * 14)
+        p.client = _InstantSSEClient()
+        task = asyncio.create_task(p._notify_loop())
+        await asyncio.sleep(0.05)
+        p._closed = True                      # run() 的 finally 会置位
+        await asyncio.wait_for(task, timeout=5.0)   # 自己退出，不是被 cancel
+
+
+class PollMissVisibilityTest(unittest.IsolatedAsyncioTestCase):
+    """`_poll_short` 不许静默 —— 旧版 6 分钟"服务端零响应"在日志里一行都没有。"""
+
+    async def test_network_error_is_logged(self):
+        class _NF:
+            async def get(self, path, **kw):
+                raise ApiError(0, {"error": "NETWORK", "kind": "ConnectError",
+                                   "message": "boom"})
+
+        p = mk_player(["1w"] * 14)
+        p.client = _NF()
+        with self.assertLogs("hzbot.game", level="WARNING") as cm:
+            self.assertIsNone(await p._poll_short(7))
+        self.assertTrue(any("net-health" in m for m in cm.output), cm.output)
+        self.assertEqual(p._poll_miss.get("ConnectError"), 1)
+
+
+class BookMeldLoudnessTest(unittest.TestCase):
+    """`apply_*` 删不掉牌要能被看见（旧的 `_rm_one` 静默吞错是漂移的源头）。"""
+
+    def test_apply_reports_missing_tiles(self):
+        from hzbot.engine import state as S
+
+        self.assertFalse(S.apply_peng(["1w"], [], "1w"), "只有 1 张却判碰成功了")
+        self.assertTrue(S.apply_chi(["1w", "2w"], [], "3w", ["1w", "2w"]))
+        self.assertFalse(S.apply_chi(["1w"], [], "3w", ["1w", "2w"]),
+                         "手上只有 1w，付 1w+2w 不可能成功")
+        self.assertFalse(S.apply_gang(["1w"] * 3, [], "1w", "an"), "暗杠要 4 张")
+
+    def test_book_meld_flags_resync_on_mismatch(self):
+        p = mk_player(["1w"] * 13)
+        with self.assertLogs("hzbot.game", level="ERROR") as cm:
+            p._book_meld({"type": "peng", "tile": "9b", "data": {}})
+        self.assertTrue(any("副露记账对不上" in m for m in cm.output))
+        self.assertTrue(p._needs_resync)
+
 
 
 if __name__ == "__main__":
