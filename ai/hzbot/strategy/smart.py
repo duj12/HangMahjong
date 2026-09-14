@@ -374,25 +374,32 @@ class SmartV5Policy(SmartV3Policy):
         **已在爆头听**时生效，不会抢走普通局面的副露）。
         """
         if self.drift_claim_enabled:
-            act, dcode = drift_claim(ctx)
+            act = self._v5_emit(*drift_claim(ctx))
             if act:
-                if act.get("action") == "chi" and not getattr(self, "enable_chi", True):
-                    return None            # HZ_NO_CHI 仍要管得住 chi
-                self._forced_discard = dcode
                 return act
         # §1 必须**硬 return None**：只靠父类的 base_guard_ok 会落到 value_claim，
         # 而 HZ_SEVEN_GUARD 默认关时它内部那道闸门也是关的 → 碰/吃照样放行。
-        ids = parse(ctx.conc)
-        if self.seven_lock_enabled and seven_lock(ids, has_meld=bool(ctx.melds)):
+        if self.seven_lock_enabled and seven_lock(parse(ctx.conc),
+                                                  has_meld=bool(ctx.melds)):
             return None
         if self.tanki_reform_enabled:
-            act, dcode = reform_to_tanki(ctx)
+            act = self._v5_emit(*reform_to_tanki(ctx))
             if act:
-                if act.get("action") == "chi" and not getattr(self, "enable_chi", True):
-                    return None
-                self._forced_discard = dcode
                 return act
         return super().decide_claim(ctx)
+
+    def _v5_emit(self, act, dcode):
+        """登记 v5 自建的副露动作（吃/碰 + 该强制弃的张），返回要交回引擎的动作。
+
+        v5 直接从 `decide_claim` 返回 chi 会绕过父类那句 `enable_chi` 检查，
+        所以这里补一道——``HZ_NO_CHI=1`` 必须仍然管得住 v5 的吃。
+        """
+        if not act:
+            return None
+        if act.get("action") == "chi" and not getattr(self, "enable_chi", True):
+            return None
+        self._forced_discard = dcode
+        return act
 
     def _k1_decision(self, ctx) -> bool:
         """§4：k1 的「白数 × 墙深 × 庄闲」分档门（表见 `ev.k1_allowed`）。"""

@@ -567,6 +567,21 @@ def claim_reform(ctx):
       - 切法：在所有“切后仍听”的弃张里，选所在搭子进张面最窄的（孤立/窄口优先）；
         但能弃白保爆头的组合优先于“弃最窄非白”。
     不满足 → (None, None)。
+
+    **已在爆头听（`already`）时的口径**（用户 2026-09-14）：
+    「不吃不碰、保住本次摸牌（不吃就立刻轮到自己摸且必胡）」**只有明杠和飘两个例外**。
+    本函数负责其中的**飘**：副露后弃 1 张白仍 `win_any_draw`（= 财飘 ×2 的升级）→ 照做；
+    **前提是还有摸牌机会**（`has_draw_chance`，活墙 ≥4 —— 本函数开头已统一把守，
+    摸不到牌时飘也是白搭）。其余持平/降级的副露（②进爆头听、③换听保听）在爆头听一律不做。
+
+    ⚠️ 2026-09-14 修 bug：上面这条「爆头听只认飘」原先用循环体内的 `return None, None`
+    实现 —— **首个吃法不飘就把整张牌的副露窗口关掉**，后面的吃法再也不试。
+    实测 M=2 漏 3/73 例（`1b2b3b5b6b白白` 打 `4b`，见 docs/STRATEGY §9.5），
+    M=1/M=3 恰好没漏（吃法少 / 首个就能飘）。
+    现改为「碰分支用 `if not already:` 包住 ②③ 后**继续往下走**；chi 分支不飘则
+    `continue` 试下一种」。语义：`already` 时只收飘，全都不飘才落回 `(None, None)`。
+    （碰分支那处早退同理，会连带走不到 chi；但穷举 M=2/M=3 未找到「碰不飘、吃能飘」
+    的实例，属**防御性**修正、无可观测差异。）
     """
     from hzbot.engine.eval_hand import tenpai_waits
     from hzbot.engine.tiles import BAI, ids2codes, parse
@@ -620,27 +635,30 @@ def claim_reform(ctx):
             _wa.remove(BAI)
             if win_any_draw(_wa, melds + [{"kind": "peng", "tiles": [tcode] * 3}]):
                 return {"action": "peng", "tile": tcode}, "白"
-        if already:
-            return None, None            # 已爆头听：不吃不碰，保住本次摸牌（必胡）
-        # ② 弃一张非白 → 立即任意即胡(爆头听)：副露后进爆头听，下一摸任意即胡（有爆必爆接到副露回合）
-        _peng_meld = {"kind": "peng", "tiles": [tcode] * 3}
-        for d in sorted(set(x for x in rem if x != BAI)):
-            _aa = list(rem)
-            _aa.remove(d)
-            if win_any_draw(_aa, melds + [_peng_meld]):
-                return {"action": "peng", "tile": tcode}, ids2codes([d])[0]
-        keep_tenpai = []
-        for d in sorted(set(rem)):
-            if d == BAI:
-                continue
-            H = list(rem)
-            H.remove(d)
-            if BAI in H and tenpai_waits(H, melds + [{"kind": "peng", "tiles": [tcode] * 3}]):
-                keep_tenpai.append(d)
-        if keep_tenpai:
-            d = _newness_after(list(rem), keep_tenpai)
-            if d is not None:
-                return {"action": "peng", "tile": tcode}, ids2codes([d])[0]
+        # 已在爆头听：**只认「飘」这一条升级**（上面已试过）——②③ 都是持平/降级，
+        # 而爆头听不吃不碰就立刻轮到自己摸且必胡。**但不 return**：同一张牌可能同时
+        # 可碰可吃（手上有 5b5b 与 6b7b，别家打 5b），吃那一支也许能飘 → 交给 chi 分支；
+        # 全部吃法都不飘才自然落回 (None, None)。
+        if not already:
+            # ② 弃一张非白 → 立即任意即胡(爆头听)：副露后进爆头听，下一摸任意即胡
+            _peng_meld = {"kind": "peng", "tiles": [tcode] * 3}
+            for d in sorted(set(x for x in rem if x != BAI)):
+                _aa = list(rem)
+                _aa.remove(d)
+                if win_any_draw(_aa, melds + [_peng_meld]):
+                    return {"action": "peng", "tile": tcode}, ids2codes([d])[0]
+            keep_tenpai = []
+            for d in sorted(set(rem)):
+                if d == BAI:
+                    continue
+                H = list(rem)
+                H.remove(d)
+                if BAI in H and tenpai_waits(H, melds + [{"kind": "peng", "tiles": [tcode] * 3}]):
+                    keep_tenpai.append(d)
+            if keep_tenpai:
+                d = _newness_after(list(rem), keep_tenpai)
+                if d is not None:
+                    return {"action": "peng", "tile": tcode}, ids2codes([d])[0]
 
     # ---- chi：仅上家；待牌能凑顺（付张2张） ----
     if ctx.up_player and ctx.chi_count < 2:
@@ -655,7 +673,12 @@ def claim_reform(ctx):
                 if win_any_draw(_wa, melds + [{"kind": "chi", "tiles": sorted([tcode, c1, c2])}]):
                     return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]}, "白")
             if already:
-                return None, None        # 已爆头听：不吃，保住本次摸牌（必胡）
+                # 已在爆头听：**本吃法不飘 → 试下一种吃法**，不得整体早退。
+                # 旧写法是 `return None, None` 写在 for 循环体内——首个吃法不满足就
+                # 把整张牌的副露窗口关掉，后面那些吃法（可能是唯一能飘的那种）再也不试。
+                # 实测 M=2 的吃分支因此漏 3/73 例（`1b2b3b5b6b白白` 打 `4b`：三种吃法
+                # 只有 (5b,6b) 能飘，却在 (2b,3b) 就 return 了）。见 docs/STRATEGY §9.5。
+                continue
             # ② 弃一张非白 → 立即任意即胡(爆头听)：副露后进爆头听，下一摸任意即胡
             _chi_meld = {"kind": "chi", "tiles": sorted([tcode, c1, c2])}
             for d in sorted(set(x for x in rem if x != BAI)):

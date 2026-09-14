@@ -351,13 +351,23 @@ class V5DriftClaimTest(unittest.TestCase):
     # v3 的 claim_reform 在第一种吃法 (2b,3b) 上就 return 了。
     _GAP_CONC = "1b2b3b5b6b白白"
 
-    def test_gap_case_v5_finds_the_drifting_chi(self):
+    def test_gap_case_now_covered_by_both(self):
+        """实测缺口：M=2，conc=1b2b3b5b6b白白 打 4b —— 三种吃法里**只有** (5b,6b) 能飘。
+
+        2026-09-14 前 v3 的 `claim_reform` 在第一种吃法 (2b,3b) 上就 `return None` 了
+        （循环内早退，实测漏 3/73 例）；修掉后 v3 与 v5 都能找出来、结果一致。
+        选中第 3 种吃法这件事本身，就证明了「不早退」。
+        """
         ctx = _claim(self._GAP_CONC, "4b", _M2)
-        self.assertEqual(claim_reform(ctx), (None, None), "v3 早退漏掉这一手")
-        act, d = drift_claim(ctx)
-        self.assertEqual(act["action"], "chi")
-        self.assertEqual(act["consumes"], ["5b", "6b"])
-        self.assertEqual(d, "白")
+        want = ({"action": "chi", "tile": "4b", "consumes": ["5b", "6b"]}, "白")
+        self.assertEqual(claim_reform(ctx), want)
+        self.assertEqual(drift_claim(ctx), want)
+
+    def test_no_chance_to_draw_kills_the_drift_path(self):
+        """前提：**还有摸牌机会**（活墙 >=4）。摸不到牌时飘也是白搭。"""
+        ctx = _claim(self._GAP_CONC, "4b", _M2, wall=23, tail=20)   # 活墙 3
+        self.assertEqual(claim_reform(ctx), (None, None))
+        self.assertEqual(drift_claim(ctx), (None, None))
 
     def test_refuses_without_draw_chance(self):
         """活墙 3 <4 → 副露后摸不到牌，飘是白搭。"""
