@@ -35,6 +35,12 @@ def _build_policy(name: str) -> Policy:
 async def _free_session(cfg: PlayerConfig, policy: Policy):
     """一次自由对战会话：/api/match 入席 → 轮询 my_games → 打完所有活跃场。"""
     client = Client(cfg.server, cfg.token)
+    # 独立活性探针（自己的连接池）：game 请求全超时时，用它区分
+    # 「链路/平台整体不可达」还是「只有 game 侧被掐」。见 hzbot/net/liveness.py。
+    from hzbot.net.liveness import LivenessProbe
+
+    probe = LivenessProbe(cfg.server, cfg.token)
+    probe.start()
     try:
         # 全局 token 校验（tournament_id 应为空串）
         me = await client.get("/api/me")
@@ -84,6 +90,7 @@ async def _free_session(cfg: PlayerConfig, policy: Policy):
                     log.info("[%s] 等待中 status=%s（等满 4 人开局 / 等结算）", cfg.role, status)
             await asyncio.sleep(2.0)
     finally:
+        await probe.stop()
         await client.close()
 
 
