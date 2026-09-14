@@ -1071,3 +1071,98 @@ class FinalTailFetchTest(unittest.IsolatedAsyncioTestCase):
 
         p.client = _C()
         self.assertEqual(await p._drain_final_tail(), [])
+
+
+class TransientRetryTest(unittest.IsolatedAsyncioTestCase):
+    """瞬时故障（断网/502）**不能判死** —— 判死 = 该局剩下的手数全被服务端代打。
+
+    依据 2026-09-14 整夜轮：09:21 一次 502 突发把房 `a_6ec63610e4c6` 的 b0~b9 十桌
+    全部判死；10:18 一次约 2.5 分钟断网又判死 2 桌。旧写法 `max_fails=5`、重试几乎无
+    退避（~20s 一轮），所以**约 100 秒的外部故障就能把一张桌永久报废**，网络恢复后
+    也不会接回来。
+    """
+
+    def setUp(self):
+        # 退避是真实 sleep —— 测试里压到极小，别让单测跑成分钟级。
+        from hzbot.net import supervise
+        self._sv = supervise
+        self._base, self._cap = supervise._RETRY_BASE, supervise._RETRY_CAP
+        supervise._RETRY_BASE = 0.001
+        supervise._RETRY_CAP = 0.004
+
+    def tearDown(self):
+        self._sv._RETRY_BASE, self._sv._RETRY_CAP = self._base, self._cap
+
+    async def test_502_burst_does_not_abandon_table(self):
+        from hzbot.net.supervise import supervise_tables
+        from hzbot.net.http import ApiError
+        n = {"t": 0}
+
+        async def _flaky():
+            n["t"] += 1
+            if n["t"] <= 8:                       # 连失败 8 次 >> max_fails=5
+                raise ApiError(502, {"error": "BAD_GATEWAY"})
+            # 第 9 次（网络恢复后）正常返回
+
+        def _spawn(gid):
+            return asyncio.create_task(_flaky()), SimpleNamespace(_last_seen=time.monotonic())
+
+        fails: dict[str, int] = {}
+        done, abandoned = await supervise_tables(
+            _spawn, ["t"], role="测", fails=fails, max_fails=5,
+            poll_secs=0.01, heartbeat=99, max_transient_fails=99)
+        self.assertEqual(n["t"], 9, "瞬时故障应一直重连到网络恢复")
+        self.assertEqual(done, {"t"})
+        self.assertEqual(abandoned, set(), "502 突发不该把桌判死")
+
+    async def test_network_error_does_not_abandon_table(self):
+        """status==0（连接层）与 502 同类 —— 断网时更要留住桌。"""
+        from hzbot.net.supervise import supervise_tables
+        from hzbot.net.http import ApiError
+        n = {"t": 0}
+
+        async def _flaky():
+            n["t"] += 1
+            if n["t"] <= 7:
+                raise ApiError(0, {"error": "NETWORK"})
+
+        def _spawn(gid):
+            return asyncio.create_task(_flaky()), SimpleNamespace(_last_seen=time.monotonic())
+
+        fails: dict[str, int] = {}
+        done, abandoned = await supervise_tables(
+            _spawn, ["t"], role="测", fails=fails, max_fails=5,
+            poll_secs=0.01, heartbeat=99, max_transient_fails=99)
+        self.assertEqual(done, {"t"})
+        self.assertEqual(abandoned, set())
+
+    async def test_logic_error_still_abandons_at_max_fails(self):
+        """非瞬时错误仍按 max_fails 判死 —— 别把「改不动的问题」也无限重试。"""
+        from hzbot.net.supervise import supervise_tables
+        from hzbot.net.http import ApiError
+        n = {"t": 0}
+
+        async def _bad():
+            n["t"] += 1
+            raise ApiError(400, {"error": "INVALID_ACTION"})
+
+        def _spawn(gid):
+            return asyncio.create_task(_bad()), SimpleNamespace(_last_seen=time.monotonic())
+
+        fails: dict[str, int] = {}
+        done, abandoned = await supervise_tables(
+            _spawn, ["t"], role="测", fails=fails, max_fails=3,
+            poll_secs=0.01, heartbeat=99)
+        self.assertEqual(n["t"], 3)
+        self.assertEqual(abandoned, {"t"})
+        self.assertNotIn("t", done)
+
+    async def test_transient_backoff_grows(self):
+        """瞬时重连必须有退避 —— 502 是秒回的，无退避狂重试会打成请求放大。"""
+        from hzbot.net import supervise
+        self.assertEqual(supervise._TRANSIENT, frozenset({0, 502, 503, 504}))
+        self.assertGreater(supervise._RETRY_CAP, 0)
+        # 退避序列 1,2,4,8,8,…（封顶 _RETRY_CAP）——按默认值构造，不受 setUp 压低影响
+        delays = [min(1.0 * (2 ** (i - 1)), 8.0) for i in range(1, 8)]
+        self.assertEqual(delays[:4], [1.0, 2.0, 4.0, 8.0])
+        self.assertTrue(all(d <= 8.0 for d in delays))

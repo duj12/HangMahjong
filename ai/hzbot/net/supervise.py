@@ -13,14 +13,28 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 
+from hzbot.net.http import ApiError
+
 log = logging.getLogger("hzbot.supervise")
+
+# 瞬时故障（连接层/网关）——**不按逻辑错误判死**。
+# 依据 2026-09-14 整夜轮：09:21 一次 HTTP 502 突发把房 `a_6ec63610e4c6` 的 b0~b9
+# **十桌全部判死**；10:18 一次约 2.5 分钟的断网（`HTTP 0 NETWORK`）又判死 2 桌。
+# 而 502/断网都是**瞬时的、外部的**，用「逻辑错误」的放弃策略处理是错的 ——
+# 网络恢复后那些桌也不会接回来，本局剩下的手数全被服务端代打（对手白赢分）。
+# 全夜 12 桌因此报废，占该夜局数的 ~3%。
+_TRANSIENT = frozenset({0, 502, 503, 504})   # 0 = 连接层错误（见 net/http.ApiError）
+_RETRY_BASE = float(os.environ.get("HZ_RETRY_BASE", "1.0"))
+_RETRY_CAP = float(os.environ.get("HZ_RETRY_CAP", "8.0"))
 
 
 async def supervise_tables(spawn, gids, *, role: str, fails: dict[str, int],
                            max_fails: int = 5, heartbeat: float = 60.0,
-                           poll_secs: float = 15.0) -> tuple[set[str], set[str]]:
+                           poll_secs: float = 15.0,
+                           max_transient_fails: int = 240) -> tuple[set[str], set[str]]:
     """并发跑 ``gids`` 的每张桌，并**逐桌监督**。
 
     ``spawn(gid) -> (task, player)``：由调用方决定怎么建（policy 实例等）；``player`` 只用于
@@ -36,16 +50,32 @@ async def supervise_tables(spawn, gids, *, role: str, fails: dict[str, int],
     （``GamePlayer._last_seen``）就告警 —— 这是"活着但僵死"这种未知死法的兜底。
     """
     live: dict[asyncio.Task, tuple] = {}
+    retry_at: dict[str, float] = {}       # gid → 下次重连时刻（瞬时故障的退避）
 
     def _spawn(gid: str):
         tk, pl = spawn(gid)
         live[tk] = (gid, pl)
         return tk
 
+    def _respawn_after(gid: str, delay: float):
+        """延迟 delay 秒后重连。瞬时故障必须**有退避**：502 是秒回的，无退避地狂重试
+        会变成请求放大（把整个会话的 429 打爆），反而拖垮其它桌的窗口。"""
+        if delay <= 0:
+            pending.add(_spawn(gid))
+        else:
+            retry_at[gid] = time.monotonic() + delay
+
     done: set[str] = set()
     abandoned: set[str] = set()
     pending = {_spawn(g) for g in gids}
-    while pending:
+    while pending or retry_at:
+        now = time.monotonic()                       # 到点的退避重连
+        for _g in [g for g, t in retry_at.items() if t <= now]:
+            del retry_at[_g]
+            pending.add(_spawn(_g))
+        if not pending:
+            await asyncio.sleep(min(poll_secs, max(0.02, min(retry_at.values()) - time.monotonic())))
+            continue
         fin, pending = await asyncio.wait(pending, timeout=poll_secs,
                                           return_when=asyncio.FIRST_COMPLETED)
         for tk in fin:
@@ -61,7 +91,16 @@ async def supervise_tables(spawn, gids, *, role: str, fails: dict[str, int],
                 done.add(gid)                     # 正常打完（终局返回）
                 continue
             fails[gid] = fails.get(gid, 0) + 1
-            if fails[gid] >= max_fails:
+            transient = isinstance(exc, ApiError) and exc.status in _TRANSIENT
+            if transient and fails[gid] < max_transient_fails:
+                # 瞬时故障：退避（1→2→4→8s 封顶）后继续重连，**不判死**。
+                # 一次 2.5 分钟断网过去会在第 5 次就烧完上限、把桌永久报废 —— 现在会一直
+                # 重连到网络恢复（恢复后一次 ~1s 的快照重同步就能接着打）。
+                delay = min(_RETRY_BASE * (2 ** (fails[gid] - 1)), _RETRY_CAP)
+                log.warning("[%s] %s 瞬时故障(HTTP %s) → %.1fs 后重连（第 %d 次）: %r",
+                            role, gid, exc.status, delay, fails[gid], exc)
+                _respawn_after(gid, delay)
+            elif fails[gid] >= max_fails:
                 abandoned.add(gid)                # 重试用尽 → 放弃本桌，别空转
                 log.error("[%s] %s 连续 %d 次异常，放弃本桌: %r", role, gid, fails[gid], exc)
             else:
