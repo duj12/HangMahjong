@@ -42,8 +42,9 @@ ACT_TIMEOUT = float(os.environ.get("HZ_ACT_TIMEOUT", "5.0"))
 # 组合下会让**所有**请求永久阻塞（httpx 的 `Timeout(None)` 连 pool 获取超时一起关掉）。
 MAX_CONN = int(os.environ.get("HZ_MAX_CONN", "32"))
 # 同时挂着的 SSE（/notify）流上限。正常 = 桌数 M（一轮会话 1 个 token 带 M 张桌）。
-# 留一点余量，但**不能不管**：泄漏的任务会一直开新流，实测单桌打出 12208 条 /notify。
-MAX_SSE = int(os.environ.get("HZ_MAX_SSE", "12"))
+# 留足余量（桌数 M=10 + 换局/重建期的重叠），但**不能不管**：泄漏的任务会一直开新流，
+# 实测单桌打出 12208 条 /notify。取 16：既有余量，又能在真泄漏时把风暴挡住。
+MAX_SSE = int(os.environ.get("HZ_MAX_SSE", "16"))
 # SSE 流的**空闲**读超时（秒）：两次数据之间的上限，不是整条流的寿命。
 # 取值必须**宽**——/notify 的推帧清单不含"发牌"，局间/局末空闲几分钟是正常的，
 # 取小了会把健康流反复掐断（`ccc393e` 用 60s，实测重连数 5.6×，随即被回退）。
@@ -58,7 +59,15 @@ CONC_WAIT = float(os.environ.get("HZ_CONC_WAIT", "5.0"))
 # 任一请求吃到"连接层错误"就**全体让路**：10 桌各退各的会合成持续压力，把恢复拖长
 # （实测 0914 夜場冻结期 10 桌 × 每 2.5s 重试 ≈ 4 次/秒的无效请求，持续 6 分钟）。
 LINK_BACKOFF_BASE = float(os.environ.get("HZ_LINK_BACKOFF_BASE", "1.0"))
-LINK_BACKOFF_CAP = float(os.environ.get("HZ_LINK_BACKOFF_CAP", "15.0"))
+# 上限取 5s（不是 15s）：这个闸只拦非 urgent 的轮询，而轮询正是"摄入闭环"的输入端 ——
+# 压太久等于让整桌看不见事件（越压越晚、越晚越超窗）。
+LINK_BACKOFF_CAP = float(os.environ.get("HZ_LINK_BACKOFF_CAP", "5.0"))
+# **默认关**（2026-09-14 实测后改）：闸的收益是"真断链时别各退各的"（**未证实**），
+# 代价是"摄入被压晚"（**已实测**：房 a_f7da20bbc114 那轮闸启用 27 次，代打率 1.9/局,
+# 是基线 0.21 的 25 倍）。既然轮询变晚**直接**造成超时摸切，而"重试风暴拖长恢复"只是推测，
+# 默认就该关。**链路不可达/恢复的计数与日志全部保留**（那是诊断价值所在，零延迟代价）——
+# 想开闸压重试风暴用 `HZ_LINK_GATE=1`。
+LINK_GATE_ON = os.environ.get("HZ_LINK_GATE", "0") != "0"
 # **连续**失败到这个数才启动全会话退避。门限不能是 1：实测 2026-09-14 12:12 那轮，
 # 孤立的一次 ConnectTimeout 每 ~20s 就出现一次（平台/代理侧抖动），若第一次就全体让路
 # 1 秒，等于把"某一桌抖一下"放大成"10 桌每 20s 集体停 1 秒"——反而制造了更多晚提交。
@@ -205,10 +214,12 @@ class Client:
         if self._link_fails < LINK_MIN_FAILS:
             return
         delay = min(LINK_BACKOFF_BASE * (2 ** (self._link_fails - LINK_MIN_FAILS)), LINK_BACKOFF_CAP)
-        self._link_until = max(self._link_until, time.monotonic() + delay)
+        if LINK_GATE_ON:
+            self._link_until = max(self._link_until, time.monotonic() + delay)
         if self._link_fails == LINK_MIN_FAILS or self._link_fails % 10 == 0:
-            log.error("[net-health] 链路不可达（%s on %s，连续 %d 次）→ 全会话退避 %.1fs",
-                      kind, path, self._link_fails, delay)
+            log.error("[net-health] 链路不可达（%s on %s，连续 %d 次）%s",
+                      kind, path, self._link_fails,
+                      f"→ 全会话退避 {delay:.1f}s" if LINK_GATE_ON else "（仅记录，未压请求）")
 
     def _note_link_ok(self) -> None:
         if self._link_fails:
@@ -218,8 +229,21 @@ class Client:
         self._link_kinds = {}
         self._link_until = 0.0
 
-    async def _link_gate(self) -> None:
-        """共享退避闸：把"10 桌各自狂重试"变成"全体一起等"。加抖动避免同刻齐醒。"""
+    async def _link_gate(self, urgent: bool) -> None:
+        """共享退避闸：把"10 桌各自狂重试"变成"全体一起等"。加抖动避免同刻齐醒。
+
+        **urgent（出牌/吃/碰/杠）一律不拦**（2026-09-14 实测教训）。
+        这些请求的窗口只有 DiscardTimeoutSec=3s，而退避是按 2^(连续失败次数) 涨的：
+        连续 5 次 ConnectTimeout 就退避 4 秒 —— 正好把整个出牌窗盖住。实测房
+        `a_f7da20bbc114_r1_b1_t0` 第 3 局第一手：13:29:39 决策出 1t，POST 被这个闸
+        压到 13:29:43 才发出 → 409 → 服务端代打，把刚摸到的**白（财神）**打了出去。
+        链路真断时急发一次也无害（立刻失败、交给上层重试）；链路没断时压它才是纯亏。
+        `_send` 里 urgent 路径"绝不为并发槽排队"是同一个道理。
+
+        **默认不开**（见 `LINK_GATE_ON`）：只在显式 `HZ_LINK_GATE=1` 时压轮询。
+        """
+        if urgent or not LINK_GATE_ON:
+            return
         now = time.monotonic()
         if now < self._link_until:
             wait = self._link_until - now + random.uniform(0.0, 0.3)
@@ -232,7 +256,7 @@ class Client:
     async def request(self, method: str, path: str, *, body=None, timeout: float | None = None,
                       urgent: bool = False):
         url = self._client.base_url.join(path)
-        await self._link_gate()
+        await self._link_gate(urgent)
         # 全请求(GET+POST)走共享令牌桶；urgent(POST 动作)最多等 0.10s 即放行。
         _t0 = time.monotonic()
         await self._acquire(urgent)

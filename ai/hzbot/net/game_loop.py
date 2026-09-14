@@ -53,6 +53,14 @@ _SUBMIT_FAIL_LIMIT = 3
 # 一条 /notify 流"活得够久"的判定线：活过这么久（或收到过帧）就当作正常生命周期结束、
 # 立刻重连；秒开秒断才退避。见 `_notify_loop` 的说明。
 _SSE_HEALTHY_SECS = float(os.environ.get("HZ_SSE_HEALTHY_SECS", "30"))
+# `_advance_cursor` 补拉的超时：**刻意短**。它跑在快照路径上，而那条路径包含"新局第一手"
+# （最吃延迟的一手）。补拉只是补救，不能把出牌窗吃掉。
+_CURSOR_BACKFILL_SECS = float(os.environ.get("HZ_CURSOR_BACKFILL_SECS", "0.6"))
+# 出牌兜底定时器：在窗口还剩这么多秒时就自己把牌打出去，**抢在服务端代打之前**。
+# 为什么必须留足：服务端超时后是**摸切**（打刚摸的那张）——摸到的是财神（白）时，
+# 这一手等于白送一张财神（实测房 a_f7da20bbc114_r1_b1_t0 第 3 局就这么丢了一张白）。
+# 留 1.2s 给"提交 + 回执"一个来回，同时仍比服务端的 3s 早约 1.8s。
+_DISCARD_SAFETY_SECS = float(os.environ.get("HZ_DISCARD_SAFETY_SECS", "1.2"))
 
 
 class GameOverSignal(Exception):
@@ -167,6 +175,7 @@ class GamePlayer:
         self._win_discarder = -1          # 该弃牌者座
         self._win_deadline = 0.0          # 当前相位截止（time.monotonic）
         self._chi_task: asyncio.Task | None = None   # 吃窗本地定时器（碰窗走满后判吃）
+        self._discard_task: asyncio.Task | None = None  # 出牌兜底定时器（窗口将尽自出，见 _arm_discard_timer）
         # 提交成功即本地记账的副露 (round_no, kind, tile) → 未消化的回声条数：出牌窗只有
         # DiscardTimeoutSec(3s)，等权威回声常要 1~2s（实测吃后 2s 才回）→ 出牌撞窗被服务端
         # 代打。回声到达时按此计数消账，不重复扣牌。
@@ -311,6 +320,66 @@ class GamePlayer:
         peng, _ = self._win_secs()
         self._chi_task = asyncio.create_task(self._chi_after(peng + 0.01))
 
+    # ---- 出牌兜底定时器：**绝不把出牌权让给服务端** ----
+    def _discard_window(self) -> float:
+        """本房出牌窗（`DiscardTimeoutSec`）。缺省 3.0（门户缺省值）。"""
+        try:
+            return float((self.cfg.rules.get("config") or {}).get("DiscardTimeoutSec", 3.0))
+        except Exception:  # noqa: BLE001 配置异常不该打死出牌
+            return 3.0
+
+    def _arm_discard_timer(self):
+        """轮到我出牌时挂上兜底定时器（窗口将尽仍未提交 → 自己抢着打）。
+
+        为什么必须有：服务端超时后是**摸切**——打刚摸的那张。摸到的是财神（白）时，
+        这一手等于白送一张财神。实测房 `a_f7da20bbc114_r1_b1_t0` 第 3 局第一手就是这么丢的：
+        决策已完成（447ms），但提交被我加的链路闸压了 4 秒 → 409 → 服务端代打打掉了刚摸的白。
+        我们能控制的只有"按时把牌交出去"；交不出去，打哪张就永远由服务端说了算。
+        """
+        if self._closed:
+            return
+        t = self._discard_task
+        if t and not t.done() and t is not asyncio.current_task():
+            t.cancel()
+        delay = max(0.2, self._discard_window() - _DISCARD_SAFETY_SECS)
+        self._discard_task = asyncio.create_task(self._discard_after(delay))
+
+    async def _discard_after(self, delay: float):
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        if self._closed or self._await_self_discard:
+            return          # 已经交出去了（或本桌收摊）→ 不重复出牌
+        tile = self._fallback_discard()
+        if tile is None:
+            return
+        log.error("[%s] %s ⚠出牌窗将尽仍未提交 → 兜底自出 %s｜手=%s"
+                  "（抢在服务端摸切之前；若摸到财神，这一手就是保住它）",
+                  self.cfg.role, self.gid, tile, " ".join(self.hand))
+        await self._submit({"action": "discard", "tile": tile})
+
+    def _fallback_discard(self) -> str | None:
+        """兜底弃张：**绝不选财神（白）**，优先孤张字牌、再孤张幺九、再最靠边的数牌。
+
+        刻意不调策略：走到这里说明"策略那条路"已经来不及了，任何额外计算都可能再吃掉
+        剩下的时间。只用一个 O(n) 的启发式。
+        """
+        hand = list(self.hand)
+        if not hand:
+            return None
+        pool = [t for t in hand if t != _BAI_CODE] or hand   # 满手白（理论上不可能）才让财神挨刀
+
+        def rank(t: str):
+            i = parse([t])[0]
+            n = hand.count(t)
+            if i >= 27:                 # 字牌：先打孤张，其次看张数
+                return (0, n)
+            pos = i % 9
+            return (1, n, min(pos, 8 - pos))   # 数牌：孤张优先，再靠边（1/9 < 2/8 < 中张）
+
+        return min(pool, key=lambda t: (rank(t), hand.index(t)))
+
     async def _chi_after(self, delay: float):
         try:
             await asyncio.sleep(delay)
@@ -334,7 +403,7 @@ class GamePlayer:
         finally:
             self._probe_add("poll_rt", (time.monotonic() - t0) * 1000.0)
 
-    async def _poll_short(self, seq: int):
+    async def _poll_short(self, seq: int, timeout: float = 1.5):
         """短超时拉增量（不挂长轮询）：无新事件→超时→返回 None（当作无事，稍后再拉）。
 
         这样 10 桌不再各挂一条长轮询（并发 10 > 服务端 ~8 上限 → 429）；改由 SSE notify 唤醒
@@ -344,9 +413,13 @@ class GamePlayer:
         一行日志都没有 —— 于是 6 分钟"服务端零响应"在日志里只表现为 `[req]` 计数在爬，
         夜间健康指标「NETWORK 错误 0 次」是**假的**（长轮询路径有 warning，只有 SSE 这条没有）。
         现在按异常类型分类计数，首次与每 30s 打一条 `[net-health]`。
+
+        `timeout` 可调小：`_advance_cursor` 走的是**快照路径**（含"新局第一手"这条
+        最吃延迟的路径），那里的补拉只值 0.6s，不能按常规 1.5s 等。
         """
         try:
-            return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}", timeout=1.5)
+            return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}",
+                                         timeout=timeout)
         except ApiError as e:
             if e.status in (0, 429):     # 超时(无事件) / 429 → 本轮无数据
                 self._note_poll_miss(e)
@@ -376,6 +449,8 @@ class GamePlayer:
         总比正常路径晚，离 3s 出牌窗更近 → 更容易被服务端代打。
 
         补拉是 best-effort：拉不到不影响主流程，但会记数并限频告警（好知道它到底拉不拉得到）。
+        **超时只给 0.6s**：这条路径包含"新局第一手"——最吃延迟、也最容易因为晚而超窗的一手。
+        补拉只是"别丢自家摸牌"的补救，不值得为此把出牌窗吃掉（`fe6616d` 就是修这个的）。
         """
         seq = int(seq or 0)
         if seq <= self.cursor:
@@ -385,7 +460,7 @@ class GamePlayer:
         self._cursor_gap_ev += gap
         inc = None
         try:
-            inc = await self._poll_short(self.cursor)
+            inc = await self._poll_short(self.cursor, timeout=_CURSOR_BACKFILL_SECS)
         except Exception:  # noqa: BLE001 补拉只帮忙，不该影响主流程
             inc = None
         evs = (inc or {}).get("events") or []
@@ -620,6 +695,8 @@ class GamePlayer:
                 prefetch.cancel()
             if self._chi_task is not None:
                 self._chi_task.cancel()
+            if self._discard_task is not None:
+                self._discard_task.cancel()
 
     # ---- 快照同步（唯一真相）----
     def _sync(self, board: Board) -> bool:
@@ -653,6 +730,10 @@ class GamePlayer:
             self._my_discards = 0
             self._claimed.clear()
             self._claimed_tile = (-1, "")
+            # 换局/局终 → 撤掉出牌兜底表：否则它可能对着已经结束的那一局提交
+            t = self._discard_task
+            if t and not t.done():
+                t.cancel()
             self._pub.clear()
             self._close_window()
             self._want_chi = None
@@ -799,6 +880,7 @@ class GamePlayer:
                     self._last_self_draw = tile
                     self._pending_draw = True
                     self._pending_since = time.monotonic()   # 本轮摸牌待行动起点
+                    self._arm_discard_timer()                # ★ 兜底：绝不把出牌权让给服务端
                     self._rec_draw_self(tile)
             elif etype == "tile_discarded":
                 if tile:
@@ -1039,9 +1121,10 @@ class GamePlayer:
                          "data": {"tiles": action.get("tiles") or []}})
 
     async def _discard_after_meld(self):
-        """副露成功后立刻出牌（不等回声）。"""
+        """副露成功后立刻出牌（不等回声）。打不通时同样有 3s 窗，也要挂兜底表。"""
         if self._need_discard:
             self._need_discard = False
+            self._arm_discard_timer()
             await self._decide(_Turn(self.hand, None, False, self.melds))
 
     # ---- 吃碰杠决策（他人出牌）----
@@ -1459,6 +1542,10 @@ class GamePlayer:
                 self._await_self_discard = True   # 我方弃牌已提交，等对应 tile_discarded 事件
                 self._pending_since = None        # 已行动，不再计入待行动时长
                 self._last_act = f"discard:{action.get('tile')}"
+                # 已交出去 → 撤掉兜底表（它只有一个职责：别让服务端替我们摸切）
+                t = self._discard_task
+                if t and not t.done() and t is not asyncio.current_task():
+                    t.cancel()
             if action.get("action") == "hu":
                 log.warning("[%s] %s hu 提交响应: %s", self.cfg.role, self.gid,
                             str(resp)[:200])

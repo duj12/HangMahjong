@@ -229,3 +229,41 @@ class ConcWaitBoundTest(unittest.IsolatedAsyncioTestCase):
             c._conc.release()
         self.assertEqual(cm.exception.status, 0)
         self.assertLess(dt, 1.0, f"并发槽等太久（{dt:.2f}s）—— 又变成无限期阻塞了")
+
+
+class LinkGateTest(unittest.IsolatedAsyncioTestCase):
+    """链路级共享退避闸**不得拦 urgent（出牌/吃/碰/杠）**（2026-09-14 实测教训）。
+
+    实测房 `a_f7da20bbc114_r1_b1_t0` 第 3 局第一手：13:29:39 决策出 1t，
+    POST 被这个闸压到 13:29:43 才发出（连续 5 次 ConnectTimeout → 退避 4s）→
+    409 INVALID_ACTION → 服务端代打，把刚摸到的**白（财神）**打了出去。
+    出牌窗只有 3s —— 退避是按 2^(连续失败数) 涨的，随手就盖住整个窗口。
+    """
+
+    async def test_urgent_bypasses_link_gate(self):
+        c = _mk_client(conc=2)
+        c._client = _StubHTTP(delay=0.0)
+        c._link_until = time.monotonic() + 10.0     # 闸压满 10 秒
+        t0 = time.monotonic()
+        await c.request("POST", "/api/games/g/action", body={"action": "discard"},
+                        urgent=True)
+        dt = time.monotonic() - t0
+        self.assertLess(dt, 0.5, f"出牌 POST 被链路闸压了 {dt:.2f}s —— 窗口只有 3s")
+
+    async def test_non_urgent_gated_when_explicitly_enabled(self):
+        """闸**默认关**；显式 `HZ_LINK_GATE=1` 时才压轮询（削重试风暴）。"""
+        old = H.LINK_GATE_ON
+        H.LINK_GATE_ON = True
+        try:
+            c = _mk_client(conc=2)
+            c._client = _StubHTTP(delay=0.0)
+            c._link_until = time.monotonic() + 0.4
+            t0 = time.monotonic()
+            await c.request("GET", "/api/games/g/state?seq=1", timeout=45)
+            self.assertGreater(time.monotonic() - t0, 0.3)
+        finally:
+            H.LINK_GATE_ON = old
+
+    async def test_gate_off_by_default(self):
+        """默认不压轮询 —— 压轮询就是压摄入，直接换来过牌窗的超时摸切。"""
+        self.assertFalse(H.LINK_GATE_ON)

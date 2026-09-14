@@ -1413,3 +1413,56 @@ class TransientRetryTest(unittest.IsolatedAsyncioTestCase):
         delays = [min(1.0 * (2 ** (i - 1)), 8.0) for i in range(1, 8)]
         self.assertEqual(delays[:4], [1.0, 2.0, 4.0, 8.0])
         self.assertTrue(all(d <= 8.0 for d in delays))
+
+
+class DiscardWatchdogTest(unittest.IsolatedAsyncioTestCase):
+    """出牌兜底定时器：**绝不把出牌权让给服务端**（2026-09-14）。
+
+    服务端超时后是**摸切**——打刚摸的那张。摸到财神（白）时这一手等于白送一张财神：
+    实测房 `a_f7da20bbc114_r1_b1_t0` 第 3 局第一手，决策 447ms 就完成了，但提交被
+    链路闸压了 4 秒 → 409 → 服务端代打把刚摸到的白打了出去。
+    我们唯一能保证的是"按时交出去"——交不出去，打哪张就由服务端说了算。
+    """
+
+    def _p(self, hand, window=3.0):
+        cfg = SimpleNamespace(role="测", rules={"config": {"DiscardTimeoutSec": window}})
+        p = GamePlayer(FakeClient(), "g1", HzPolicy(), cfg)
+        p.seat, p.round_no = 0, 1
+        p.hand = list(hand)
+        p.melds = []
+        return p
+
+    async def test_fallback_never_picks_the_joker(self):
+        p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
+                     "1b", "2b", "3b", "白", "白"])
+        self.assertNotEqual(p._fallback_discard(), "白")
+        p.hand = ["白", "白", "1w", "东"]        # 只有一张非财神可选
+        self.assertNotEqual(p._fallback_discard(), "白")
+
+    async def test_fallback_all_jokers_last_resort(self):
+        p = self._p(["白"] * 14)                 # 理论上不可能：满手白
+        self.assertEqual(p._fallback_discard(), "白")
+
+    async def test_watchdog_fires_before_server_timeout(self):
+        # 窗 3s、余量 1.2s → 约 1.8s 时兜底自出，早于服务端 3s 的摸切
+        p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
+                     "1b", "2b", "3b", "东", "白"])
+        p._arm_discard_timer()
+        t0 = time.monotonic()
+        for _ in range(40):
+            if p.client.posted:
+                break
+            await asyncio.sleep(0.1)
+        dt = time.monotonic() - t0
+        self.assertTrue(p.client.posted, "窗口将尽仍未兜底 —— 服务端会替我们摸切")
+        self.assertLess(dt, 3.0, f"兜底太晚（{dt:.2f}s），抢不到服务端前面")
+        self.assertEqual(p.client.posted[-1]["action"], "discard")
+        self.assertNotEqual(p.client.posted[-1]["tile"], "白")
+
+    async def test_watchdog_does_not_fire_after_submit(self):
+        p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
+                     "1b", "2b", "3b", "东", "白"])
+        p._await_self_discard = True             # 已经交出去了
+        p._arm_discard_timer()
+        await asyncio.sleep(2.2)
+        self.assertEqual(p.client.posted, [], "已提交过还兜底 → 多打一张废牌")
