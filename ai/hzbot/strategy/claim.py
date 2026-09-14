@@ -796,6 +796,38 @@ def _standalone_pair(conc_ids, t) -> bool:
     return False
 
 
+def any_meld_reaches_baotou(ctx) -> bool:
+    """副露窗口里**是否存在一种碰/吃 → 弃一张非财神即「摸任意即胡」(爆头)** 的升级。
+
+    给 v5 §1 的七对保护闸门用：保护七对是为了追豪七，但**「副露一口直接进爆头听」比它更大**
+    —— 闸门不该把更大的升级一起挡掉（用户 2026-09-15 反例：
+
+        `1w1w 444t 78899t 中 白白`（4 对 + 2 白 → `seven_lock` 为真）别家打 `7t`
+        吃 `7t`（付 `8t9t`）再弃 `中` = 摸任意即胡；旧写法被 §1 直接 `return None` 吃掉，
+        而 v3 的 `claim_reform` ② 本来会做这一手。
+
+    也只用来**放行**：返回 True 表示"这口副露是升级"，调用方应跳过保护闸门、交给
+    父类的 `claim_reform` ② 去执行。
+    """
+    if ctx.catch_play or len(ctx.melds) >= 4 or ctx.tile == BAI:
+        return False
+    ids = _ids(ctx.conc)
+    melds = list(ctx.melds)
+    tile = ctx.tile
+    tcode = _code(tile)
+    if ids.count(tile) >= 2:
+        if _reaches_baotou(ids, melds, [tile, tile],
+                           {"kind": "peng", "tiles": [tcode] * 3}):
+            return True
+    if ctx.up_player and ctx.chi_count < 2:
+        for (c1, c2) in chi_consumes(tcode, ctx.conc):
+            paid = [parse([c1])[0], parse([c2])[0]]
+            if _reaches_baotou(ids, melds, paid,
+                               {"kind": "chi", "tiles": sorted([tcode, c1, c2])}):
+                return True
+    return False
+
+
 def _in_complete_meld(ids, t) -> bool:
     """`t` 是否落在 `ids` 里的某个**完整面子**（刻子或顺子）中。
 

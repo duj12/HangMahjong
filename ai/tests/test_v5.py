@@ -526,6 +526,60 @@ class V5DriftClaimTest(unittest.TestCase):
         self.assertIsNone(p.decide_claim(_claim(self._GAP_CONC, "4b", _M2)))
 
 
+# ---------------------------------------------------------------- §1 不许挡爆头升级
+
+class SevenLockVsBaotouUpgradeTest(unittest.TestCase):
+    """§1 七对保护**不许挡住「副露一口直接进爆头听」**（用户 2026-09-15 口径）。
+
+    反例：`1w1w 444t 78899t 中 白白` —— 4 对 + 2 白 ⇒ `seven_lock` 为真，
+    但别家打 `7t` 时「吃 `7t`（付 `8t9t`）再弃 `中`」就是**摸任意即胡**。
+    旧写法被 §1 的硬 `return None` 吃掉（v3 的 `claim_reform` ② 本来会做这一手）。
+
+    **爆头比七对更大** —— 保护闸门只该拦"平级/降级"的副露，不该拦升级。
+    """
+
+    _H = "1w1w4t4t4t7t8t8t9t9t中白白"
+    _M_CHI = [{"kind": "chi", "tiles": ["7t", "8t", "9t"]}]
+
+    def test_meld_reaches_baotou_helper(self):
+        from hzbot.strategy.claim import any_meld_reaches_baotou
+
+        self.assertTrue(any_meld_reaches_baotou(_claim(self._H, "7t")))
+        # 不爆头的七对态 → False
+        self.assertFalse(any_meld_reaches_baotou(_claim("2b2b7b7b1t1t4t6t6t6t9t中中", "2b")))
+
+    def test_v5_now_takes_the_baotou_upgrade(self):
+        """你报的那手：v5 必须吃 `7t` 并切 `中`（与 v3 一致），且切完确实爆头。"""
+        ctx = _claim(self._H, "7t")
+        p = SmartV5Policy()
+        act = p.decide_claim(ctx)
+        self.assertEqual(act, {"action": "chi", "tile": "7t", "consumes": ["8t", "9t"]})
+        self.assertEqual(p._forced_discard, "中")
+        self.assertEqual(SmartV3Policy().decide_claim(ctx), act, "v5 应与 v3 同选")
+
+        # 吃成 + 弃中之后确实是「摸任意即胡」
+        from hzbot.engine.eval_hand import win_any_draw
+
+        after = L(self._H)
+        for c in ("8t", "9t"):
+            after.remove(parse([c])[0])
+        after.remove(parse(["中"])[0])
+        self.assertTrue(win_any_draw(after, self._M_CHI))
+
+    def test_seven_lock_still_blocks_non_upgrade_melds(self):
+        """不爆头的七对态照旧不副露（§1 没被打死）。"""
+        for hand, tile, melds in [("2b2b7b7b1t1t4t6t6t6t9t中中", "2b", ()),
+                                  ("5b5b7b7b1w1w3w3w9w9w2t2t4t", "6b", ())]:
+            self.assertTrue(seven_lock(L(hand)), hand)
+            self.assertIsNone(SmartV5Policy().decide_claim(_claim(hand, tile, melds)),
+                              f"{hand}/{tile}")
+
+    def test_reaches_baotou_false_in_catch_play(self):
+        from hzbot.strategy.claim import any_meld_reaches_baotou
+
+        self.assertFalse(any_meld_reaches_baotou(_claim(self._H, "7t", catch=True)))
+
+
 # ---------------------------------------------------------------- 复合形不许开刀
 
 class CompoundShapeClaimTest(unittest.TestCase):

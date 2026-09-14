@@ -28,7 +28,8 @@ from hzbot.engine import blocks, shape
 from hzbot.engine.eval_hand import shanten, tenpai_waits, ukeire, win_any_draw
 from hzbot.engine.tiles import BAI, counts, ids2codes, is_honor, parse, suit_of
 from hzbot.strategy.base import Policy
-from hzbot.strategy.claim import (drift_claim, ming_gang_claim, protected_tiles,
+from hzbot.strategy.claim import (any_meld_reaches_baotou, drift_claim,
+                                  ming_gang_claim, protected_tiles,
                                   reform_to_tanki, value_claim, value_gang)
 from hzbot.strategy.ev import K1_LIVE_HALF, K1_LIVE_THIRD, k1_allowed
 from hzbot.strategy.seven import seven_lock
@@ -414,12 +415,18 @@ class SmartV5Policy(SmartV3Policy):
             act = self._v5_emit(*drift_claim(ctx))
             if act:
                 return act
+        # ⚠️ 「副露一口直接进爆头听」是**比七对保护/单骑转化都大的升级** —— 先算出来，
+        # 有它就跳过下面两道、直接交给父类的 `claim_reform` ② 去执行。
+        # 反例（用户 2026-09-15）：`1w1w 444t 78899t 中 白白`（4 对+2 白 → seven_lock 为真）
+        # 别家打 `7t`，吃 `8t9t` 再弃 `中` 就是爆头；旧写法被 §1 闸门直接吃掉。
+        reaches_baotou = any_meld_reaches_baotou(ctx)
         # §1 必须**硬 return None**：只靠父类的 base_guard_ok 会落到 value_claim，
         # 而 HZ_SEVEN_GUARD 默认关时它内部那道闸门也是关的 → 碰/吃照样放行。
-        if self.seven_lock_enabled and seven_lock(parse(ctx.conc),
-                                                  has_meld=bool(ctx.melds)):
+        # 但**不挡"副露即爆头"的升级**（见上）。
+        if (self.seven_lock_enabled and not reaches_baotou
+                and seven_lock(parse(ctx.conc), has_meld=bool(ctx.melds))):
             return None
-        if self.tanki_reform_enabled:
+        if self.tanki_reform_enabled and not reaches_baotou:
             act = self._v5_emit(*reform_to_tanki(ctx))
             if act:
                 return act
