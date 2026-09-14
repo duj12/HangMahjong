@@ -138,9 +138,42 @@ class SmartV3Policy(SmartPolicy):
         d = self._forced_discard
         if d is not None:
             self._forced_discard = None
-            if d in board.my_hand:
+            if d in board.my_hand and self._forced_is_sane(board, d):
                 return {"action": "discard", "tile": d}
         return super().decide(board)
+
+    def _forced_is_sane(self, board, code) -> bool:
+        """`_forced_discard` 是「副露成功后该切哪张」的**预置值** —— 只有副露**真的成功**时才对。
+
+        ⚠️ 引擎可能问了 claim 却**没提交**：net 侧 chi 是**延后**的（`_want_chi` + 吃窗定时器，
+        窗口关 / 被别人碰走即放弃，见 `game_loop._try_claim`），而 `_forced_discard` 在
+        `decide_claim` 返回时就已写进实例 → 下一回合 `decide` 会**盲打这张**。
+        实测真服 `a_2d04715ac66b` b7 桌第 3 局：为「吃 7t 之后」预置的 `6b`，被用在**没吃成**
+        的那手牌上 —— 拆掉 `567b` 面子、把两面听打成 1 向听。
+
+        这里加一道**与常规弃牌同口径的向听校验**：切它必须仍取到最小向听，否则丢弃预置值、
+        走正常弃牌。合法的预置值（`claim_reform` 的「切后仍听」、`reform_to_tanki` 的
+        「切后单骑」）都是 0 向听、必然通过 —— 这道门只拦"位置已经变了"的残留值。
+        """
+        try:
+            ids = parse(board.my_hand)
+            melds = list(board.my_melds)
+            want = 13 - 3 * len(melds)
+            after = list(ids)
+            after.remove(parse([code])[0])
+            if len(after) != want:
+                return False
+            best = shanten(after, melds).best
+            for t in set(ids):
+                if t == BAI:
+                    continue
+                a = list(ids)
+                a.remove(t)
+                if len(a) == want and shanten(a, melds).best < best:
+                    return False           # 有更优的弃法 → 预置值已过期
+            return True
+        except Exception:  # noqa: BLE001 校验异常 → 放弃预置值，走正常弃牌
+            return False
 
     def decide_claim(self, ctx):
         """持白·听牌时，他人打出我的待牌 → 用 chi/peng 做成面子改听，保持听牌追爆头。

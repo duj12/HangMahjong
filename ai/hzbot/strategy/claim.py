@@ -751,6 +751,26 @@ def _single_wait(after, melds2) -> int | None:
     return w[0] if len(w) == 1 else None
 
 
+def _in_complete_meld(ids, t) -> bool:
+    """`t` 是否落在 `ids` 里的某个**完整面子**（刻子或顺子）中。
+
+    §3 的「拆一搭」只允许拆**搭子 / 对子**，不许拆已成型的顺/刻。否则会为了做单骑
+    把到手的「4 面子 + 1 将」拆开 —— 实测真服：吃听牌搭子 5t6t 后再弃 6b，把 `567b`
+    面子拆了去听一个**全新的嵌张 6b**，原本的两面听 4t/7t 直接没了。
+    """
+    c = counts(ids)
+    if c[t] >= 3:
+        return True                      # 刻子
+    s = suit_of(t)
+    if s is None:
+        return False
+    lo, hi = _SUITS[s]
+    for k in (t - 2, t - 1, t):
+        if lo <= k and k + 2 <= hi and all(c[x] > 0 for x in (k, k + 1, k + 2)):
+            return True                  # 顺子
+    return False
+
+
 def reform_to_tanki(ctx, live_min: int = TANKI_LIVE_MIN):
     """v5 §3 听牌单骑转化（用户 2026-09-14 口径）。
 
@@ -785,6 +805,8 @@ def reform_to_tanki(ctx, live_min: int = TANKI_LIVE_MIN):
         for d in sorted(set(rem)):
             if d == BAI:
                 continue
+            if _in_complete_meld(rem, d):
+                continue                   # **只许拆搭子/对子，不许拆完整面子**（见该函数）
             a = list(rem)
             a.remove(d)
             w = _single_wait(a, melds2)

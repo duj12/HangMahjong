@@ -273,14 +273,49 @@ class V5TankiReformTest(unittest.TestCase):
         """雀头 + 两张真孤张（1 向听）→ 不做转化（§3 只在听牌态）。"""
         self.assertEqual(reform_to_tanki(_claim("5b5b1t4t", "5b", _M3)), (None, None))
 
+    def test_never_breaks_a_complete_meld(self):
+        """⚠️ 真服回归（a_2d04715ac66b b7 桌第 3 局）：上家打 7t，手是
+
+            chi:4w5w(6w) + 3b3b3b + 2b2b(将) + 5b6b7b(面子) + 5t6t(听 4t/7t/白)
+
+        旧实现会「吃 5t6t+7t → 弃 6b」，**把 567b 面子拆了**去听一个全新的嵌张 6b，
+        两面听直接没了。`_in_complete_meld` 现在禁止拆完整面子 → 该 chi 不再被提出。
+        """
+        vis = {"3w": 2, "4w": 2, "5w": 2, "6w": 2, "7w": 1, "8w": 1, "9w": 2,
+               "2b": 1, "6b": 1, "7b": 1, "8b": 3, "9b": 4, "1t": 1, "5t": 1,
+               "6t": 1, "7t": 3, "8t": 3, "9t": 2, "东": 3, "南": 4, "西": 4,
+               "中": 3, "发": 1}
+        pub = [0] * 34
+        for k, v in vis.items():
+            pub[parse([k])[0]] = v
+        m1 = [{"kind": "chi", "tiles": ["4w", "5w", "6w"]}]
+        ctx = _claim("2b2b3b3b3b5b6b7b5t6t", "7t", m1, visible=pub)
+        self.assertEqual(reform_to_tanki(ctx), (None, None))
+
+    def test_in_complete_meld_helper(self):
+        from hzbot.strategy.claim import _in_complete_meld
+
+        ids = L("2b2b3b3b3b5b6b7b")
+        self.assertTrue(_in_complete_meld(ids, parse(["5b"])[0]))    # 顺子 567b 里
+        self.assertTrue(_in_complete_meld(ids, parse(["6b"])[0]))
+        self.assertTrue(_in_complete_meld(ids, parse(["3b"])[0]))    # 刻子 3b3b3b 里
+        self.assertFalse(_in_complete_meld(ids, parse(["2b"])[0]))   # 对子里的 2b
+        # 单骑形态：只剩一张
+        self.assertFalse(_in_complete_meld(L("9b"), parse(["9b"])[0]))
+
     def test_end_to_end_forced_discard(self):
-        """decide_claim 后，decide(board) 必须打出算好的那张（否则「算 A 弃 B」= 拆听）。"""
+        """副露**真的成了**：decide_claim 后 decide(board) 必须打出算好的那张。
+
+        碰成之后暗牌只剩 `7b7b`（14-3×4），副露 4 摊 —— 桩必须按这个状态建，
+        否则 `_forced_is_sane` 会判它过期（这正是它的职责）。
+        """
         p = SmartV5Policy()
         act = p.decide_claim(_claim("5b5b7b7b", "5b", _M3))
         self.assertEqual(act["action"], "peng")
         d = p._forced_discard
-        self.assertIsNotNone(d)
-        got = p.decide(_Board(C("5b5b7b7b"), melds=_M3))
+        self.assertEqual(d, "7b")
+        m4 = _M3 + [{"kind": "peng", "tiles": ["5b"] * 3}]
+        got = p.decide(_Board(C("7b7b"), melds=m4))
         self.assertEqual(got, {"action": "discard", "tile": d})
         self.assertIsNone(p._forced_discard)
 
@@ -403,6 +438,52 @@ class V5DriftClaimTest(unittest.TestCase):
         p = SmartV5Policy()
         p.enable_chi = False
         self.assertIsNone(p.decide_claim(_claim(self._GAP_CONC, "4b", _M2)))
+
+
+# ---------------------------------------------------------------- 预置弃张残留防护
+
+class StaleForcedDiscardTest(unittest.TestCase):
+    """`_forced_discard` 的**消费时向听校验**（挂在 `SmartV3Policy`，v5 同样受益）。
+
+    真服回归：net 侧 chi 是**延后**提交的（`_want_chi` + 吃窗定时器，窗口关 / 被别人碰走
+    即放弃，见 `game_loop._try_claim`），而 `_forced_discard` 在 `decide_claim` **返回时**
+    就已写进实例 → 下一回合 `decide` 会盲打这张。实测 `a_2d04715ac66b` b7 桌第 3 局：
+    为「吃 7t 之后」预置的 `6b` 被用在**没吃成**的那手牌上，拆了 `567b` 面子还退了听。
+    """
+
+    # 上面那手的 14-3M（吃成与否都灌同一个 board，只有 hand 不同）
+    _STALE_HAND = "4w2b2b3b3b3b5b6b7b5t6t"      # 没吃成（11 张 + 1 副露）
+    _M1 = [{"kind": "chi", "tiles": ["4w", "5w", "6w"]}]
+
+    def _decide(self, policy, hand, melds):
+        return policy.decide(_Board(C(hand), melds=melds))
+
+    def test_stale_preset_is_rejected_when_it_worsens_shanten(self):
+        """残留的 6b 切了会退向听 → 必须丢弃预置值、走正常弃牌。"""
+        p = SmartV5Policy()
+        p._forced_discard = "6b"
+        got = self._decide(p, self._STALE_HAND, self._M1)
+        self.assertNotEqual(got, {"action": "discard", "tile": "6b"})
+        self.assertEqual(got, {"action": "discard", "tile": "4w"})
+        # v3 同样受保护
+        p3 = SmartV3Policy()
+        p3._forced_discard = "6b"
+        self.assertEqual(self._decide(p3, self._STALE_HAND, self._M1),
+                         {"action": "discard", "tile": "4w"})
+
+    def test_preset_is_honored_when_still_optimal(self):
+        """副露真成了的场合：预置值仍是 0 向听 → 照旧生效（机制没被打死）。"""
+        p = SmartV5Policy()
+        p._forced_discard = "7b"
+        got = self._decide(p, "7b7b", [])          # 碰 5b 之后：暗牌 7b7b（2 张）
+        self.assertEqual(got, {"action": "discard", "tile": "7b"})
+        self.assertIsNone(p._forced_discard)       # 消费后清空
+
+    def test_preset_cleared_even_when_rejected(self):
+        p = SmartV5Policy()
+        p._forced_discard = "6b"
+        self._decide(p, self._STALE_HAND, self._M1)
+        self.assertIsNone(p._forced_discard)
 
 
 # ---------------------------------------------------------------- 回退网
