@@ -69,6 +69,7 @@ def _m(*runs):
 
 _M2 = _m(["1w", "2w", "3w"], ["4w", "5w", "6w"])
 _M3 = _m(["1w", "2w", "3w"], ["4w", "5w", "6w"], ["7w", "8w", "9w"])
+_M1 = _m(["4w", "5w", "6w"])
 
 
 def _hu(hand, *, wall=84, tail=20, is_dealer=False, pending=False, drawn_white=False,
@@ -273,35 +274,62 @@ class V5TankiReformTest(unittest.TestCase):
         """雀头 + 两张真孤张（1 向听）→ 不做转化（§3 只在听牌态）。"""
         self.assertEqual(reform_to_tanki(_claim("5b5b1t4t", "5b", _M3)), (None, None))
 
-    def test_never_breaks_a_complete_meld(self):
-        """⚠️ 真服回归（a_2d04715ac66b b7 桌第 3 局）：上家打 7t，手是
+    def test_44b_34568t_peng_to_wider_tanki(self):
+        """用户 2026-09-15 手①：`44b 34568t`（M=2，听 7t/白）→ **碰 4b 弃 8t**。
 
-            chi:4w5w(6w) + 3b3b3b + 2b2b(将) + 5b6b7b(面子) + 5t6t(听 4t/7t/白)
-
-        旧实现会「吃 5t6t+7t → 弃 6b」，**把 567b 面子拆了**去听一个全新的嵌张 6b，
-        两面听直接没了。`_in_complete_meld` 现在禁止拆完整面子 → 该 chi 不再被提出。
+        吃/碰后的 `3456t` 听 `3t/6t`（+白）比原听更宽；再摸到白拆 `3t` 即 `456t + 白`
+        = 摸任意即胡（爆头）。旧实现里这一手被 `_single_wait` 的「听口恰一种」误杀。
         """
-        vis = {"3w": 2, "4w": 2, "5w": 2, "6w": 2, "7w": 1, "8w": 1, "9w": 2,
-               "2b": 1, "6b": 1, "7b": 1, "8b": 3, "9b": 4, "1t": 1, "5t": 1,
-               "6t": 1, "7t": 3, "8t": 3, "9t": 2, "东": 3, "南": 4, "西": 4,
-               "中": 3, "发": 1}
-        pub = [0] * 34
-        for k, v in vis.items():
-            pub[parse([k])[0]] = v
-        m1 = [{"kind": "chi", "tiles": ["4w", "5w", "6w"]}]
-        ctx = _claim("2b2b3b3b3b5b6b7b5t6t", "7t", m1, visible=pub)
-        self.assertEqual(reform_to_tanki(ctx), (None, None))
+        from hzbot.engine.eval_hand import win_any_draw
 
-    def test_in_complete_meld_helper(self):
-        from hzbot.strategy.claim import _in_complete_meld
+        ctx = _claim("4b4b3t4t5t6t8t", "4b", _M2)
+        act, d = reform_to_tanki(ctx)
+        self.assertEqual(act, {"action": "peng", "tile": "4b"})
+        self.assertEqual(d, "8t")
+        # 碰成 + 弃 8t 之后 `3456t`，摸白再拆 3t → 爆头
+        m3 = _M2 + [{"kind": "peng", "tiles": ["4b"] * 3}]
+        self.assertTrue(win_any_draw(L("4t5t6t白"), m3))
 
-        ids = L("2b2b3b3b3b5b6b7b")
-        self.assertTrue(_in_complete_meld(ids, parse(["5b"])[0]))    # 顺子 567b 里
-        self.assertTrue(_in_complete_meld(ids, parse(["6b"])[0]))
-        self.assertTrue(_in_complete_meld(ids, parse(["3b"])[0]))    # 刻子 3b3b3b 里
-        self.assertFalse(_in_complete_meld(ids, parse(["2b"])[0]))   # 对子里的 2b
-        # 单骑形态：只剩一张
-        self.assertFalse(_in_complete_meld(L("9b"), parse(["9b"])[0]))
+    def test_44b_34567t_peng(self):
+        """用户 2026-09-15 手②：`44b 34567t`（M=2，听 2t/5t/8t/白）→ 也碰 4b 转单骑。
+
+        （v3 在这手不碰 —— 它每个弃法都比原听窄；v5 的 §3 刻意不要求变宽。）
+        """
+        ctx = _claim("4b4b3t4t5t6t7t", "4b", _M2)
+        act, d = reform_to_tanki(ctx)
+        self.assertEqual(act, {"action": "peng", "tile": "4b"})
+        self.assertIsNotNone(d)
+        self.assertEqual(SmartV5Policy().decide_claim(ctx), act)
+
+    def test_tanki_wait_helper(self):
+        """`_tanki_wait` 只收**真单骑**（去掉一张后剩下恰好全是完整面子）。"""
+        from hzbot.strategy.claim import _tanki_wait
+
+        # 真单骑：`3456t`（34t+56t 两个两面）听 3t/6t —— **不是**"听口恰一种"，
+        # 但确实是单骑形（丢一张剩下的正是 面子 + 单张）。用户 2026-09-15 的手就靠这条。
+        self.assertIsNotNone(_tanki_wait(L("3t4t5t6t"), _M3))
+        # 嵌张：`2b2b3b3b3b5b7b` 听 6b（5b_7b）—— 听口只有一种，却**不是**单骑 → 必须拦
+        self.assertIsNone(_tanki_wait(L("2b2b3b3b3b5b7b"), _M2))
+        # 平级：两张孤张
+        self.assertIsNone(_tanki_wait(L("1b4b7b9b"), _M3))
+
+    def test_discard_must_leave_a_true_tanki(self):
+        """真服回归（`a_2d04715ac66b` b7 桌第 3 局）：上家打 `7t`，手是
+
+            `chi:4w5w6w` + `3b3b3b` + `2b2b`(将) + `5b6b7b`(面子) + `5t6t`(听 4t/7t/白)
+
+        旧实现的坏处是「吃 5t6t+7t → 弃 `6b`」—— 那是**嵌张 `6b`**（5b_7b），
+        把两面听打成一种死听。`_tanki_wait` 只收真单骑，嵌张自然被拦。
+        现在改弃 `2b` —— 那一手听 `1b/2b/4b/白`（存量 15）**比原听（12）更宽**。
+        """
+        from hzbot.strategy.claim import _tanki_wait
+
+        ctx = _claim("2b2b3b3b3b5b6b7b5t6t", "7t", _M1)
+        act, d = reform_to_tanki(ctx)
+        self.assertEqual(act["action"], "chi")
+        self.assertEqual(d, "2b", "应改弃 2b（真单骑且更宽），不是弃 6b 那个嵌张")
+        m2 = _M1 + [{"kind": "chi", "tiles": ["5t", "6t", "7t"]}]
+        self.assertIsNone(_tanki_wait(L("2b2b3b3b3b5b7b"), m2), "嵌张 6b 仍在黑名单")
 
     def test_end_to_end_forced_discard(self):
         """副露**真的成了**：decide_claim 后 decide(board) 必须打出算好的那张。

@@ -761,21 +761,6 @@ def _newness_after(rem_ids, candidates):
 TANKI_LIVE_MIN = 32
 
 
-def _single_wait(after, melds2) -> int | None:
-    """副露 + 弃一张后的 13-3(M+1) 手若**听口恰一种真牌** → 返回该听张 id（单骑/单张听）。
-
-    ⚠️ 必须**把白板滤掉**再数：白是百搭，任何单骑手都同时「听白」（摸白必成胡），
-    不滤的话 ``len(waits)==1`` 永不成立、整条路恒不触发。
-
-    「恰一种」而不是「仍听」是刻意的：不这么收窄，听牌态副露会在早盘把两面听拆成单骑
-    （见 v5 风险 (a)）。
-    """
-    if len(after) != 13 - 3 * len(melds2):
-        return None
-    if shanten(after, melds2).best != 0:
-        return None
-    w = [t for t in tenpai_waits(after, melds2) if t != BAI]
-    return w[0] if len(w) == 1 else None
 
 
 def _standalone_pair(conc_ids, t) -> bool:
@@ -828,24 +813,55 @@ def any_meld_reaches_baotou(ctx) -> bool:
     return False
 
 
-def _in_complete_meld(ids, t) -> bool:
-    """`t` 是否落在 `ids` 里的某个**完整面子**（刻子或顺子）中。
 
-    §3 的「拆一搭」只允许拆**搭子 / 对子**，不许拆已成型的顺/刻。否则会为了做单骑
-    把到手的「4 面子 + 1 将」拆开 —— 实测真服：吃听牌搭子 5t6t 后再弃 6b，把 `567b`
-    面子拆了去听一个**全新的嵌张 6b**，原本的两面听 4t/7t 直接没了。
-    """
-    c = counts(ids)
-    if c[t] >= 3:
-        return True                      # 刻子
-    s = suit_of(t)
-    if s is None:
+
+def _all_faces(ids, n) -> bool:
+    """`ids` 能否**恰好**拆成 `n` 个完整面子（顺子/刻子；不含将）。字牌只能成刻。"""
+    if n == 0:
+        return not ids
+    if len(ids) != 3 * n:
         return False
-    lo, hi = _SUITS[s]
-    for k in (t - 2, t - 1, t):
-        if lo <= k and k + 2 <= hi and all(c[x] > 0 for x in (k, k + 1, k + 2)):
-            return True                  # 顺子
+    ids = sorted(ids)
+    t = ids[0]
+    if ids.count(t) >= 3:                       # 刻子
+        rest = list(ids)
+        for _ in range(3):
+            rest.remove(t)
+        if _all_faces(rest, n - 1):
+            return True
+    s = suit_of(t)                              # 顺子（只在万/筒/条内）
+    if s is not None and t + 1 in ids and t + 2 in ids and suit_of(t + 2) == s:
+        rest = list(ids)
+        for x in (t, t + 1, t + 2):
+            rest.remove(x)
+        if _all_faces(rest, n - 1):
+            return True
     return False
+
+
+def _tanki_wait(after, melds2):
+    """`after`（13-3M'）若是**真单骑**手 → 返回听张 id，否则 None。
+
+    真单骑 ⟺ **存在一张 `x`，去掉它后剩下的恰好是 (4-M') 个完整面子**（x 就是那个单骑）。
+
+    ⚠️ 这比"听口恰一种"准得多，两处都踩过坑：
+    - `2b2b3b3b3b5b7b` 听 `6b` **只有一种**，但那是**嵌张**（5b_7b），不是单骑 ——
+      用户口径要的是单骑，这种"拆面子留嵌张"必须拦住（真服 `a_2d04715ac66b` b7 桌第 3 局）。
+    - `3456t`（`34t + 56t` 两个两面）听 `3t/6t` **两种**，但它**确实是单骑形**
+      （丢一张后剩下的正是 面子 + 单张）—— 用户 2026-09-15 的 `44b 34568t` 就是这一手，
+      按"恰一种"会被误杀。
+    """
+    need = 4 - len(melds2)
+    if need < 0:
+        return None
+    for x in sorted(set(after)):
+        if x == BAI:
+            continue
+        rest = list(after)
+        rest.remove(x)
+        if _all_faces(rest, need):
+            return x
+    return None
 
 
 def reform_to_tanki(ctx, live_min: int = TANKI_LIVE_MIN):
@@ -876,19 +892,17 @@ def reform_to_tanki(ctx, live_min: int = TANKI_LIVE_MIN):
     visible = list(ctx.visible)
 
     def _best_tanki(rem, meld):
-        """rem = 副露后 11-3M 手 → 「弃一张成单张听」里听张存量最广的弃张 id（无 → None）。"""
+        """rem = 副露后 11-3M 手 → 「弃一张成**真单骑**」里听张存量最广的弃张 id（无 → None）。"""
         melds2 = melds + [meld]
         best = None
         for d in sorted(set(rem)):
             if d == BAI:
                 continue
-            if _in_complete_meld(rem, d):
-                continue                   # **只许拆搭子/对子，不许拆完整面子**（见该函数）
             a = list(rem)
             a.remove(d)
-            w = _single_wait(a, melds2)
+            w = _tanki_wait(a, melds2)
             if w is None:
-                continue
+                continue                   # 弃完不是真单骑（嵌张/两面/退听）→ 不收
             ac = counts(a)
             stock = 4 - visible[w] - ac[w]
             if stock <= 0:
