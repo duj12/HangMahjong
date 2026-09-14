@@ -20,7 +20,9 @@ from hzbot.net.http import Client
 from hzbot.net.lifecycle import TERMINAL, TournamentBot
 from hzbot.strategy.base import BaselinePolicy, Policy, RandomPolicy, TsumogiriPolicy
 from hzbot.strategy.hz import HzPolicy
-from hzbot.strategy.smart import SmartPolicy, SmartV3Policy
+from hzbot.strategy.smart import (SmartPolicy, SmartV3Policy, SmartV5NoDrift,
+                                  SmartV5NoK1, SmartV5NoSevenDiscard,
+                                  SmartV5NoSevenLock, SmartV5NoTanki, SmartV5Policy)
 
 POLICIES: dict[str, type[Policy]] = {
     "baseline": BaselinePolicy,
@@ -30,6 +32,13 @@ POLICIES: dict[str, type[Policy]] = {
     "smart1": HzPolicy,
     "smart2": SmartPolicy,
     "smart3": SmartV3Policy,
+    # smart5（v3 + 5 条 v5 策略）与其消融臂；无 torch 依赖，可直接注册
+    "smart5": SmartV5Policy,
+    "smart5n7": SmartV5NoSevenLock,     # 关 §1 七对保护
+    "smart5d7": SmartV5NoSevenDiscard,  # 关 §2 七对存量弃牌
+    "smart5tk": SmartV5NoTanki,         # 关 §3 听牌单骑转化
+    "smart5k1": SmartV5NoK1,            # 关 §4 k1 分档门
+    "smart5df": SmartV5NoDrift,         # 关 §5 爆头听飘财副露
     # 旧名兼容别名
     "hz": HzPolicy,
     "smart": SmartPolicy,

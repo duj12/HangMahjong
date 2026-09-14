@@ -95,6 +95,8 @@
 | smart3nb | `SmartV3NoBaotouChase` | 同 v3 | 同 v3，但**关"有爆必爆"追爆头**（消融对照臂） |
 | smart4 | `SmartV4Policy`(v4) | **v4 = v3 池 + mortal 顾问重排**（见下） | P3b 同上（=smart3） |
 | smart4p | `SmartV4PolicyNet` | 同 v4，但咨询 policy/mortal.pth（AWR policy 小网） | P3b 同上 |
+| smart5 | `SmartV5Policy`(efficiency=v5) | **v5 = v3 骨架 + 七对路线分叉**（见 §9） | **§1 七对保护 + §3 单骑转化 + §5 飘财副露**（见 §9） |
+| smart5n7/d7/tk/k1/df | `SmartV5No*` | smart5 逐条关 §1/§2/§3/§4/§5 的消融臂 | 同上 |
 | smartctl | `SmartPolicyControl` | v2 同 smart2 | **旧口径**（A/B 对照臂，隔离副露收益） |
 | tsumogiri | `TsumogiriPolicy` | 摸啥打啥、不胡（**占位/诊断臂**，决策 <1ms） | 无 |
 
@@ -227,6 +229,9 @@
   **豁免**：`claim_reform` 的「副露后切白仍任意即胡 = 财飘 ×2」是升级、保留；
   **明杠**（杠后立刻补摸，不占摸牌机会、补摸必胡还带杠上花）也不受限。
   **非听牌不受限**。`HZ_CLAIM_LIMITS=1` 恢复旧门控（消融对照臂）。
+  > **v5 在副露窗口的两处增补见 §9**：§1 七对保护（5 对/4 对+白 → 硬 `None`，排在最前）、
+  > §3 听牌单骑转化、§5 爆头听飘财副露例外。（§1/§3/§5 只在 `SmartV5Policy` 里生效，
+  > **v3 的 `value_claim`/`claim_reform` 一字未改**。）
 - **副露白富余飘**：碰/吃后若能"弃 1 张白仍 `win_any_draw`"→ 副露并**切白记飘**。
 - **副露后进爆头听**：碰/吃后若能"弃一张非白 → 立即 `win_any_draw`"→ 弃那张进爆头听；
   须 `has_draw_chance`（活墙 ≥4）才有意义。
@@ -280,7 +285,7 @@
 
 ## 7. 回归与跑法（conda env `hzbot`，`cd ai`）
 
-- 全量单测：`python -m unittest discover -s tests`（**267 项**）。
+- 全量单测：`python -m unittest discover -s tests`（**417 项**；v5 新增 `tests/test_v5.py` 43 项）。
   （后台跑 bench 时 `test_eval_wild.PerfSmokeTest` 会因 CPU 争抢计时假失败，先停 bench 再跑。）
 - 单局 A/B：`python -m hzbot.eval.bench --n 1000 --rounds 1 --seats smart3 smart2 smart2 smart1 --jobs 8`
 - **连庄整场 A/B**：`--rounds N`（**默认 8**）→ 此时 `--n` 是**场数**（每场 N 局）而非局数；
@@ -317,3 +322,188 @@
 > 参考库：`/Users/mac/Code/mahjong-refs/`（非 git 仓库，13 项）——MahjongRepository(已 vendored 向听)、
 > white0dew/majiang(进张/癞子思路)、esrrhs/majiang_algorithm(判胡/听牌)、CommitHu/Hangzhou-Mahjong-AI
 > (RL 脚手架；其 fan 模型无 爆头/杠上花/财飘，判胡/副露口径与平台不同)、mortal_models/Akagi(立直模型)。
+
+## 9. v5（smart5）——在 v3 基础上叠的 5 条策略（用户口径 2026-09-14）
+
+> **本节的 5 条策略只在 `SmartV5Policy` 里生效。v3（`SmartV3Policy`）行为逐字节未变**——
+> 全量单测 417 绿、40 例人工靶 v5 与 v3 **0 分歧**，`tests/test_v5.py::V5FallbackTest`
+> 钉住「关掉 v5 全部开关 ≡ v3」。每条策略各有一个类级 env 逃生门（见 §9.6）。
+
+口径里反复出现的两个量，定义同 §4B：
+**「活墙」= `wall_remaining − tail`**（tail = 牌底 20 张死牌）；
+**「总有效牌墙」= 64**（= 136 − 4×13 发牌 − 20 牌底，见 `ev.TOTAL_LIVE_WALL`）。
+**活墙 ≥ 32 ⟺ 「牌局进行到一半之前」**。
+
+### 9.1 七对保护（副露侧，`seven.seven_lock`）
+
+门清且 **`pair_units >= 5`** 或 **`pair_units >= 4 且手有白** → **碰/吃/明杠一律不做**。
+（`pair_units` 按对子单位计：4 张同牌 = 2 对，**刻子 3 张 = 1 对**。）
+
+与旧的 `seven_committed`（`HZ_SEVEN_GUARD=1`）的两点差别：
+
+1. **取消**两条扩展规则——「4 对 + 无成型面子 + 无白」「3 对 + 白 + 无好型」。这两态要么
+   本就不是七对最优，要么该走普通胡。
+2. **取消**「有自然刻子且无白可以碰」的例外。**有刻子时要追豪华七对（龙七对）**——
+   刻子是豪七的本钱，碰掉当面子就把 ×4 的路线杀死了。
+
+实现落点：`SmartV5Policy.decide_claim` **最前面的硬 `return None`**。
+⚠️ 不能只靠父类的 `base_guard_ok` 机制——那条路在 `base_guard_ok=False` 时会落到
+`value_claim`，而 `HZ_SEVEN_GUARD` 默认关时它内部那道闸门（claim.py L348）也是关的 → 碰/吃照样放行。
+
+**可观测性**：v5 §1 在副露层确实改变行为（实测采样：`2b2b7b7b1t1t4t6t6t6t9t中中` 打 `2b`、
+`3w3w4b1t1t2t6t6t8t西西西白` 打 `3w` —— v3 默认都碰，v5 都过）。
+
+### 9.2 七对弃牌：存量优先 + 保刻子（`seven.pick_discard_seven_v5`）
+
+走七对路线时（门清 + `seven_lock`），弃牌从 `_pick_discard_v3` 分叉出来，候选 =
+**非白单张**（`count==1`，绝不拆对子），排序键：
+
+```
+(存量升序, 弃张优先级升序)     存量 = 4 − 可见(别人打出+副露翻出) − 自持
+```
+
+- **先弃存量最少的**（最难配成对的那张）。存量 = 0（绝张）最先切。
+- 存量相同再比档 —— 分档恰好 = `blocks.cut_priority` **升序**：
+  **5 → 4/6 → 3/7 → 2/8 → 1/9 → 字牌**。（该函数值即「离中间 5 多远」，无需另拍表。）
+- 完全同级同存量 → **随机切一张**。
+- 退化为 None（无单张可切，如 14 张全是对/刻/杠）→ **回退 `_pick_discard_v3`**
+  （强行按七对规则会拆对子自损向听）。
+
+**刻子默认保留**（等豪七）。唯一例外 `seven._dead_trip_exception`：
+
+> 14 张手 = `5 对 + 1 刻子 + 1 孤张` 的七对听牌，**唯一**听「该刻子第 4 张」。
+> 这张已被人打出（`own==3 且 pub>=1` → 绝张）**且手无白** → **死听**，此时切出刻子一张，
+> 手变 `6 对 + 1 孤张`，改单骑听那张存量更广的孤张。否则保留刻子。
+
+⚠️ 该例外依赖 `pub` 是「已亮出 34 计数且**含本轮别人打出的那张**」（sim 在 `_discard` 里 +1 后
+才建 ctx、net 直接传 `_pub`）。改了 `_pub` 的更新时机这个例外会**静默失效**，
+`tests/test_v5.py` 用显式 `pub` 钉住。
+
+**实测对照**（刻子 + 5 对 + 摸到 5t，`5w5w5w1w1w3w3w7w7w9w9w2t2t5t`）：
+
+| `pub[5w]` | v3 | v5 |
+|---|---|---|
+| 0（第 4 张还活） | 弃 **5w**（拆刻子） | 弃 **5t**（留刻子等豪七） |
+| ≥1（已被打出） | 弃 5w | 弃 **5w**（刻子例外） |
+
+### 9.3 听牌单骑转化（`claim.reform_to_tanki`）
+
+**活墙 ≥ 32**（牌局一半前）时，**听牌态**允许：
+
+- **碰掉雀头** → 拆一搭 → **转单骑**；
+- **吃**成面子 → 转单骑。
+
+**不要求**转化后仍是爆头、**不要求**听口变宽 —— 即刻意**绕过** `_accept_open` 的
+`w_new >= w_old` 与 `strict_retune`。被碰的雀头**即使绝张也碰**。
+**双碰听**（两个对子）出现哪个都碰 —— 由「枚举每个可碰/可吃张」自然覆盖，
+**不需要**专门写 `if 双碰` 分支：`234w567w789b 11t 22t` 打 `1t` → 碰后剩 `…22t`，弃 `2t` → 单骑 `2t`。
+
+门控（缺一不可）：非抓打圈 / `len(melds) < 4` / **已听**（`shanten().best == 0`）/
+**非爆头听**（`already_baotou` 为假——爆头听不吃就立刻轮到自己摸且必胡，飘的例外见 §9.5）/
+活墙 ≥ `TANKI_LIVE_MIN`(32) / 候选弃张的听张存量 > 0。
+
+实现要点：
+
+- 目标收紧为「**听口恰一种真牌**」（`_single_wait`）。⚠️ **必须把白板滤掉再数**：白是百搭，
+  任何单骑手都同时「听白」，不滤的话「恰一种」永不成立、整条路恒不触发。
+- 副露后该切哪张由 `_best_tanki` 选**听张存量最广**者（平手取 `cut_priority` 大者 = 更该切的），
+  经 `SmartV3Policy._forced_discard` 强制打出（机制现成，sim/net 共用同一 policy 实例）。
+- ⚠️ v5 自建的 chi 返回**要补 `enable_chi` 检查**，否则 `HZ_NO_CHI=1` 在 v5 下失效。
+
+**实测对照**（`value_claim`/`claim_reform` 在这几手**一律返回 None**，v5 才做）：
+
+| 局面 | v3 | v5 |
+|---|---|---|
+| `55b+77b` 打 `5b`（双碰听） | None | 碰 5b → 弃 7b |
+| `55b+77b` 打 `7b`（双碰听） | None | 碰 7b → 弃 5b |
+| 雀头 `55b` + 边搭 `89b` 打 `5b` | None | 碰 5b → 弃 9b（单骑 9b） |
+| 雀头 `55b` + 两面 `67b` 上家打 `8b` | None | 吃 6b7b → 弃 5b |
+| M=2 面子+雀头+搭子 打雀头 | None | 碰 → 转单骑 |
+
+### 9.4 k1 的「白数 × 墙深 × 庄闲」门（`ev.k1_allowed`）
+
+k1 = 「弃一张 → **再摸一把**收紧到爆头听」（`ev.chase_baotou` 的 `best_k==1` 分支，
+内部 `_one_draw_to_any`）。**v3 默认关**（`HZ_K1=1` 且非庄才开，2026-09-12 口径）；
+**v5 默认开**，门槛按白数与庄闲分档：
+
+| 手牌白数 | 活墙门 | 庄家 | 闲家 |
+|---|---|---|---|
+| ≥ 3 | ≥ 32（牌局一半前） | 做 | 做 |
+| 1 ~ 2 | ≥ 43（牌局 1/3 前，64×2/3 上取整） | **不做** | 做 |
+| 0 | — | 不做 | 不做 |
+
+白越多越接近爆头、值得越早投机；庄家「庄胡 ×8 求稳」，只在白 ≥3 时才做。
+
+实现要点：
+
+- 分档表是**纯函数** `ev.k1_allowed(n_white, live_wall, is_dealer)`；`chase_baotou` **不认识策略口径**，
+  只收 `allow_k1` 布尔 + `k1_min_white`（白数下限）。
+- `k1_min_white` **默认 2** → v3 与全部既有测试逐字节不变；v5 传 1（把 `n_white >= 2` 放宽到 `>= 1`）。
+- **与 §1/§2 的冲突拦截**：k1 的动作就是「拆搭再摸一把」，与「保留刻子等豪七」直接打架。
+  `chase_baotou` 内部只排除了**七对形**（`is_chiitoi_ids`），拦不住「七对承诺态却以普通胡形判胡」
+  的手 → `SmartV5Policy._k1_decision` 里补一道 `seven_lock → False`（这类手**直接胡**，不投机）。
+- k0（弃一张**立即**任意即胡）与财飘不受本节影响，仍按 §4B 恒追。
+
+### 9.5 爆头听时的「飘财副露」例外（`claim.drift_claim`）
+
+`already_baotou` 的默认口径是**一律不吃不碰**（不吃就立刻轮到自己摸且必胡，副露 = 把必胡换成延后），
+原本只有**明杠**一个例外。v5 加第二个：
+
+> **已在爆头听 + 副露后弃 1 张白仍 `win_any_draw`（= 财飘 ×2 的升级）+ 还有摸牌机会
+> （`has_draw_chance`，活墙 ≥4）→ 允许吃/碰，并强制切白记飘。**
+
+`claim_reform` 里其实**已有**这个分支（「白富余飘优先」），但有两个缺口，v5 用 `drift_claim` 补齐：
+
+1. **不要求** `ctx.tile ∈ 听口`；
+2. **遍历全部吃法/碰法，命中才返回**。
+
+⚠️ **v3 的 `claim_reform` 有一个循环内早退的 bug**：`if already: return None, None`
+（claim.py L657）写在了 `for (c1,c2) in chi_consumes(...)` 的**循环体内** —— 首个吃法不满足
+飘条件就整体 `return`，后面的吃法**不再试**。实测 M=2 的吃分支漏 **3/73** 例，反例：
+
+```
+conc = 1b2b3b5b6b白白（M=2，已是爆头听），别家打 4b
+  chi_consumes → (2b,3b) / (3b,5b) / (5b,6b)   只有 (5b,6b) 能飘
+  v3 claim_reform  → (None, None)    ← 在第一种 (2b,3b) 就 return 了
+  v5 drift_claim   → ({chi 4b, consumes 5b6b}, "白")   ✓
+```
+
+**本轮的取舍**：v5 用新函数绕开，**v3 一字未改**（它现在跑在真服上，回填会改变线上行为，
+需单独对拍）。是否回填 v3 见 PROGRESS 的「未决」。
+
+### 9.6 env 逃生门（**全部类级读**）
+
+⚠️ 必须类级读：每桌重建走 `type(policy)()`（`main_free._fresh`），实例级设置会在重建后丢
+（见 §6 与 `SmartPolicy.enable_chi` 的注释）。`tests/test_v5.py` 有专门的用例钉这条。
+
+| 策略 | env | 默认 | 关掉后 |
+|---|---|---|---|
+| §1 七对保护 | `HZ_V5_SEVEN=0` | 开 | 退回 v3（`HZ_SEVEN_GUARD` 语义） |
+| §2 七对存量弃牌 | `HZ_V5_SEVEN_DISCARD=0` | 开 | 七对路线也走 `_pick_discard_v3` |
+| §3 听牌单骑转化 | `HZ_V5_TANKI=0` | 开 | 不做转化 |
+| §4 k1 | `HZ_V5_K1=0`（`HZ_K1=0` 亦全局关） | 开 | 退回「非爆头自摸直接胡」 |
+| §5 飘财副露 | `HZ_V5_DRIFT=0` | 开 | 退回「爆头听只豁免明杠」 |
+| §4 门槛调参 | `HZ_V5_K1_LIVE_HALF` / `HZ_V5_K1_LIVE_THIRD` | 32 / 43 | — |
+| §2 平手随机种子 | `HZ_V5_SEED` | 0 | — |
+
+**§2 的随机刻意不用全局 `random`**：bench 用 `random.seed(seed)` 固定全局流，策略若消耗它，
+同 seed 下 `random` 座位的出牌会全变、A/B 结果无法与旧跑对比。改用「`HZ_V5_SEED` ⊕
+手牌/可见张指纹」的确定性 `random.Random`，同一手牌永远给同一结果（可重放/可对拍）。
+
+### 9.7 端到端对拍与风险
+
+```bash
+python -m hzbot.eval.bench --n 800 --rounds 8 --seats smart5 smart3 smart3 smart3 --jobs 8
+python -m hzbot.eval.bench --n 400 --rounds 8 --seats smart5 smart5n7 smart5d7 smart5tk --jobs 8
+python -m hzbot.eval.bench --n 400 --rounds 8 --seats smart5 smart5k1 smart5df smart3 --jobs 8
+```
+
+已知风险（按严重度）：
+
+- **(a) §3 是最激进的一条**。「听牌 + 活墙 ≥32」在牌局前半段很常见，且 v5 刻意不做「听口变宽」
+  要求。已收紧到「听口恰一种真牌」+ 新听口存量 > 0 + 爆头听/抓打圈/未听一律不做。
+  若对拍显示 §3 净亏，用 `HZ_V5_TANKI=0`（或 `smart5tk` 臂）关掉即可，不必回滚代码。
+- **(b) §4 与 §1/§2 的口径冲突**已由 `_k1_decision` 里的 `seven_lock` 拦截处理（见 §9.4）。
+- **(c) net 的 `_infer_wall_tail` 会让活墙在局中跳变 20**：新门槛 32/43 比旧的 `min_wall_after_tail=4`
+  敏感得多，局初若判不出「含死牌」则 `tail=0`，后续 `raw > 64` 才切 `tail=20`
+  → **同局内活墙突然 −20**，k1 门可能从开到关。不是 bug（既有闸门同样受影响），但对拍要留意。

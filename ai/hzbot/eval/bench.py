@@ -23,7 +23,9 @@ from hzbot.strategy.hz import HzPolicy
 from hzbot.strategy.mc import MCPolicy
 from hzbot.strategy.smart import (SmartPolicy, SmartPolicyControl, SmartV3NoShape,
                                   SmartV3Policy, SmartV3NoBaotouChase, SmartV4Policy,
-                                  SmartV4PolicyNet)
+                                  SmartV4PolicyNet, SmartV5NoDrift, SmartV5NoK1,
+                                  SmartV5NoSevenDiscard, SmartV5NoSevenLock,
+                                  SmartV5NoTanki, SmartV5Policy)
 
 REGISTRY = {
     # 统一命名：smart1(原 hz)/smart2(原 smart)/smart3/smart4(+mortal)；旧名 hz/smart 为别名
@@ -37,6 +39,12 @@ REGISTRY = {
     "smartctl": SmartPolicyControl,   # smart2 弃牌 + 旧口径 碰/明杠/杠（P3b A/B 对照）
     "smart4": SmartV4Policy,          # smart3 + v4 网作同向听池内弃牌顾问（离线/真服）
     "smart4p": SmartV4PolicyNet,      # smart3 + policy 小网顾问（离线对照）
+    "smart5": SmartV5Policy,          # v3 + 5 条 v5 策略（七对保护/存量弃牌/单骑转化/k1 分档/飘财副露）
+    "smart5n7": SmartV5NoSevenLock,   # smart5 关 §1 七对保护（消融对照）
+    "smart5d7": SmartV5NoSevenDiscard,  # smart5 关 §2 七对存量弃牌（消融对照）
+    "smart5tk": SmartV5NoTanki,       # smart5 关 §3 听牌单骑转化（消融对照）
+    "smart5k1": SmartV5NoK1,          # smart5 关 §4 k1 分档门（消融对照）
+    "smart5df": SmartV5NoDrift,       # smart5 关 §5 爆头听飘财副露（消融对照）
     "mc": MCPolicy,                   # P4 触发态蒙特卡罗（已听/将听+墙浅），慢、仅供消融
     "baseline": BaselinePolicy,
     "random": RandomPolicy,

@@ -7,6 +7,68 @@
 
 ## 当前交接（滚动覆盖，只留最新）
 
+### 截至 2026-09-14：v5（smart5）落地，单测 **417 绿**（v3 零回归）
+
+**做了什么**：在 v3 之上新增 `SmartV5Policy`（`efficiency="v5"`）+ 5 条策略 + 5 个消融臂。
+口径见 **STRATEGY §9**（权威源），这里只记进度与决策。
+
+| 策略 | 落点 | 关键文件 |
+|---|---|---|
+| §1 七对保护（副露侧） | `seven.seven_lock` + `decide_claim` 最前硬 `None` | `strategy/seven.py` |
+| §2 七对弃牌（存量优先 + 保刻子） | `seven.pick_discard_seven_v5` + `_pick_discard_v5` | `strategy/seven.py` / `smart.py` |
+| §3 听牌单骑转化 | `claim.reform_to_tanki` | `strategy/claim.py` |
+| §4 k1「白×墙深×庄闲」分档门 | `ev.k1_allowed` + `SmartV5Policy._k1_decision` | `strategy/ev.py` |
+| §5 爆头听飘财副露 | `claim.drift_claim` | `strategy/claim.py` |
+
+**关键决策 / 取舍**
+
+1. **v3 一行未改**。`SmartV5Policy` 是 `SmartV3Policy` 的子类，对父类只做三处**纯增量**增补：
+   派发表加 `"v5"`、`decide_hu` 的 k1 计算抽成 `_k1_decision` 钩子（v3 实现原样保留）、
+   `_discard_kwargs` 注入钩子（v2/v3/v4 返回 `{}` 零影响）。
+   验收：全量 417 绿；**40 例人工靶 v5 与 v3 0 分歧**（七对分叉只在真七对态触发）；
+   `tests/test_v5.py::V5FallbackTest` 钉住「关掉 v5 全部开关 ≡ v3（逐字节）」。
+2. **`test_badcases.py::DealerNoK1ChaseTest` 一字未改**——它构造 `SmartV3Policy()`，钉的是 v3。
+   v5 的 k1 另起用例。这符合"v3 是已上真服的基线，不该被顺手改口径"。
+3. **`ev.chase_baotou` 只做最小参数化**：加 `k1_min_white`，**默认 2** → v3 与全部既有测试逐字节不变；
+   v5 传 1。分档判定抽成纯函数 `ev.k1_allowed`，`chase_baotou` 不认识策略口径。
+4. **§2 的平手随机刻意不用全局 `random`**。bench 用 `random.seed(seed)` 固定全局流，
+   策略消耗它会让同 seed 下 `random` 座位的出牌全变、A/B 无法与旧跑对比。
+   改用「`HZ_V5_SEED` ⊕ 手牌/可见张指纹」的确定性 `random.Random`（同手牌永远同结果，可重放）。
+   已有专门用例 `test_no_global_random_consumed` 钉住。
+5. **§4 与 §1/§2 的口径冲突**：k1 的动作是"拆搭再摸一把"，与"保留刻子等豪七"打架。
+   `chase_baotou` 只排除七对**形**，拦不住"七对承诺态却以普通胡形判胡"的手 →
+   `_k1_decision` 里补 `seven_lock → False`（这类手**直接胡**，不投机）。
+
+### 本轮挖出的 **v3 bug（未修，待决）**
+
+`strategy/claim.py` 的 `claim_reform` 里，`if already: return None, None` 写在
+`for (c1,c2) in chi_consumes(...)` 的**循环体内** —— 首个吃法不满足「副露后切白仍任意即胡」
+就整体 `return`，后面的吃法**不再试**。这是"爆头听飘财副露"这条已定口径的执行漏网
+（文档 §4D ④ 明写"副露后切白仍任意即胡 = 财飘 ×2 是升级、保留"）。
+
+实测（采样 M=1..4，穷举 + 随机）：**M=2 的吃分支漏 3/73 例**，反例：
+`conc=1b2b3b5b6b白白`（已是爆头听）别家打 `4b` → 三种吃法里只有 `(5b,6b)` 能飘，
+但循环在第一种 `(2b,3b)` 就 return 了。
+
+**取舍**：v5 用新函数 `drift_claim`（不早退）绕开，**v3 不修**——它现在跑在真服 smart3 上，
+回填会改变线上行为，需单独对拍。**回填只需一行移动**，附 `tests/test_v5.py::V5DriftClaimTest`
+同款用例即可单独验证。**待用户决定。**
+
+### 端到端对拍（2026-09-14，60 场×8 局，jobs=8）
+
+| 策略 | 总分 | 均分/场 | 胡率 | 爆头占比 | 均番 |
+|---|---|---|---|---|---|
+| smart5 | -613 | -10.22 | 19.6% | 24.5% | 1.44 |
+| smart3 | +613 | +10.22 | 26.6% | 24.3% | 1.36 |
+
+⚠️ **n 太小（CI −18.0 ~ −2.4），且 smart5 胡率明显偏低而均番只微涨** —— 这个交换比看着不划算。
+已启动消融臂定位（`smart5tk` / `smart5k1` / `smart3`），结论见下一节。**上线前必须先把 §3 与 §4
+的净收益用足够样本量跑清楚**（`--n 800+`，且按 **STRATEGY §9.7** 的三条命令分别隔离）。
+
+---
+
+### 历史交接（2026-09-13）
+
 **截至 2026-09-13，单测 343 绿。分支 `ai/smart3-shape-tiebreak`（未 push、未合 main）。**
 
 ### 现在的主推与状态

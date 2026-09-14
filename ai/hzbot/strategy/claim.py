@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from hzbot.engine import blocks
 from hzbot.engine.eval_hand import shanten, tenpai_waits, win_any_draw
 from hzbot.engine.tiles import BAI, counts, ids2codes, parse, suit_of
 from hzbot.strategy.seven import seven_committed, seven_guard_on
@@ -702,3 +703,152 @@ def _newness_after(rem_ids, candidates):
         if best_sc is None or w < best_sc:
             best_sc, best_d = w, d
     return best_d
+
+
+# ---- v5 §3/§5：听牌单骑转化 + 爆头听的飘财副露例外（2026-09-14）----
+
+# 「牌局进行到一半」= 活墙仍有**总有效牌墙**（136 − 4×13 发牌 − 20 张牌底死牌 = 64）的一半。
+TANKI_LIVE_MIN = 32
+
+
+def _single_wait(after, melds2) -> int | None:
+    """副露 + 弃一张后的 13-3(M+1) 手若**听口恰一种真牌** → 返回该听张 id（单骑/单张听）。
+
+    ⚠️ 必须**把白板滤掉**再数：白是百搭，任何单骑手都同时「听白」（摸白必成胡），
+    不滤的话 ``len(waits)==1`` 永不成立、整条路恒不触发。
+
+    「恰一种」而不是「仍听」是刻意的：不这么收窄，听牌态副露会在早盘把两面听拆成单骑
+    （见 v5 风险 (a)）。
+    """
+    if len(after) != 13 - 3 * len(melds2):
+        return None
+    if shanten(after, melds2).best != 0:
+        return None
+    w = [t for t in tenpai_waits(after, melds2) if t != BAI]
+    return w[0] if len(w) == 1 else None
+
+
+def reform_to_tanki(ctx, live_min: int = TANKI_LIVE_MIN):
+    """v5 §3 听牌单骑转化（用户 2026-09-14 口径）。
+
+    非七对、听牌态、**活墙 >= ``live_min``（= 总有效牌墙 64 的一半）** 时，允许
+    「**碰掉雀头** → 拆一搭 → 转单骑」，也允许「**吃**成面子 → 转单骑」。
+
+    **不要求**转化后仍是爆头、**不要求**听口变宽 —— 即刻意绕过 ``_accept_open`` 的
+    ``w_new >= w_old`` 与 ``strict_retune``。被碰的雀头即使**绝张也碰**；
+    **双碰听**（两个对子）出现哪个都碰 —— 由「枚举每个可碰/可吃张」自然覆盖，
+    不需要专门写 ``if 双碰`` 分支。
+
+    返回 ``(act, discard_code)`` 或 ``(None, None)``；``discard_code`` 由调用方经
+    ``SmartV3Policy._forced_discard`` 强制打出。
+    """
+    if ctx.catch_play or len(ctx.melds) >= 4:
+        return None, None
+    if ctx.wall_remaining - ctx.tail < live_min:
+        return None, None                  # 只在牌局前半段做这个转化
+    ids = _ids(ctx.conc)
+    melds = list(ctx.melds)
+    if ctx.tile == BAI or shanten(ids, melds).best != 0:
+        return None, None                  # 财神不可副露；只在听牌态
+    if already_baotou(ids, melds):
+        return None, None                  # 爆头听不拆（那是必胡，见 drift_claim 的飘例外）
+    tcode = _code(ctx.tile)
+    visible = list(ctx.visible)
+
+    def _best_tanki(rem, meld):
+        """rem = 副露后 11-3M 手 → 「弃一张成单张听」里听张存量最广的弃张 id（无 → None）。"""
+        melds2 = melds + [meld]
+        best = None
+        for d in sorted(set(rem)):
+            if d == BAI:
+                continue
+            a = list(rem)
+            a.remove(d)
+            w = _single_wait(a, melds2)
+            if w is None:
+                continue
+            ac = counts(a)
+            stock = 4 - visible[w] - ac[w]
+            if stock <= 0:
+                continue                   # 换个死听，不划算
+            key = (stock, blocks.cut_priority(d))
+            if best is None or key > best[0]:
+                best = (key, d)
+        return best[1] if best else None
+
+    # ---- 碰掉雀头 ----
+    if ids.count(ctx.tile) >= 2:
+        rem = list(ids)
+        for _ in range(2):
+            rem.remove(ctx.tile)
+        d = _best_tanki(rem, {"kind": "peng", "tiles": [tcode] * 3})
+        if d is not None:
+            return {"action": "peng", "tile": tcode}, _code(d)
+    # ---- 吃成面子 ----
+    if ctx.up_player and ctx.chi_count < 2:
+        for (c1, c2) in chi_consumes(tcode, ctx.conc):
+            rem = list(ids)
+            for cc in (c1, c2):
+                rem.remove(parse([cc])[0])
+            d = _best_tanki(rem, {"kind": "chi", "tiles": sorted([tcode, c1, c2])})
+            if d is not None:
+                return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]},
+                        _code(d))
+    return None, None
+
+
+def drift_claim(ctx):
+    """v5 §5 爆头听时的「飘财副露」例外（用户 2026-09-14 口径）。
+
+    ``already_baotou`` 的默认口径是**一律不吃不碰**（不吃就立刻轮到自己摸且必胡，
+    副露等于把必胡换成延后）。本函数给它开第二个例外（第一个是明杠）：
+
+    **已在爆头听 + 副露后弃 1 张白仍 ``win_any_draw``（= 财飘 ×2 的升级）
+    + 还有摸牌机会（``has_draw_chance``，活墙 >=4）→ 允许吃/碰**。
+
+    与 ``claim_reform`` 的「白富余飘」分支是同一判据，但**有两处不同**：
+
+    1. 不要求 ``ctx.tile ∈ 听口``；
+    2. **遍历全部吃法/碰法，命中才返回** —— ``claim_reform`` 把
+       ``if already: return None, None`` 写在了 chi 的 ``for`` **循环体内**，
+       首个吃法不满足就整体早退（实测 M=2 漏 3/73 例，例如
+       ``1b2b3b5b6b白白`` 打 ``4b`` 时只有吃 ``5b6b`` 能飘，却先被吃 ``2b3b`` 早退掉）。
+
+    返回 ``(act, "白")`` 或 ``(None, None)``。
+    """
+    if ctx.catch_play or len(ctx.melds) >= 4:
+        return None, None
+    if not has_draw_chance(ctx):
+        return None, None                  # 副露后摸不到牌 → 飘也是白搭
+    ids = _ids(ctx.conc)
+    if ctx.tile == BAI or BAI not in ids:
+        return None, None
+    melds = list(ctx.melds)
+    if not already_baotou(ids, melds):
+        return None, None                  # 只在**已在爆头听**时生效
+    tcode = _code(ctx.tile)
+
+    def _drift(rem, meld):
+        """副露后手 rem 弃 1 白仍「摸任意即胡」→ True。"""
+        if rem.count(BAI) < 1:
+            return False
+        wa = list(rem)
+        wa.remove(BAI)
+        return win_any_draw(wa, melds + [meld])
+
+    # ---- 碰 ----
+    if ids.count(ctx.tile) >= 2:
+        rem = list(ids)
+        for _ in range(2):
+            rem.remove(ctx.tile)
+        if _drift(rem, {"kind": "peng", "tiles": [tcode] * 3}):
+            return {"action": "peng", "tile": tcode}, "白"
+    # ---- 吃：遍历每一种吃法，**不早退** ----
+    if ctx.up_player and ctx.chi_count < 2:
+        for (c1, c2) in chi_consumes(tcode, ctx.conc):
+            rem = list(ids)
+            for cc in (c1, c2):
+                rem.remove(parse([cc])[0])
+            if _drift(rem, {"kind": "chi", "tiles": sorted([tcode, c1, c2])}):
+                return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]}, "白")
+    return None, None

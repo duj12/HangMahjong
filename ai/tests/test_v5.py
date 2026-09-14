@@ -1,0 +1,501 @@
+"""v5（smart5）策略层单测 —— 在 v3 之上叠的 5 条策略，每条独立钉住。
+
+口径来源：用户 2026-09-14。完整说明见 docs/STRATEGY.md §9。
+
+- §1 七对保护（副露侧）：5 对 / 4 对+白 → 不副露，**取消**「有刻子且无白可碰」例外
+- §2 七对弃牌：存量优先（先弃存量最少的）+ 分档 + 保刻子（仅绝张刻子例外切刻子）
+- §3 听牌单骑转化：活墙 ≥32 时碰雀头/吃成面子 → 拆一搭转单骑
+- §4 k1 分档门：白≥3 活墙≥32（庄闲）；白 1~2 活墙≥43（仅闲家）
+- §5 爆头听飘财副露：爆头听 + 副露后切白仍任意即胡 + 有摸牌机会 → 吃/碰记飘
+
+**本文件只新增断言**——v3 的既有期望值（tests/test_badcases.py 的 `DealerNoK1ChaseTest`
+等）一律不动：它们钉的是 `SmartV3Policy`，而 v5 是它的子类、不改父类行为。
+「两条策略在同一手牌上给出不同结果」本身就是这里要钉住的事实。
+
+⚠️ 墙深必须显式给：`test_badcases.py` 用的 `_WALL=60/_TAIL=30` → **活墙 30**，低于 §3/§4a
+的门限 32；照抄会让闲家 k1 静默不触发、断言 `=="hu"` 假通过。
+"""
+from __future__ import annotations
+
+import os
+import random
+import unittest
+
+from hzbot.engine.tiles import BAI, ids2codes, parse
+from hzbot.strategy.base import HuCtx
+from hzbot.strategy.claim import ClaimCtx, claim_reform, drift_claim, reform_to_tanki
+from hzbot.strategy.ev import (K1_LIVE_HALF, K1_LIVE_THIRD, TOTAL_LIVE_WALL,
+                                chase_baotou, k1_allowed)
+from hzbot.strategy.seven import (pair_units, pick_discard_seven_v5,
+                                   seven_committed, seven_lock)
+from hzbot.strategy.smart import (SmartV3Policy, SmartV5Policy, SmartV5NoDrift,
+                                  SmartV5NoK1, SmartV5NoSevenDiscard,
+                                  SmartV5NoSevenLock, SmartV5NoTanki,
+                                  _pick_discard_v3, _pick_discard_v5)
+
+_Z = [0] * 34
+# 活墙 = 84 − 20 = 64（局初满墙）→ §3/§4a 的门限 32、§4b 的 43 都满足
+_WALL_FULL, _WALL_FULL_REM = 20, 84
+# 活墙 31（差 1 张够不着 §3 的门限）
+_WALL_31 = 20, 51
+
+
+def L(s):
+    """紧凑码串 -> id 列表（含字牌）。"""
+    import re
+
+    return parse(re.findall(r"[1-9][wbt]|东|南|西|北|中|发|白", s))
+
+
+def C(s):
+    """紧凑码串 -> 码串列表。"""
+    return ids2codes(L(s))
+
+
+def _claim(conc, tile, melds=(), visible=None, up=True, wall=84, tail=20,
+           catch=False, cc=0) -> ClaimCtx:
+    """`conc` 可传紧凑码串（``"5b5b7b7b"``）或码串列表。"""
+    codes = conc if isinstance(conc, (list, tuple)) else C(conc)
+    return ClaimCtx(conc=tuple(codes), melds=tuple(melds),
+                    tile=parse([tile])[0], visible=tuple(visible or _Z),
+                    wall_remaining=wall, tail=tail, catch_play=catch,
+                    up_player=up, chi_count=cc)
+
+
+def _m(*runs):
+    """按码串列表造副露。"""
+    return [{"kind": "chi", "tiles": list(r)} for r in runs]
+
+
+_M2 = _m(["1w", "2w", "3w"], ["4w", "5w", "6w"])
+_M3 = _m(["1w", "2w", "3w"], ["4w", "5w", "6w"], ["7w", "8w", "9w"])
+
+
+def _hu(hand, *, wall=84, tail=20, is_dealer=False, pending=False, drawn_white=False,
+        catch=False):
+    return HuCtx(conc14=tuple(L(hand)), melds=(), pending_baotou=pending,
+                 visible=tuple(_Z), wall_remaining=wall, tail=tail,
+                 is_dealer=is_dealer, drawn_white=drawn_white, catch_play=catch)
+
+
+class _Board:
+    """`decide(board)` 的最小桩：够 `SmartPolicy.decide` 走完 `_forced_discard` 分支。"""
+
+    def __init__(self, hand_codes, melds=()):
+        self.my_hand = list(hand_codes)
+        self.my_melds = list(melds)
+        self.catch_play = False
+        self.drawn_tile = None
+
+    def is_my_turn(self):
+        return True
+
+    def visible_counts(self):
+        return list(_Z)
+
+
+# ---------------------------------------------------------------- §1 七对保护
+
+class V5SevenLockTest(unittest.TestCase):
+    """§1：5 对 / 4 对+白 → 不副露；取消旧的「有刻子且无白可碰」例外。"""
+
+    def test_lock_truth_table(self):
+        cases = [
+            ("1w1w3w3w5w5w7w7w9w9w2t2t5t", True, "5 对"),
+            ("1w1w3w3w5w5w7w7w9w9w2t5t白", True, "5 对 + 白"),
+            ("5w5w5w1w1w3w3w7w7w9w9w2t2t", True, "刻子 + 5 对单位（追豪七）"),
+            ("1w1w4w4w7w7w1b1b3t5t7t9t2b", False, "4 对无白（旧口径 True）"),
+            ("1w1w4w4w7w7w1b4b7b2t5t9t白", False, "3 对+白无好型（旧口径 True）"),
+        ]
+        for hand, want, why in cases:
+            self.assertEqual(seven_lock(L(hand)), want, f"{why}: {hand}")
+
+    def test_lock_differs_from_committed_exactly_at_two_states(self):
+        """与 seven_committed 的真分歧点 = 旧的两条扩展规则（必须钉住）。"""
+        for hand in ("1w1w4w4w7w7w1b1b3t5t7t9t2b", "1w1w4w4w7w7w1b4b7b2t5t9t白"):
+            self.assertTrue(seven_committed(L(hand)), hand)
+            self.assertFalse(seven_lock(L(hand)), hand)
+
+    def test_lock_false_when_melded(self):
+        self.assertFalse(seven_lock(L("1w1w3w3w5w5w7w7w9w9w2t2t5t"), has_meld=True))
+
+    def test_v5_refuses_peng_where_v3_allows_it(self):
+        """v5 的 §1 闸门在副露层**真的有可观测差异**（实测采样搜出来的手牌）。
+
+        两态各一例：5 对、以及「4 对 + 1 白 + 刻子」（后者正是要留着追豪七的形）。
+        v3 默认（HZ_SEVEN_GUARD 未开）会碰，v5 一律过。
+        """
+        cases = [
+            ("2b2b7b7b1t1t4t6t6t6t9t中中", "2b", "5 对"),
+            ("3w3w4b1t1t2t6t6t8t西西西白", "3w", "4 对 + 1 白 + 刻子"),
+        ]
+        for hand, tile, why in cases:
+            self.assertTrue(seven_lock(L(hand)), why)
+            ctx = _claim(hand, tile)
+            self.assertEqual(SmartV5Policy().decide_claim(ctx), None, why)
+            self.assertIsNotNone(SmartV3Policy().decide_claim(ctx),
+                                 f"{why}: v3 默认应当碰")
+
+    def test_v5_refuses_chi_on_locked_hand(self):
+        """吃也一样拦（门清 5 对 + 孤张；上家打 6b 能凑 5b6b7b）。"""
+        hand = "5b5b7b7b1w1w3w3w9w9w2t2t4t"
+        self.assertTrue(seven_lock(L(hand)))
+        ctx = _claim(hand, "6b", up=True)
+        self.assertIsNone(SmartV5Policy().decide_claim(ctx))
+
+
+# ---------------------------------------------------------------- §2 七对弃牌
+
+class V5SevenDiscardTest(unittest.TestCase):
+    """§2：存量优先 → 分档（= cut_priority 升序）→ 平手随机；刻子默认保留。"""
+
+    # 刻子 5w + 5 对 + 刚摸到的 5t（14 张）
+    _TRIP = "5w5w5w1w1w3w3w7w7w9w9w2t2t5t"
+
+    def _cut(self, hand, pub):
+        return ids2codes([pick_discard_seven_v5(L(hand), pub)])[0]
+
+    def test_keeps_triplet_by_default(self):
+        """刻子第 4 张还活 → 保留刻子（等豪七），弃孤张 5t。v3 则拆刻子弃 5w。"""
+        ids = L(self._TRIP)
+        self.assertEqual(self._cut(self._TRIP, list(_Z)), "5t")
+        self.assertEqual(ids2codes([_pick_discard_v3(ids, [], list(_Z))])[0], "5w")
+        self.assertEqual(ids2codes([_pick_discard_v5(ids, [], list(_Z),
+                                                     v5=SmartV5Policy())])[0], "5t")
+
+    def test_triplet_exception_when_dead(self):
+        """刻子第 4 张已被打出（pub≥1）+ 无白 + 已七对听牌 → 切刻子改单骑。"""
+        pub = list(_Z)
+        pub[parse(["5w"])[0]] = 1
+        self.assertEqual(self._cut(self._TRIP, pub), "5w")
+        pub[parse(["5w"])[0]] = 3          # 可见再多也一样切
+        self.assertEqual(self._cut(self._TRIP, pub), "5w")
+
+    def test_triplet_kept_when_white_in_hand(self):
+        """有白 → 不做刻子交换（白能补对）。"""
+        hand = "5w5w5w1w1w3w3w7w7w9w9w2t白5t"   # 13 张的七对听 + 白？用宽松断言
+        ids = L(hand)
+        pub = list(_Z)
+        pub[parse(["5w"])[0]] = 1
+        got = pick_discard_seven_v5(ids, pub)
+        self.assertNotEqual(ids2codes([got])[0], "5w")
+
+    def test_stock_first(self):
+        """存量优先：4t 绝张（存量 0）→ 先切它，哪怕 北 是字牌。"""
+        hand = "1w1w3w3w5w5w7w7w9w9w2t2t4t北"      # 6 对 + 4t + 北
+        self.assertEqual(pair_units(L(hand)), 6)
+        pub = list(_Z)
+        pub[parse(["4t"])[0]] = 3                  # 4t 只剩 0 张
+        self.assertEqual(self._cut(hand, pub), "4t")
+
+    def test_tier_break_when_stock_ties(self):
+        """存量相同 → 比档：5t（切优先级 0）先于 北（字牌 5）。"""
+        hand = "1w1w3w3w5w5w7w7w9w9w2t2t5t北"
+        self.assertEqual(self._cut(hand, list(_Z)), "5t")
+
+    def test_tie_is_reproducible_and_random(self):
+        """同档同存量 → 随机；同种子同结果、且落在候选集内。"""
+        hand = "1w1w3w3w7w7w9w9w2t2t4t4t5w5t"      # 6 对 + 单张 5w / 5t（同档同存量）
+        ids = L(hand)
+        a = pick_discard_seven_v5(ids, list(_Z), rng=random.Random(0))
+        b = pick_discard_seven_v5(ids, list(_Z), rng=random.Random(0))
+        self.assertEqual(a, b, "同种子必须同结果")
+        self.assertIn(ids2codes([a])[0], ("5w", "5t"))
+
+    def test_none_on_degenerate_hand(self):
+        """无孤张可切 → None（调用方回退 v3，绝不拆对）。"""
+        self.assertIsNone(pick_discard_seven_v5(L("1w1w1w2w2w2w3w3w3w4w4w4w"), list(_Z)))
+
+    def test_falls_back_to_v3_when_seven_discard_off(self):
+        ids = L(self._TRIP)
+        p = SmartV5Policy()
+        p.seven_discard_enabled = False
+        self.assertEqual(ids2codes([_pick_discard_v5(ids, [], list(_Z), v5=p)])[0],
+                         ids2codes([_pick_discard_v3(ids, [], list(_Z))])[0])
+
+
+# ---------------------------------------------------------------- §3 单骑转化
+
+class V5TankiReformTest(unittest.TestCase):
+    """§3：活墙 ≥32 的听牌态，碰雀头 / 吃成面子 → 拆一搭转单骑。"""
+
+    def test_peng_head_pair_double_pong(self):
+        """双碰听：出现哪个都碰，碰后拆另一对成单骑。"""
+        hand = "5b5b7b7b"
+        r5 = reform_to_tanki(_claim(hand, "5b", _M3))
+        self.assertEqual(r5[0], {"action": "peng", "tile": "5b"})
+        self.assertEqual(ids2codes([parse([r5[1]])[0]]), ["7b"])
+
+        r7 = reform_to_tanki(_claim(hand, "7b", _M3))
+        self.assertEqual(r7[0], {"action": "peng", "tile": "7b"})
+        self.assertEqual(ids2codes([parse([r7[1]])[0]]), ["5b"])
+
+    def test_peng_head_pair_plus_taatsu(self):
+        """雀头 55b + 边搭 89b（听 7b）→ 碰 5b 后单骑 9b。"""
+        act, d = reform_to_tanki(_claim("5b5b8b9b", "5b", _M3))
+        self.assertEqual(act, {"action": "peng", "tile": "5b"})
+        self.assertIn(ids2codes([parse([d])[0]])[0], ("8b", "9b"))
+
+    def test_v3_refuses_where_v5_accepts(self):
+        """同一手 v3 的 claim_reform 返回 None（听口变窄被 _accept_open 拦掉）。"""
+        ctx = _claim("5b5b7b7b", "5b", _M3)
+        self.assertEqual(claim_reform(ctx), (None, None))
+        self.assertIsNotNone(reform_to_tanki(ctx)[0])
+
+    def test_chi_to_tanki(self):
+        """上家打 8b，用 6b7b 吃成面子 → 弃 5b 单骑。"""
+        act, d = reform_to_tanki(_claim("5b5b6b7b", "8b", _M3))
+        self.assertEqual(act["action"], "chi")
+        self.assertEqual(act["consumes"], ["6b", "7b"])
+        self.assertEqual(ids2codes([parse([d])[0]]), ["5b"])
+
+    def test_m2_head_pair_plus_taatsu(self):
+        """M=2：面子 + 雀头 + 搭子 → 碰雀头转单骑。"""
+        act, d = reform_to_tanki(_claim("1b2b3b5b5b6b7b", "5b", _M2))
+        self.assertEqual(act, {"action": "peng", "tile": "5b"})
+        self.assertIsNotNone(d)
+
+    def test_refuses_when_wall_too_shallow(self):
+        """活墙 31 < 门限 32 → 不做。"""
+        self.assertEqual(reform_to_tanki(_claim("5b5b7b7b", "5b", _M3,
+                                                wall=_WALL_31[1], tail=_WALL_31[0])),
+                         (None, None))
+
+    def test_refuses_when_already_baotou(self):
+        """已在爆头听 → 不拆（飘的例外由 drift_claim 负责）。"""
+        self.assertEqual(reform_to_tanki(_claim("5b5b白白", "5b", _M3)), (None, None))
+
+    def test_refuses_in_catch_play(self):
+        self.assertEqual(reform_to_tanki(_claim("5b5b7b7b", "5b", _M3, catch=True)),
+                         (None, None))
+
+    def test_refuses_when_not_tenpai(self):
+        """雀头 + 两张真孤张（1 向听）→ 不做转化（§3 只在听牌态）。"""
+        self.assertEqual(reform_to_tanki(_claim("5b5b1t4t", "5b", _M3)), (None, None))
+
+    def test_end_to_end_forced_discard(self):
+        """decide_claim 后，decide(board) 必须打出算好的那张（否则「算 A 弃 B」= 拆听）。"""
+        p = SmartV5Policy()
+        act = p.decide_claim(_claim("5b5b7b7b", "5b", _M3))
+        self.assertEqual(act["action"], "peng")
+        d = p._forced_discard
+        self.assertIsNotNone(d)
+        got = p.decide(_Board(C("5b5b7b7b"), melds=_M3))
+        self.assertEqual(got, {"action": "discard", "tile": d})
+        self.assertIsNone(p._forced_discard)
+
+
+# ---------------------------------------------------------------- §4 k1 分档门
+
+class V5K1GateTest(unittest.TestCase):
+    """§4：k1 的「白数 × 墙深 × 庄闲」门。"""
+
+    def test_total_live_wall_constants(self):
+        self.assertEqual(TOTAL_LIVE_WALL, 64)
+        self.assertEqual(K1_LIVE_HALF, 32)
+        self.assertEqual(K1_LIVE_THIRD, 43)
+
+    def test_k1_allowed_table(self):
+        cases = [
+            # (白, 活墙, 庄, 期望)
+            (3, 32, False, True), (3, 31, False, False),
+            (3, 32, True, True), (3, 31, True, False),
+            (4, 32, True, True),
+            (2, 43, False, True), (2, 42, False, False),
+            (1, 43, False, True), (1, 43, True, False),
+            (2, 43, True, False), (2, 64, True, False),
+            (0, 64, False, False), (0, 64, True, False),
+        ]
+        for nw, live, dealer, want in cases:
+            self.assertEqual(k1_allowed(nw, live, dealer), want,
+                             f"白={nw} 活墙={live} 庄={dealer}")
+
+    # 仅 k1（无 k0）的平胡听手，2 白（沿用 test_badcases 的 _K1 fixture）
+    _K1 = "1w1w1w4b5b6b8b9b3t3t7t8t白白"
+
+    def test_v5_does_k1_for_non_dealer(self):
+        """闲家 2 白 + 活墙 64 ≥43 → 弃胡追（v3 默认直接胡）。"""
+        r = SmartV5Policy().decide_hu(_hu(self._K1))
+        self.assertEqual(r["action"], "pass")
+        self.assertEqual(SmartV3Policy().decide_hu(_hu(self._K1)), "hu")
+
+    def test_v5_does_not_k1_for_dealer_at_2_white(self):
+        """庄家 2 白 → 不做 k1（庄胡 ×8 求稳）。"""
+        self.assertEqual(SmartV5Policy().decide_hu(_hu(self._K1, is_dealer=True)), "hu")
+
+    def test_v5_respects_wall_gate_for_two_white(self):
+        """闲家 2 白但活墙 42 <43 → 直接胡。"""
+        self.assertEqual(SmartV5Policy().decide_hu(
+            _hu(self._K1, wall=62, tail=20)), "hu")     # 活墙 42
+
+    def test_v3_unchanged_by_default(self):
+        for dealer in (False, True):
+            self.assertEqual(SmartV3Policy().decide_hu(_hu(self._K1, is_dealer=dealer)),
+                             "hu")
+
+    def test_k1_min_white_default_keeps_v3_semantics(self):
+        """`chase_baotou` 的白数下限默认 2 → 旧调用逐字节不变。"""
+        ids = L(self._K1)
+        self.assertIsNone(chase_baotou(ids, [], pending_baotou=False,
+                                       wall_remaining=64, tail=20, allow_k1=False))
+        self.assertIsNotNone(chase_baotou(ids, [], pending_baotou=False,
+                                          wall_remaining=64, tail=20, allow_k1=True))
+
+
+# ---------------------------------------------------------------- §5 飘财副露
+
+class V5DriftClaimTest(unittest.TestCase):
+    """§5：爆头听 + 副露后切白仍任意即胡 + 有摸牌机会 → 允许吃/碰记飘。"""
+
+    # 实测缺口：M=2，conc=1b2b3b5b6b白白 打 4b；三种吃法里**只有** (5b,6b) 能飘，
+    # v3 的 claim_reform 在第一种吃法 (2b,3b) 上就 return 了。
+    _GAP_CONC = "1b2b3b5b6b白白"
+
+    def test_gap_case_v5_finds_the_drifting_chi(self):
+        ctx = _claim(self._GAP_CONC, "4b", _M2)
+        self.assertEqual(claim_reform(ctx), (None, None), "v3 早退漏掉这一手")
+        act, d = drift_claim(ctx)
+        self.assertEqual(act["action"], "chi")
+        self.assertEqual(act["consumes"], ["5b", "6b"])
+        self.assertEqual(d, "白")
+
+    def test_refuses_without_draw_chance(self):
+        """活墙 3 <4 → 副露后摸不到牌，飘是白搭。"""
+        self.assertEqual(drift_claim(_claim(self._GAP_CONC, "4b", _M2,
+                                            wall=23, tail=20)), (None, None))
+
+    def test_refuses_in_catch_play(self):
+        self.assertEqual(drift_claim(_claim(self._GAP_CONC, "4b", _M2, catch=True)),
+                         (None, None))
+
+    def test_refuses_when_not_baotou(self):
+        """非爆头听 → 不走这条（交回 value_claim/claim_reform）。"""
+        self.assertEqual(drift_claim(_claim("1b2b3b5b6b5t5t白白", "4b", _M2)),
+                         (None, None))
+
+    def test_peng_branch(self):
+        """碰分支：爆头听 + 碰掉一对后切白仍任意即胡 → 碰并切白。"""
+        ctx = _claim("1w1w白白", "1w", _M3)
+        act, d = drift_claim(ctx)
+        self.assertEqual(act, {"action": "peng", "tile": "1w"})
+        self.assertEqual(d, "白")
+
+    def test_v5_decide_claim_orders_drift_first(self):
+        """v5 的 decide_claim 能把飘的副露交出去（并记下要切的「白」）。"""
+        ctx = _claim(self._GAP_CONC, "4b", _M2)
+        p = SmartV5Policy()
+        act = p.decide_claim(ctx)
+        self.assertEqual(act["action"], "chi")
+        self.assertEqual(p._forced_discard, "白")
+
+    def test_v5_chip_gate_still_applies(self):
+        """HZ_NO_CHI=1 必须仍然管得住 v5 自建的 chi 返回。"""
+        p = SmartV5Policy()
+        p.enable_chi = False
+        self.assertIsNone(p.decide_claim(_claim(self._GAP_CONC, "4b", _M2)))
+
+
+# ---------------------------------------------------------------- 回退网
+
+class V5FallbackTest(unittest.TestCase):
+    """关掉全部 v5 开关后必须与 v3 **逐字节**一致 —— 最重要的回归网。"""
+
+    # 覆盖：普通多搭手 / 七对态 / 带白 / 听牌态 / 刻子手
+    _HANDS = [
+        "1w2w3w4w5w6w7w8w9w1b2b3b5t",
+        "1w1w3w3w5w5w7w7w9w9w2t2t5t",
+        "5w5w5w1w1w3w3w7w7w9w9w2t2t5t",
+        "3w6w8w9w4b5b7b9b1t1t8t9t南南",
+        "1w1w2b2b3t3t中中发发5w9w1t北",
+        "334456699b567t南南8w",
+        "1w1w1w4b5b6b8b9b3t3t7t8t白白",
+    ]
+
+    def _v5(self):
+        p = SmartV5Policy()
+        p.seven_lock_enabled = False
+        p.seven_discard_enabled = False
+        p.tanki_reform_enabled = False
+        p.drift_claim_enabled = False
+        p.k1_enabled = False
+        return p
+
+    def test_discard_equals_v3_when_disabled(self):
+        p = self._v5()
+        for s in self._HANDS:
+            ids = L(s)
+            pub = list(_Z)
+            self.assertEqual(
+                _pick_discard_v5(ids, [], pub, v5=p),
+                _pick_discard_v3(ids, [], pub), f"关开关后应等价 v3: {s}")
+
+    def test_discard_equals_v3_without_policy(self):
+        for s in self._HANDS:
+            ids = L(s)
+            pub = list(_Z)
+            self.assertEqual(_pick_discard_v5(ids, [], pub, v5=None),
+                             _pick_discard_v3(ids, [], pub), s)
+
+    def test_claim_equals_v3_when_disabled(self):
+        p = self._v5()
+        v3 = SmartV3Policy()
+        for hand, tile, melds in [("5b5b7b7b", "5b", _M3),
+                                  ("5b5b6b7b", "8b", _M3),
+                                  ("1b2b3b5b6b白白", "4b", _M2),
+                                  ("5b5b5b7b7b1w1w3w3w9w9w东东", "5b", ())]:
+            ctx = _claim(hand, tile, melds)
+            self.assertEqual(p.decide_claim(ctx), v3.decide_claim(ctx),
+                             f"关开关后副露应等价 v3: {hand}/{tile}")
+
+    def test_no_global_random_consumed(self):
+        """§2 的平手随机**不许**碰全局 random 流（否则 bench 同 seed 结果会漂）。"""
+        hand = "1w1w3w3w7w7w9w9w2t2t4t4t5w5t"
+        random.seed(12345)
+        expect = random.random()
+        random.seed(12345)
+        _pick_discard_v5(L(hand), [], list(_Z), v5=SmartV5Policy())
+        self.assertEqual(random.random(), expect)
+
+    def test_ablation_subclasses_pin_their_switches(self):
+        self.assertFalse(SmartV5NoSevenLock.seven_lock_enabled)
+        self.assertFalse(SmartV5NoSevenDiscard.seven_discard_enabled)
+        self.assertFalse(SmartV5NoTanki.tanki_reform_enabled)
+        self.assertFalse(SmartV5NoK1.k1_enabled)
+        self.assertFalse(SmartV5NoDrift.drift_claim_enabled)
+        for cls in (SmartV5NoSevenLock, SmartV5NoSevenDiscard, SmartV5NoTanki,
+                    SmartV5NoK1, SmartV5NoDrift):
+            self.assertEqual(cls.efficiency, "v5")
+            self.assertEqual(cls().efficiency, "v5")
+
+    def test_env_switches_are_class_level(self):
+        """类级读 env：重建（type(p)()）后开关保持 —— 见 SmartPolicy.enable_chi 的坑。"""
+        old = {k: os.environ.get(k) for k in
+               ("HZ_V5_SEVEN", "HZ_V5_TANKI", "HZ_V5_K1", "HZ_V5_DRIFT")}
+        try:
+            os.environ.update({"HZ_V5_SEVEN": "0", "HZ_V5_TANKI": "0",
+                               "HZ_V5_K1": "0", "HZ_V5_DRIFT": "0"})
+            import importlib
+
+            import hzbot.strategy.smart as sm
+            importlib.reload(sm)
+            p = sm.SmartV5Policy()
+            self.assertFalse(p.seven_lock_enabled)
+            self.assertFalse(p.tanki_reform_enabled)
+            self.assertFalse(p.k1_enabled)
+            self.assertFalse(p.drift_claim_enabled)
+            q = type(p)()                       # 每桌重建
+            self.assertFalse(q.seven_lock_enabled)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            import importlib
+
+            import hzbot.strategy.smart as sm
+            importlib.reload(sm)
+
+
+if __name__ == "__main__":
+    unittest.main()

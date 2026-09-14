@@ -22,15 +22,26 @@ strategy/ev.py 判断是否弃胡切白进入"财飘"（每飘 ×2）；smart/sm
 from __future__ import annotations
 
 import os
+import random
 
 from hzbot.engine import blocks, shape
 from hzbot.engine.eval_hand import shanten, tenpai_waits, ukeire, win_any_draw
 from hzbot.engine.tiles import BAI, counts, ids2codes, is_honor, parse, suit_of
 from hzbot.strategy.base import Policy
-from hzbot.strategy.claim import (ming_gang_claim, protected_tiles, value_claim,
-                                   value_gang)
+from hzbot.strategy.claim import (drift_claim, ming_gang_claim, protected_tiles,
+                                  reform_to_tanki, value_claim, value_gang)
+from hzbot.strategy.ev import K1_LIVE_HALF, K1_LIVE_THIRD, k1_allowed
+from hzbot.strategy.seven import seven_lock
 
 _SUIT_EDGE = ((0, 8), (9, 17), (18, 26))
+
+
+def _env_int(name: str, default: int) -> int:
+    """读整型 env 覆盖（坏值回落默认，不让一个笔误掀桌）。"""
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
 
 
 def _pub_counts(board):
@@ -79,12 +90,18 @@ class SmartPolicy(Policy):
         pub = _pub_counts(board)
         hold = protected_tiles(hand, melds) if getattr(self, "hold_quad", True) else set()
         eff = getattr(self, "efficiency", "v2")
-        fn = {"v2": _pick_discard_v2, "v3": _pick_discard_v3, "v4": _pick_discard_v4}[eff]
+        fn = {"v2": _pick_discard_v2, "v3": _pick_discard_v3, "v4": _pick_discard_v4,
+              "v5": _pick_discard_v5}[eff]
         t = fn(ids, melds, pub, hold, ctx=self._mortal_pick(board),
-               shape=getattr(self, "shape_key", True))
+               shape=getattr(self, "shape_key", True), **self._discard_kwargs())
         if t is None:
             return {"action": "discard", "tile": hand[-1]}
         return {"action": "discard", "tile": ids2codes([t])[0]}
+
+    def _discard_kwargs(self) -> dict:
+        """给弃牌函数注入实例级配置（默认无）。smart5 覆盖为 ``{"v5": self}``——
+        让 ``_pick_discard_v5`` 能读实例上的开关与平手随机流（与 `shape_key` 同款思路）。"""
+        return {}
 
     def _mortal_pick(self, board):
         """默认无 mortal 顾问；smart4 覆盖为返回 ``(pool_tiles) -> tile|None`` 回调或 None。"""
@@ -176,18 +193,30 @@ class SmartV3Policy(SmartPolicy):
         if r:
             return r
         if getattr(self, "enable_baotou_chase", os.environ.get("HZ_NO_BAOTOU") != "1"):
-            # k0 only（默认）：弃一张**立即**成任意即胡才追。
-            # k1（双白拆搭、再摸一把收紧到爆头听）已按用户 2026-09-12 口径**开关关掉**——
-            # "非爆头的自摸直接胡掉，不再拆牌等下一手"。代码保留，HZ_K1=1 可重新打开；
-            # 打开时沿用旧口径的庄闲分歧（庄胡×8 求稳不做投机，仅闲家做）。
-            k1 = (os.environ.get("HZ_K1") == "1"
-                  and not getattr(ctx, "is_dealer", False))
+            # k0（弃一张**立即**成任意即胡）恒追，任意牌型、庄闲都追。
+            # k1（双白拆搭、再摸一把收紧到爆头听）由 `_k1_decision` 决定——
+            # v3 默认关（用户 2026-09-12 口径"非爆头的自摸直接胡掉"），
+            # smart5 按「白数 × 墙深 × 庄闲」分档打开（见 STRATEGY §9.4）。
             r = chase_baotou(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
                              wall_remaining=ctx.wall_remaining, tail=ctx.tail,
-                             allow_k1=k1)
+                             allow_k1=self._k1_decision(ctx),
+                             k1_min_white=self._k1_min_white)
             if r:
                 return r
         return "hu"
+
+    # k1 的白数下限（传给 `ev.chase_baotou`）：v3 沿用旧口径 2；smart5 放宽到 1。
+    _k1_min_white = 2
+
+    def _k1_decision(self, ctx) -> bool:
+        """k1（双白拆搭、再摸一把收紧到爆头听）开关。
+
+        v3 = 旧口径：``HZ_K1=1`` **且非庄**（"庄胡 ×8 求稳不做投机"）；默认关，
+        即只做"弃一张立刻成任意即胡"（k0）。``SmartV5Policy`` 覆盖为
+        「白数 × 墙深 × 庄闲」分档（`ev.k1_allowed`）。
+        """
+        return (os.environ.get("HZ_K1") == "1"
+                and not getattr(ctx, "is_dealer", False))
 
 
 class SmartV3NoBaotouChase(SmartV3Policy):
@@ -285,6 +314,136 @@ class SmartV4PolicyNet(SmartV4Policy):
 
     name = "smart4p"
     variant = "policy"
+
+
+class SmartV5Policy(SmartV3Policy):
+    """迭代 v5（用户 2026-09-14 口径）：在 v3 之上叠 5 条策略。完整口径见 §9。
+
+    - **§1 七对保护**（副露侧）：5 对 / 4 对+白 → 碰/吃/明杠**一律不做**，
+      且**不拆刻子**（刻子是豪华七对的本钱，留着等豪七/豪七爆头）。
+      取消 v3 那条「有自然刻子且无白可以碰」的例外。
+    - **§2 七对弃牌**：存量优先（先弃存量最少的），分档 5→4/6→3/7→2/8→1/9→字牌，
+      同级同存量随机；刻子默认保留，仅「第 4 张已被打出 + 无白 + 已七对听牌」时切刻子改单骑。
+    - **§3 听牌单骑转化**：活墙 >= 32（牌局一半前），听牌态可碰雀头 / 吃成面子 → 拆一搭转单骑。
+    - **§4 k1 分档门**：白>=3 活墙>=32（庄闲都做）；白 1~2 活墙>=43（仅闲家）。
+    - **§5 爆头听飘财副露**：爆头听时若副露后切白仍任意即胡且还有摸牌机会 → 吃/碰记飘（×2）。
+
+    与 v3 的关系：**`SmartV3Policy` 行为零变化**，v5 只做三处增补（派发表加 `"v5"`、
+    `decide_hu` 的 k1 抽成 `_k1_decision` 钩子、`decide_claim` 前置两条新路径）。
+    每条策略各有类级 env 逃生门（`HZ_V5_*`）——**必须类级读**：每桌重建走
+    ``type(policy)()``，实例级设置会在重建后丢失（见 `SmartPolicy` 的 enable_chi 注释）。
+    """
+
+    name = "smart5"
+    efficiency = "v5"
+    # §1 七对保护（副露侧） / §2 七对存量弃牌（弃牌侧）
+    seven_lock_enabled = os.environ.get("HZ_V5_SEVEN") != "0"
+    seven_discard_enabled = os.environ.get("HZ_V5_SEVEN_DISCARD") != "0"
+    # §3 听牌单骑转化 / §5 爆头听飘财副露
+    tanki_reform_enabled = os.environ.get("HZ_V5_TANKI") != "0"
+    drift_claim_enabled = os.environ.get("HZ_V5_DRIFT") != "0"
+    # §4 k1（`HZ_K1=0` 亦全局关，与 v3 共用语义）
+    k1_enabled = (os.environ.get("HZ_V5_K1", "1") != "0"
+                  and os.environ.get("HZ_K1") != "0")
+    k1_live_half = _env_int("HZ_V5_K1_LIVE_HALF", K1_LIVE_HALF)
+    k1_live_third = _env_int("HZ_V5_K1_LIVE_THIRD", K1_LIVE_THIRD)
+    _k1_min_white = 1                 # §4 把 ev.chase_baotou 的白数下限放宽到 1
+    _seed = _env_int("HZ_V5_SEED", 0)
+
+    def _discard_kwargs(self):
+        return {"v5": self}
+
+    def _tie_rng(self, ids, pub):
+        """§2 平手弃张的**确定性**伪随机流：种子 = `HZ_V5_SEED` ⊕ 手牌/可见张指纹。
+
+        刻意**不用全局 `random`**：bench 用 `random.seed(seed)` 固定全局流，策略若消耗它，
+        同 seed 下 `random` 座位的出牌会全变、A/B 结果无法与旧跑对比。也**不持有长期状态**
+        ——同一手牌永远给同一结果，重放/牌谱对拍可复现。
+        """
+        h = 0
+        for t in ids:
+            h = (h * 31 + t + 1) & 0xFFFFFFFF
+        for i, v in enumerate(pub or ()):
+            h = (h * 31 + v * (i + 1)) & 0xFFFFFFFF
+        return random.Random((self._seed << 17) ^ h)
+
+    def decide_claim(self, ctx):
+        """副露窗口：§5 飘财 → §1 七对硬闸 → §3 单骑转化 → 父类 v3 那套。
+
+        §5 排最前是因为"飘"是 ×2 的**升级**，优先于其它任何副露考虑（它本身只在
+        **已在爆头听**时生效，不会抢走普通局面的副露）。
+        """
+        if self.drift_claim_enabled:
+            act, dcode = drift_claim(ctx)
+            if act:
+                if act.get("action") == "chi" and not getattr(self, "enable_chi", True):
+                    return None            # HZ_NO_CHI 仍要管得住 chi
+                self._forced_discard = dcode
+                return act
+        # §1 必须**硬 return None**：只靠父类的 base_guard_ok 会落到 value_claim，
+        # 而 HZ_SEVEN_GUARD 默认关时它内部那道闸门也是关的 → 碰/吃照样放行。
+        ids = parse(ctx.conc)
+        if self.seven_lock_enabled and seven_lock(ids, has_meld=bool(ctx.melds)):
+            return None
+        if self.tanki_reform_enabled:
+            act, dcode = reform_to_tanki(ctx)
+            if act:
+                if act.get("action") == "chi" and not getattr(self, "enable_chi", True):
+                    return None
+                self._forced_discard = dcode
+                return act
+        return super().decide_claim(ctx)
+
+    def _k1_decision(self, ctx) -> bool:
+        """§4：k1 的「白数 × 墙深 × 庄闲」分档门（表见 `ev.k1_allowed`）。"""
+        if not self.k1_enabled:
+            return False
+        live = ctx.wall_remaining - ctx.tail      # 活墙 = 总墙余 − 牌底 20 张死牌
+        if not k1_allowed(ctx.white_count, live,
+                          bool(getattr(ctx, "is_dealer", False)),
+                          live_half=self.k1_live_half, live_third=self.k1_live_third):
+            return False
+        # 与 §1/§2 的冲突拦截：k1 的动作就是"拆搭再摸一把"，与「保留刻子等豪七」直接打架。
+        # `chase_baotou` 内部只排除了**七对形**（is_chiitoi_ids），拦不住"七对承诺态却以
+        # 普通胡形判胡"的手，所以这里补一道（用户口径：这类手直接胡，不投机）。
+        if self.seven_lock_enabled and not ctx.melds and seven_lock(list(ctx.conc14)):
+            return False
+        return True
+
+
+class SmartV5NoSevenLock(SmartV5Policy):
+    """smart5 关 §1 七对保护（副露侧）——离线消融对照臂。"""
+
+    name = "smart5n7"
+    seven_lock_enabled = False
+
+
+class SmartV5NoSevenDiscard(SmartV5Policy):
+    """smart5 关 §2 七对存量弃牌（七对路线也退回 v3 弃牌）——离线消融对照臂。"""
+
+    name = "smart5d7"
+    seven_discard_enabled = False
+
+
+class SmartV5NoTanki(SmartV5Policy):
+    """smart5 关 §3 听牌单骑转化——离线消融对照臂。"""
+
+    name = "smart5tk"
+    tanki_reform_enabled = False
+
+
+class SmartV5NoK1(SmartV5Policy):
+    """smart5 关 §4 k1 分档门（= v3 的"非爆头自摸直接胡"）——离线消融对照臂。"""
+
+    name = "smart5k1"
+    k1_enabled = False
+
+
+class SmartV5NoDrift(SmartV5Policy):
+    """smart5 关 §5 爆头听飘财副露例外——离线消融对照臂。"""
+
+    name = "smart5df"
+    drift_claim_enabled = False
 
 
 class SmartPolicyControl(SmartPolicy):
@@ -670,6 +829,28 @@ def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None, shape=None):
     if len(tied) == 1:
         return tied[0][0]
     return max(tied, key=lambda kv: _tiebreak_key(kv[0], kv[1], melds, pub, shape))[0]
+
+
+def _pick_discard_v5(ids, melds, pub, hold=None, ctx=None, shape=None, v5=None):
+    """(v5) v3 弃牌骨架 + 七对路线分叉（§2）。
+
+    与 v3 的**唯一**分歧：门清且处于七对路线（`seven.seven_lock`）时，弃牌改由
+    `seven.pick_discard_seven_v5` 按「存量升序 → 弃张优先级升序 → 平手随机」决定。
+    该函数返回 None（退化形：无单张可切，全是对/刻/杠）时**回退 v3** —— 强行按七对
+    规则会拆对子、自损向听。其余情况（含已副露、非七对）**逐字**走 `_pick_discard_v3`。
+
+    签名与 `_pick_discard_v3` 保持位置参数一致（`tools/shape_analyze.py`、
+    `mortal/probe.py` 与 tests 都按位置调用）。``v5`` 是策略实例（取 §2 的开关与
+    平手随机流），为 None 时退化为纯 v3。
+    """
+    if v5 is not None and getattr(v5, "seven_discard_enabled", True) and not melds:
+        if seven_lock(ids):
+            from hzbot.strategy.seven import pick_discard_seven_v5
+
+            t = pick_discard_seven_v5(ids, pub, rng=v5._tie_rng(ids, pub))
+            if t is not None and t not in set(hold or ()):
+                return t
+    return _pick_discard_v3(ids, melds, pub, hold, ctx, shape)
 
 
 def _eff_total(ids13, melds, pub) -> float:

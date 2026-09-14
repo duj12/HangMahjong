@@ -53,6 +53,35 @@ class EvConfig:
     p_anywin: float = 0.9             # 切白后任意即胡 → 下一自摸必胡，P≈0.9
 
 
+# ---- v5 §4：k1 的「白数 × 墙深 × 庄闲」分档门（2026-09-14）----
+# 「总有效牌墙」= 136 张 − 4 家 ×13 张发牌 − 20 张牌底死牌 = 64（与 net 侧
+# `game_loop._WALL_MAX_IF_LIVE_ONLY` 同源）。「活墙」= wall_remaining − tail。
+TOTAL_LIVE_WALL = 136 - 4 * 13 - 20          # = 64
+K1_LIVE_HALF = TOTAL_LIVE_WALL // 2          # = 32：牌局进行到一半
+K1_LIVE_THIRD = -(-TOTAL_LIVE_WALL * 2 // 3)  # = 43：64×2/3 上取整（牌局 1/3 处）
+
+
+def k1_allowed(n_white: int, live_wall: int, is_dealer: bool,
+               live_half: int = K1_LIVE_HALF,
+               live_third: int = K1_LIVE_THIRD) -> bool:
+    """v5 §4：k1（弃一张 → 再摸一把收紧到爆头听）的准入分档（用户 2026-09-14 口径）。
+
+    | 手牌白数 | 活墙门 | 庄家 | 闲家 |
+    |---|---|---|---|
+    | >= 3  | >= ``live_half`` (32)  | 做 | 做 |
+    | 1 ~ 2 | >= ``live_third`` (43) | **不做** | 做 |
+    | 0     | —                      | 不做 | 不做 |
+
+    白越多越接近爆头、值得越早开始投机；庄家"庄胡 ×8 求稳"，只在白 >=3 时才做。
+    纯函数、无依赖——`chase_baotou` 不认识策略口径，分档判定由调用方（`SmartV5Policy`）做。
+    """
+    if n_white >= 3:
+        return live_wall >= live_half
+    if n_white >= 1:
+        return (not is_dealer) and live_wall >= live_third
+    return False
+
+
 def anywin_discard(ids, melds):
     """出牌回合：能否弃一张非白 → 立即任意即胡(爆头听)？能则返回该张 id，否则 None。"""
     for d in sorted(set(x for x in ids if x != BAI)):
@@ -156,6 +185,7 @@ def chase_baotou(
     tail: int = 0,
     cfg: EvConfig | None = None,
     allow_k1: bool = False,
+    k1_min_white: int = 2,
 ):
     """判胡点爆头追番（STRATEGY §4 B）——**有爆必爆**：任意牌型，只要判胡点能"弃一张非白 →
     任意即胡(爆头听)"就弃胡追爆头；唯一不追 = 墙太浅(没摸牌机会/末盘)。
@@ -168,9 +198,10 @@ def chase_baotou(
     - 弃一张**立即** win_any_draw 成立（真·任意即胡）→ 必追，**不看牌型/番/白数/豪华**——
       七对同样适用（例：7788w8b116799t白白 摸6t 白补单成七对，弃8b/7t 即任意即胡 → 追爆头）。
 
-    **k1（双白拆搭、再摸一把收紧到爆头听）已按用户 2026-09-12 口径停用**：
-    "非爆头的自摸直接胡掉，不再拆牌等下一手"。``allow_k1=True`` 可恢复（消融对照臂），
-    默认 False —— 即只做"弃一张立刻成任意即胡"（k0），不做"再摸一把"的投机。
+    ``k1``（双白拆搭、再摸一把收紧到爆头听）**默认关**：非爆头的自摸直接胡掉，不拆牌等下一手
+    （用户 2026-09-12 口径）。``allow_k1=True`` 可恢复；恢复时白数下限由 ``k1_min_white`` 给
+    （**默认 2 = 旧口径，逐字节不变**；smart5 传 1，见 STRATEGY §9.4）。k1 的墙深/庄闲分档由
+    调用方经 ``ev.k1_allowed`` 判定后从 ``allow_k1`` 传入——本函数不认识"策略口径"。
     """
     ids = list(conc14_ids)
     melds = list(melds or [])
@@ -223,7 +254,7 @@ def chase_baotou(
             cands.append(d)
     if best_k == 0:
         return {"action": "pass", "discard": _most_expendable(cands, ids)}   # 有爆必爆：任意牌型
-    if allow_k1 and best_k == 1 and not is_chiitoi and n_white >= 2:
+    if allow_k1 and best_k == 1 and not is_chiitoi and n_white >= k1_min_white:
         # k1（已停用，默认不走到）：普通平胡“双白拆搭、再摸一把收紧到爆头听”。
         # 弃张选“最该切”的：字牌孤张/边张先切，保留两面活搭（§4 E 口径），不再按 id 平手。
         return {"action": "pass", "discard": _most_expendable(cands, ids)}
