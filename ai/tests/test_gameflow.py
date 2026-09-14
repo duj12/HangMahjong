@@ -1462,7 +1462,20 @@ class DiscardWatchdogTest(unittest.IsolatedAsyncioTestCase):
     async def test_watchdog_does_not_fire_after_submit(self):
         p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
                      "1b", "2b", "3b", "东", "白"])
-        p._await_self_discard = True             # 已经交出去了
         p._arm_discard_timer()
+        p._settle_discard()                      # 交出去了 → 撤表
         await asyncio.sleep(2.2)
         self.assertEqual(p.client.posted, [], "已提交过还兜底 → 多打一张废牌")
+
+    async def test_watchdog_not_fooled_by_discard_event(self):
+        """★ 回归：`_await_self_discard` 在**收到自家弃牌事件时会被重置**，
+        不能拿它当"已经出过牌"的判据 —— 否则挂在后面的定时器会醒过来在**非我方回合**
+        再自出一张（实测第 8 轮 49 次自出里相当一部分是这种，白吃 409）。
+        判据必须是显式的"还欠一次出牌"。"""
+        p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
+                     "1b", "2b", "3b", "东", "白"])
+        p._arm_discard_timer()
+        p._await_self_discard = False            # 事件已把提交标记重置了（历史 bug 的触发点）
+        p._settle_discard()                      # 但"欠一次出牌"已经结清
+        await asyncio.sleep(2.2)
+        self.assertEqual(p.client.posted, [], "非我方回合自出 → 白吃 409")

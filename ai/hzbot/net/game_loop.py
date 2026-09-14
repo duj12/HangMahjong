@@ -176,6 +176,7 @@ class GamePlayer:
         self._win_deadline = 0.0          # 当前相位截止（time.monotonic）
         self._chi_task: asyncio.Task | None = None   # 吃窗本地定时器（碰窗走满后判吃）
         self._discard_task: asyncio.Task | None = None  # 出牌兜底定时器（窗口将尽自出，见 _arm_discard_timer）
+        self._discard_owed = False        # 我此刻还欠一次出牌？兜底表的唯一判据
         # 提交成功即本地记账的副露 (round_no, kind, tile) → 未消化的回声条数：出牌窗只有
         # DiscardTimeoutSec(3s)，等权威回声常要 1~2s（实测吃后 2s 才回）→ 出牌撞窗被服务端
         # 代打。回声到达时按此计数消账，不重复扣牌。
@@ -341,16 +342,27 @@ class GamePlayer:
         t = self._discard_task
         if t and not t.done() and t is not asyncio.current_task():
             t.cancel()
+        self._discard_owed = True            # ★ 显式记"我还欠一次出牌"（见 `_discard_after`）
         delay = max(0.2, self._discard_window() - _DISCARD_SAFETY_SECS)
         self._discard_task = asyncio.create_task(self._discard_after(delay))
+
+    def _settle_discard(self):
+        """我方这一次出牌已经落地（提交成功 / 收到自家弃牌事件 / 换局）→ 撤表。"""
+        self._discard_owed = False
+        t = self._discard_task
+        if t and not t.done() and t is not asyncio.current_task():
+            t.cancel()
 
     async def _discard_after(self, delay: float):
         try:
             await asyncio.sleep(delay)
         except asyncio.CancelledError:
             return
-        if self._closed or self._await_self_discard:
-            return          # 已经交出去了（或本桌收摊）→ 不重复出牌
+        # ★ 判据必须是"**还欠一次出牌**"，不能用 `_await_self_discard` ——
+        #   后者在**收到自家弃牌事件时会被重置成 False**，于是挂在后面的定时器会再醒过来，
+        #   在非我方回合打出一张（实测第 8 轮 49 次自出里有相当一部分是这种，白吃 409）。
+        if self._closed or not self._discard_owed:
+            return
         tile = self._fallback_discard()
         if tile is None:
             return
@@ -731,9 +743,7 @@ class GamePlayer:
             self._claimed.clear()
             self._claimed_tile = (-1, "")
             # 换局/局终 → 撤掉出牌兜底表：否则它可能对着已经结束的那一局提交
-            t = self._discard_task
-            if t and not t.done():
-                t.cancel()
+            self._settle_discard()
             self._pub.clear()
             self._close_window()
             self._want_chi = None
@@ -921,6 +931,7 @@ class GamePlayer:
                 if seat == self.seat:
                     self._pending_since = None
                     self._await_self_discard = False
+                    self._settle_discard()   # ★ 自家弃牌事件落地 → 撤兜底表（否则它会再自出一张）
                 tsumogiri = (seat == self.seat and tile and tile == self._last_self_draw)
                 self._rec_discard(seat, tile, tsumogiri)
                 self._last_disc_actor = seat
@@ -1543,9 +1554,7 @@ class GamePlayer:
                 self._pending_since = None        # 已行动，不再计入待行动时长
                 self._last_act = f"discard:{action.get('tile')}"
                 # 已交出去 → 撤掉兜底表（它只有一个职责：别让服务端替我们摸切）
-                t = self._discard_task
-                if t and not t.done() and t is not asyncio.current_task():
-                    t.cancel()
+                self._settle_discard()
             if action.get("action") == "hu":
                 log.warning("[%s] %s hu 提交响应: %s", self.cfg.role, self.gid,
                             str(resp)[:200])
