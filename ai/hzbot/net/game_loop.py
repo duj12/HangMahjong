@@ -134,6 +134,9 @@ class GamePlayer:
         self._needs_resync = False   # 置位后下一轮循环拉 seq=0 重同步（留给漂移检测；claim 被拒
                                      # 已不再置位——见 _try_claim/_window_check；出牌 409 在 _decide 内自行重同步）
         self._pub: Counter = Counter()   # 已亮出的牌（各家打出+副露），用于“绝张”判断
+        # 各座位累计副露**副数**（v5 §4 的 k1 追爆头门要用；补杠不另计一副）。
+        # 与 `_pub` 同生命周期：换局/局终一起清。
+        self._meld_cnt: list[int] = [0, 0, 0, 0]
         self.end_scores: list[int] | None = None
         # ---- smart4(mortal) net 自视角记录流（只增不改；拿不准就降级 smart3）----
         self._tr: list = []              # record 序列（见 hzbot.mortal.encode）
@@ -745,6 +748,7 @@ class GamePlayer:
             # 换局/局终 → 撤掉出牌兜底表：否则它可能对着已经结束的那一局提交
             self._settle_discard()
             self._pub.clear()
+            self._meld_cnt = [0, 0, 0, 0]
             self._close_window()
             self._want_chi = None
             self._booked.clear()
@@ -834,6 +838,20 @@ class GamePlayer:
     def _rec_discard(self, seat: int, tile: str, tsumogiri: bool):
         if self._tr_ok:
             self._tr.append(("discard", seat, parse([tile])[0], bool(tsumogiri)))
+
+    def _count_meld(self, ev):
+        """按座位累计**副露副数**（v5 §4 的 k1 追爆头门要用）。
+
+        **补杠（`gang_bu`）不另计一副** —— 它是把已有的碰升格成杠，副露数不变
+        （与 `engine.state.apply_gang(..., "bu")` "替换 peng 而非新增" 同口径）。
+        chi / peng / gang_an / gang_ming 各 +1。与 `_pub` 同生命周期（换局/局终一起清）。
+        """
+        seat = ev.get("seat", -1)
+        if not (0 <= seat < 4):
+            return
+        if ev.get("type") == "gang" and (ev.get("data") or {}).get("kind") == "bu":
+            return
+        self._meld_cnt[seat] += 1
 
     def _rec_meld_ev(self, ev):
         """把副露广播（自己/他家）录进记录流；target=最近一张同牌出牌者。"""
@@ -952,6 +970,7 @@ class GamePlayer:
                     self._open_window(seat, tile)
                     await self._try_claim(ev)
             elif etype in ("chi", "peng", "gang"):
+                self._count_meld(ev)
                 self._rec_meld_ev(ev)
                 self._reveal_meld(ev)   # 各家副露都会亮牌（影响绝张判断）
                 if seat == self.seat:
@@ -1361,7 +1380,9 @@ class GamePlayer:
                         catch_play=(self.catch_discarder >= 0
                                     and self.catch_discarder != self.seat),
                         drawn_white=(self.last_drawn == _BAI_CODE),
-                        is_dealer=(self._dealer == self.seat))
+                        is_dealer=(self._dealer == self.seat),
+                        opp_melds=tuple(self._meld_cnt[i] for i in range(4)
+                                        if i != self.seat))
             r = fn(ctx)
         except Exception:  # noqa: BLE001 拒胡异常一律兜底照胡
             return None
@@ -1624,6 +1645,7 @@ class GamePlayer:
         self.catch_discarder = -1
         self._claimed.clear()
         self._pub.clear()
+        self._meld_cnt = [0, 0, 0, 0]
         self.last_drawn = None
         self._close_window()      # 局间（v31 settled 5s）窗口全关
         self._want_chi = None

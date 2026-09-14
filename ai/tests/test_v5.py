@@ -376,6 +376,92 @@ class V5K1GateTest(unittest.TestCase):
         self.assertIsNotNone(chase_baotou(ids, [], pending_baotou=False,
                                           wall_remaining=64, tail=20, allow_k1=True))
 
+    # ---- §4 附加门：对手副露（用户 2026-09-14）----
+
+    def _hu_opp(self, opp, wall=64):
+        return HuCtx(conc14=tuple(L(self._K1)), melds=(), pending_baotou=False,
+                     visible=(0,) * 34, wall_remaining=wall + 20, tail=20,
+                     opp_melds=tuple(opp))
+
+    def test_max_opp_melds_defaults_to_zero(self):
+        self.assertEqual(HuCtx(conc14=(), melds=()).max_opp_melds, 0)
+        self.assertEqual(self._hu_opp((1, 2, 3)).max_opp_melds, 3)
+
+    def test_k1_blocked_when_an_opponent_has_over_two_melds(self):
+        """对手有人 3 副露及以上 → 自摸直接胡；最多 2 副露 → 照常追。"""
+        for opp, want_chase in [((0, 0, 0), True), ((2, 1, 0), True), ((2, 2, 2), True),
+                                ((3, 0, 0), False), ((2, 2, 3), False), ((0, 0, 4), False)]:
+            got = SmartV5Policy().decide_hu(self._hu_opp(opp))
+            if want_chase:
+                self.assertEqual(got["action"], "pass", f"opp={opp}")
+            else:
+                self.assertEqual(got, "hu", f"opp={opp}")
+
+    def test_opp_gate_overrides_wall_depth(self):
+        """**不管还剩多少牌墙**：活墙 84（局初满墙）但对手 3 副露 → 也必须直接胡。"""
+        self.assertEqual(SmartV5Policy().decide_hu(self._hu_opp((3, 0, 0), wall=84)), "hu")
+        self.assertEqual(SmartV5Policy().decide_hu(self._hu_opp((2, 2, 2), wall=84))["action"],
+                         "pass")
+
+    def test_opp_gate_does_not_touch_v3(self):
+        self.assertEqual(SmartV3Policy().decide_hu(self._hu_opp((4, 4, 4))), "hu")
+
+    def test_opp_gate_env_escape(self):
+        """`HZ_V5_K1_OPP=0` 关掉这道附加门（消融用）。"""
+        import importlib
+
+        import hzbot.strategy.smart as sm
+        old = os.environ.get("HZ_V5_K1_OPP")
+        os.environ["HZ_V5_K1_OPP"] = "0"
+        try:
+            importlib.reload(sm)
+            p = sm.SmartV5Policy()
+            self.assertFalse(p.k1_opp_gate)
+            self.assertEqual(p.decide_hu(self._hu_opp((4, 4, 4)))["action"], "pass")
+        finally:
+            if old is None:
+                os.environ.pop("HZ_V5_K1_OPP", None)
+            else:
+                os.environ["HZ_V5_K1_OPP"] = old
+            importlib.reload(sm)
+
+
+class K1OppMeldWiringTest(unittest.TestCase):
+    """引擎接线：`HuCtx.opp_melds` 必须真被填上（sim 与 net 两条路各一测）。"""
+
+    def test_sim_hu_ctx_carries_opp_melds(self):
+        import random as _r
+
+        from hzbot.sim import game as G
+        from hzbot.sim.wall import TAIL_TILES
+        from hzbot.strategy.base import TsumogiriPolicy
+
+        g = G._Game(_r.Random(1), [TsumogiriPolicy() for _ in range(4)], 0, 1, TAIL_TILES)
+        g.seats[1].melds = [{"kind": "peng", "tiles": ["1w"] * 3}]
+        g.seats[2].melds = [{"kind": "chi", "tiles": ["1b", "2b", "3b"]},
+                            {"kind": "chi", "tiles": ["4b", "5b", "6b"]}]
+        ctx = g._hu_ctx(0)
+        self.assertEqual(tuple(ctx.opp_melds), (1, 2, 0), "本座自己那副不该算进去")
+        self.assertEqual(ctx.max_opp_melds, 2)
+
+    def test_net_count_meld_skips_bu(self):
+        """net 侧计数：补杠是把已有的碰升格 → **不另计一副**。"""
+        from hzbot.net.game_loop import GamePlayer
+
+        class _Stub:
+            _meld_cnt = [0, 0, 0, 0]
+
+        s = _Stub()
+        for ev in ({"type": "peng", "seat": 1},
+                   {"type": "chi", "seat": 2},
+                   {"type": "gang", "seat": 3, "data": {"kind": "an"}},
+                   {"type": "gang", "seat": 1, "data": {"kind": "bu"}},   # 补杠：不计
+                   {"type": "gang", "seat": 2, "data": {"kind": "ming"}},
+                   {"type": "peng", "seat": -1}):                        # 未就座：忽略
+            GamePlayer._count_meld(s, ev)
+        # seat1: peng 记 1、补杠跳过 → 1；seat2: chi + 明杠 → 2；seat3: 暗杠 → 1
+        self.assertEqual(s._meld_cnt, [0, 1, 2, 1])
+
 
 # ---------------------------------------------------------------- §5 飘财副露
 

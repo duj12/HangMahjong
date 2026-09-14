@@ -385,7 +385,10 @@ class _Game:
             wall_remaining=self.wall.remaining(), tail=self.tail,
             catch_play=(self.catch_discarder >= 0 and self.catch_discarder != seat_idx),
             drawn_white=(bool(seat.conc) and seat.conc[-1] == BAI_CODE),
-            is_dealer=(seat_idx == self.dealer))
+            is_dealer=(seat_idx == self.dealer),
+            # v5 §4：其余三家的副露副数（补杠不另计一副，见 net 侧同款计数）
+            opp_melds=tuple(len(s.melds) for i, s in enumerate(self.seats)
+                            if i != seat_idx))
 
     def _ask_hu(self, seat_idx: int) -> str:
         """摸后可胡：问策略要"hu"还是弃胡追番(pass)。返回 "win"|"action"|"discarded"。

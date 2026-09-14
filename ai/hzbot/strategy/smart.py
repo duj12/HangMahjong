@@ -358,7 +358,8 @@ class SmartV5Policy(SmartV3Policy):
     - **§2 七对弃牌**：存量优先（先弃存量最少的），分档 5→4/6→3/7→2/8→1/9→字牌，
       同级同存量随机；刻子默认保留，仅「第 4 张已被打出 + 无白 + 已七对听牌」时切刻子改单骑。
     - **§3 听牌单骑转化**：活墙 >= 32（牌局一半前），听牌态可碰雀头 / 吃成面子 → 拆一搭转单骑。
-    - **§4 k1 分档门**：白>=3 活墙>=32（庄闲都做）；白 1~2 活墙>=43（仅闲家）。
+    - **§4 k1 分档门**：白>=3 活墙>=32（庄闲都做）；白 1~2 活墙>=43（仅闲家）；
+      **且对手没人超过 2 副露**（有人 3 副露及以上 → 自摸直接胡，与墙深无关）。
     - **§5 爆头听飘财副露**：爆头听时若副露后切白仍任意即胡且还有摸牌机会 → 吃/碰记飘（×2）。
 
     与 v3 的关系：**`SmartV3Policy` 行为零变化**，v5 只做三处增补（派发表加 `"v5"`、
@@ -378,6 +379,9 @@ class SmartV5Policy(SmartV3Policy):
     # §4 k1（`HZ_K1=0` 亦全局关，与 v3 共用语义）
     k1_enabled = (os.environ.get("HZ_V5_K1", "1") != "0"
                   and os.environ.get("HZ_K1") != "0")
+    # §4 附加门（用户 2026-09-14）：对手最多允许多少副露。有人超过就自摸直接胡，与墙深无关。
+    k1_opp_gate = os.environ.get("HZ_V5_K1_OPP") != "0"
+    k1_opp_max = _env_int("HZ_V5_K1_OPP_MAX", 2)
     k1_live_half = _env_int("HZ_V5_K1_LIVE_HALF", K1_LIVE_HALF)
     k1_live_third = _env_int("HZ_V5_K1_LIVE_THIRD", K1_LIVE_THIRD)
     _k1_min_white = 1                 # §4 把 ev.chase_baotou 的白数下限放宽到 1
@@ -435,8 +439,15 @@ class SmartV5Policy(SmartV3Policy):
         return act
 
     def _k1_decision(self, ctx) -> bool:
-        """§4：k1 的「白数 × 墙深 × 庄闲」分档门（表见 `ev.k1_allowed`）。"""
+        """§4：k1 的准入 = 「白数 × 墙深 × 庄闲」分档（`ev.k1_allowed`）
+        **且** 对手最多 `k1_opp_max`(=2) 副露（后者与墙深无关，是硬门）。"""
         if not self.k1_enabled:
+            return False
+        # §4 附加门（用户 2026-09-14）：**对手没人超过 `k1_opp_max`(=2) 副露**才追。
+        # 有人已经 3 副露及以上 → 他离听牌/胡牌很近了，弃胡再等一手很可能等不到
+        # （别人先胡）；这手自摸直接胡。**与墙深无关** —— 不管还剩多少牌墙这条都生效，
+        # 所以放在墙深门之前。k0（弃一张立即任意即胡）不受影响，它本来就是确定性收益。
+        if self.k1_opp_gate and ctx.max_opp_melds > self.k1_opp_max:
             return False
         live = ctx.wall_remaining - ctx.tail      # 活墙 = 总墙余 − 牌底 20 张死牌
         if not k1_allowed(ctx.white_count, live,

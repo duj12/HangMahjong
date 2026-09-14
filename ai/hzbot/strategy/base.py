@@ -33,6 +33,15 @@ class HuCtx:
     catch_play: bool = False           # 本座是否处于“别家飘财/打白后的抓打圈”里（被圈者）
     drawn_white: bool = False          # 本次摸到的牌是否为白（财神）
     is_dealer: bool = False            # 本局本座是否为庄（庄胡×8，不赌 k1 投机追爆头）
+    # 其余三家的副露副数（不含本座；顺序无所谓，只用来看"最多的一家"）。
+    # 补杠不算新的一副（它是把已有的碰升格）。空 = 未知 → `max_opp_melds` 取 0（不拦）。
+    # 用途：v5 §4 的 k1 追爆头门 —— 有人三副露及以上就别投机了（见 strategy/smart.py）。
+    opp_melds: tuple = ()
+
+    @property
+    def max_opp_melds(self) -> int:
+        """其余三家里最多的副露副数（未知 = 0）。"""
+        return max(self.opp_melds) if self.opp_melds else 0
 
     @property
     def white_count(self) -> int:
