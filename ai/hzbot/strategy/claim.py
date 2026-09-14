@@ -625,7 +625,12 @@ def claim_reform(ctx):
         return best_d
 
     # ---- peng：待牌成对子（对碰） ----
-    if ids.count(ctx.tile) >= 2:
+    # ⚠️ 必须 `_standalone_pair`：只碰**独立成块**的对子（双碰听的两对 / 雀头）。
+    # 复合形状里的对子不许碰 —— 实测 `88w + 6778b + 白`（M=2）别家打 `7b`：
+    # 碰后弃 `8w` 仍听，但**听口从 7 种掉到 2 种**（`7b` 自握 3 张、`8w` 自握 1 张，
+    # 都快绝），而正确打法是等 `8w` 碰掉直接爆头（碰 8w → 弃 7b → 678b + 白 = 摸任意即胡）。
+    # 用户口径 2026-09-14：「我要碰的是双碰、以及雀头，不是直接碰这种中膨胀的形状」。
+    if ids.count(ctx.tile) >= 2 and _standalone_pair(ids, ctx.tile):
         rem = list(ids)
         for _ in range(2):
             rem.remove(ctx.tile)
@@ -657,7 +662,9 @@ def claim_reform(ctx):
                     keep_tenpai.append(d)
             if keep_tenpai:
                 d = _newness_after(list(rem), keep_tenpai)
-                if d is not None:
+                if d is not None and _retune_ok(
+                        ids, melds, rem, d, ctx.visible, len(melds) + 1,
+                        {"kind": "peng", "tiles": [tcode] * 3}):
                     return {"action": "peng", "tile": tcode}, ids2codes([d])[0]
 
     # ---- chi：仅上家；待牌能凑顺（付张2张） ----
@@ -698,10 +705,30 @@ def claim_reform(ctx):
                     keep_tenpai.append(d)
             if keep_tenpai:
                 d = _newness_after(list(rem), keep_tenpai)
-                if d is not None:
+                if d is not None and _retune_ok(
+                        ids, melds, rem, d, ctx.visible, len(melds) + 1,
+                        {"kind": "chi", "tiles": sorted([tcode, c1, c2])}):
                     return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]},
                             ids2codes([d])[0])
     return None, None
+
+
+def _retune_ok(conc_ids, melds, rem_ids, d, visible, m2, meld) -> bool:
+    """`claim_reform` ③「换听保听」的**听口不得变窄**守卫（2026-09-14 加）。
+
+    ③ 原来的判据只有「副露 + 弃 d 之后仍听」，**从不比较听口宽窄** —— 于是可以在
+    一个很宽的听牌上开刀。实测 `88w + 6778b + 白`（M=2，**听 7 种**：`8w/5b6b7b8b9b/白`）
+    别家打 `7b`：碰或吃进复合形 `6778b` 的一块、再弃 `8w`，听口只剩 `7b/8w` 两种
+    （`7b` 自握 3 张、`8w` 自握 1 张，都快绝）—— 而正解是**过**，等 `8w` 碰掉直接爆头。
+
+    口径与 `_accept_open` 的 `strict_retune` 一致（副露不免费：吃 ≤2 摊、破门清、暴露手牌），
+    这里取**非严格**版（`>=`）：听口持平/变宽都收，只拦变窄。
+    """
+    w_old = _wait_value(conc_ids, melds, visible)
+    after = list(rem_ids)
+    after.remove(d)
+    w_new = _wait_value(after, melds + [meld], visible)
+    return w_new >= w_old
 
 
 def _newness_after(rem_ids, candidates):
@@ -749,6 +776,24 @@ def _single_wait(after, melds2) -> int | None:
         return None
     w = [t for t in tenpai_waits(after, melds2) if t != BAI]
     return w[0] if len(w) == 1 else None
+
+
+def _standalone_pair(conc_ids, t) -> bool:
+    """`t t` 是否是 `conc_ids` 拆分之下的一个**独立对子块**。
+
+    §3 的碰只许碰**独立成块**的对子（用户 2026-09-14：「我要碰的是**双碰**、以及**雀头**，
+    不是直接碰这种**中膨胀的形状**」）。复合形状里的那个对子不许碰 —— 例如
+    `88w + 6778b + 白` 里的 `7b7b`：它属于 `6778b`，碰掉它做单骑是在复合形上开刀。
+
+    判据用 `blocks.decompose` 的**最优读法**（ΣRANK 最大）：`6778b` 会被读成
+    `67b + 78b` 两个两面（8+8=16）而不是 `77b 对子 + 6b/8b 孤张`（6.5+0+0），
+    所以复合形里的对子**自然不是**独立 PAIR 块 —— 正是要的效果。而真正的双碰
+    （`55b+77b`）与雀头（`55b+67b`、`55b+89b`）都读得出独立 PAIR 块，不受影响。
+    """
+    for b in blocks.decompose(conc_ids):
+        if b.kind == blocks.PAIR and len(b.tiles) == 2 and b.tiles[0] == b.tiles[1] == t:
+            return True
+    return False
 
 
 def _in_complete_meld(ids, t) -> bool:
@@ -822,7 +867,7 @@ def reform_to_tanki(ctx, live_min: int = TANKI_LIVE_MIN):
         return best[1] if best else None
 
     # ---- 碰掉雀头 ----
-    if ids.count(ctx.tile) >= 2:
+    if ids.count(ctx.tile) >= 2 and _standalone_pair(ids, ctx.tile):
         rem = list(ids)
         for _ in range(2):
             rem.remove(ctx.tile)

@@ -440,6 +440,65 @@ class V5DriftClaimTest(unittest.TestCase):
         self.assertIsNone(p.decide_claim(_claim(self._GAP_CONC, "4b", _M2)))
 
 
+# ---------------------------------------------------------------- 复合形不许开刀
+
+class CompoundShapeClaimTest(unittest.TestCase):
+    """§3 只许碰**独立成块**的对子（双碰 / 雀头），不许碰复合形里的对子；
+    且副露换听**不得把听口变窄**。
+
+    真服回归（用户 2026-09-14 报）：`chi:678w + 别的面子 + 88w 6778b 白`（M=2），
+    原听 **7 种**（`8w/5b6b7b8b9b/白`）。别家打 `7b` 时旧实现碰（或改走吃）`6778b`
+    的一块、再弃 `8w`，听口只剩 `7b/8w` 两种且都快绝。
+    **正解是过** —— 等 `8w` 碰掉直接爆头（碰 8w → 弃 7b → `678b + 白` = 摸任意即胡）。
+    """
+
+    _CONC = "8w8w6b7b7b8b白"
+    _M2 = [{"kind": "chi", "tiles": ["6w", "7w", "8w"]},
+           {"kind": "chi", "tiles": ["1b", "2b", "3b"]}]
+
+    def test_standalone_pair_helper(self):
+        from hzbot.strategy.claim import _standalone_pair
+
+        T = lambda s: parse([s])[0]                       # noqa: E731
+        self.assertFalse(_standalone_pair(L(self._CONC), T("7b")),
+                         "6778b 里的 7b7b 被读成 67b+78b 两个两面，不是独立对子")
+        self.assertTrue(_standalone_pair(L(self._CONC), T("8w")), "88w 是独立雀头")
+        self.assertTrue(_standalone_pair(L("5b5b7b7b"), T("5b")))     # 双碰听
+        self.assertTrue(_standalone_pair(L("5b5b7b7b"), T("7b")))
+        self.assertTrue(_standalone_pair(L("5b5b6b7b"), T("5b")))     # 雀头 + 两面
+        self.assertTrue(_standalone_pair(L("5b5b8b9b"), T("5b")))     # 雀头 + 边搭
+
+    def test_passes_on_the_compound_pair(self):
+        """打 7b（上家与否）→ **过**。旧实现会碰/吃 `6778b` 再弃 8w。"""
+        for up in (True, False):
+            ctx = _claim(self._CONC, "7b", self._M2, up=up)
+            self.assertEqual(reform_to_tanki(ctx), (None, None), f"up={up}")
+            self.assertEqual(claim_reform(ctx), (None, None), f"up={up}")
+            self.assertIsNone(SmartV3Policy().decide_claim(ctx), f"up={up}")
+            self.assertIsNone(SmartV5Policy().decide_claim(ctx), f"up={up}")
+
+    def test_still_pengs_the_head_pair_into_baotou(self):
+        """打 8w → 碰 8w 弃 7b —— 这就是用户说的「正常碰8w去爆头」。"""
+        ctx = _claim(self._CONC, "8w", self._M2)
+        act, d = claim_reform(ctx)
+        self.assertEqual(act, {"action": "peng", "tile": "8w"})
+        self.assertEqual(d, "7b")
+        self.assertEqual(SmartV5Policy().decide_claim(ctx), {"action": "peng", "tile": "8w"})
+
+    def test_retune_never_narrows_the_wait(self):
+        """`_retune_ok`：副露换听只收「持平/变宽」，变窄一律拦。"""
+        from hzbot.strategy.claim import _retune_ok
+
+        ids = L(self._CONC)
+        vis = tuple(_Z)
+        peng = {"kind": "peng", "tiles": ["7b"] * 3}
+        rem = list(ids)
+        for _ in range(2):
+            rem.remove(parse(["7b"])[0])
+        # 弃 8w 后听口只剩 7b/8w（窄）→ 拦
+        self.assertFalse(_retune_ok(ids, self._M2, rem, parse(["8w"])[0], vis, 3, peng))
+
+
 # ---------------------------------------------------------------- 预置弃张残留防护
 
 class StaleForcedDiscardTest(unittest.TestCase):
