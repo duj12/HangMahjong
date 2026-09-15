@@ -21,9 +21,11 @@ import os
 import random
 import unittest
 
+from hzbot.engine.eval_hand import shanten, tenpai_waits
 from hzbot.engine.tiles import BAI, ids2codes, parse
 from hzbot.strategy.base import HuCtx
-from hzbot.strategy.claim import ClaimCtx, claim_reform, drift_claim, reform_to_tanki
+from hzbot.strategy.claim import (ClaimCtx, _tanki_wait, claim_reform, drift_claim,
+                                  reform_to_tanki)
 from hzbot.strategy.ev import (K1_LIVE_HALF, K1_LIVE_THIRD, TOTAL_LIVE_WALL,
                                 chase_baotou, k1_allowed)
 from hzbot.strategy.seven import (pair_units, pick_discard_seven_v5,
@@ -31,7 +33,8 @@ from hzbot.strategy.seven import (pair_units, pick_discard_seven_v5,
 from hzbot.strategy.smart import (SmartV3Policy, SmartV5Policy, SmartV5NoDrift,
                                   SmartV5NoK1, SmartV5NoSevenDiscard,
                                   SmartV5NoSevenLock, SmartV5NoTanki,
-                                  _pick_discard_v3, _pick_discard_v5)
+                                  _pick_discard_v3, _pick_discard_v5,
+                                  _wait_nonwhite, _wait_quality)
 
 _Z = [0] * 34
 # 活墙 = 84 − 20 = 64（局初满墙）→ §3/§4a 的门限 32、§4b 的 43 都满足
@@ -53,13 +56,13 @@ def C(s):
 
 
 def _claim(conc, tile, melds=(), visible=None, up=True, wall=84, tail=20,
-           catch=False, cc=0) -> ClaimCtx:
+           catch=False, cc=0, is_dealer=False) -> ClaimCtx:
     """`conc` 可传紧凑码串（``"5b5b7b7b"``）或码串列表。"""
     codes = conc if isinstance(conc, (list, tuple)) else C(conc)
     return ClaimCtx(conc=tuple(codes), melds=tuple(melds),
                     tile=parse([tile])[0], visible=tuple(visible or _Z),
                     wall_remaining=wall, tail=tail, catch_play=catch,
-                    up_player=up, chi_count=cc)
+                    up_player=up, chi_count=cc, is_dealer=is_dealer)
 
 
 def _m(*runs):
@@ -80,13 +83,19 @@ def _hu(hand, *, wall=84, tail=20, is_dealer=False, pending=False, drawn_white=F
 
 
 class _Board:
-    """`decide(board)` 的最小桩：够 `SmartPolicy.decide` 走完 `_forced_discard` 分支。"""
+    """`decide(board)` 的最小桩：够 `SmartPolicy.decide` 走完 `_forced_discard` 分支。
 
-    def __init__(self, hand_codes, melds=()):
+    `seat`/`dealer` 默认「本座 0、庄家 -1」= **非庄**，与加这两个字段之前的
+    `_board_is_dealer` 取不到值 → False 的行为一致，既有用例不受影响。
+    """
+
+    def __init__(self, hand_codes, melds=(), seat=0, dealer=-1):
         self.my_hand = list(hand_codes)
         self.my_melds = list(melds)
         self.catch_play = False
         self.drawn_tile = None
+        self.seat = seat
+        self.dealer = dealer
 
     def is_my_turn(self):
         return True
@@ -348,6 +357,170 @@ class V5TankiReformTest(unittest.TestCase):
         self.assertIsNone(p._forced_discard)
 
 
+# ---------------------------------------------------------------- §3 弃牌侧（真单骑优先）
+
+class V5TankiDiscardTest(unittest.TestCase):
+    """§3 弃牌侧：闲家听牌态「真单骑优先」，为后手「摸白 → 爆头」保住 4面子+白。
+
+    判据 = ``ratio × 单骑非白存量 >= 最优非白存量``（用户 2026-09-16 口径），
+    口径与取舍见 docs/STRATEGY §9.3。
+    """
+
+    # 用户 2026-09-16 原例：雀头 5t5t 自摸到第 3 张成刻子
+    _CASE = "1w2w3w4w5w6w7b8b9b5t5t5t2t3t"
+    _CASE_TANKI = "1w2w3w4w5w6w7b8b9b5t5t5t3t"   # 弃 2t 之后的 13 张单骑形
+
+    def _pick(self, hand, *, is_dealer=False, pub=None, v5=None):
+        p = v5 if v5 is not None else SmartV5Policy()
+        t = _pick_discard_v5(L(hand), [], list(pub if pub is not None else _Z),
+                             v5=p, is_dealer=is_dealer)
+        return ids2codes([t])[0]
+
+    def _v3(self, hand):
+        return ids2codes([_pick_discard_v3(L(hand), [], list(_Z))])[0]
+
+    def test_non_dealer_prefers_tanki(self):
+        """闲家弃 2t → 保留 5t5t5t 成面子、走 4面子+3t 真单骑；v3 弃 5t 走两面。"""
+        self.assertEqual(self._pick(self._CASE), "2t")
+        self.assertEqual(self._v3(self._CASE), "5t")
+
+    def test_dealer_exempt(self):
+        """庄家豁免（庄胡 ×8 求稳）→ 与 v3 同选，不追单骑。"""
+        self.assertEqual(self._pick(self._CASE, is_dealer=True), "5t")
+
+    def test_switch_off_falls_back_to_v3(self):
+        p = SmartV5Policy()
+        p.tanki_reform_enabled = False
+        self.assertEqual(self._pick(self._CASE, v5=p), self._v3(self._CASE))
+
+    def test_white_dead_falls_back(self):
+        """白绝张 → 爆头路径不存在 → 回退 v3。"""
+        pub = list(_Z)
+        pub[BAI] = 4
+        self.assertEqual(self._pick(self._CASE, pub=pub), "5t")
+
+    def test_non_tenpai_falls_back(self):
+        """非听牌手（向听 1）→ 回退 v3。"""
+        hand = "1w2w3w5w6w7b8b9b5t5t5t2t3t东"   # 缺一张，1 向听
+        self.assertEqual(self._pick(hand), self._v3(hand))
+
+    def test_claim_side_dealer_exempt(self):
+        """§3 副露侧同样豁免庄家：同一手牌闲家碰、庄家不碰。"""
+        tile = "5b"
+        for want_dealer, label in ((False, "闲家应转单骑"), (True, "庄家应豁免")):
+            ctx = _claim("5b5b7b7b", tile, _M3, is_dealer=want_dealer)
+            act = SmartV5Policy().decide_claim(ctx)
+            if want_dealer:
+                self.assertIsNone(act, label)
+            else:
+                self.assertEqual(act, {"action": "peng", "tile": tile}, label)
+
+    def test_board_plumbing_carries_dealer(self):
+        """`decide(board)` → `_discard_kwargs(board)` 必须真把庄位传进弃牌函数。
+
+        这是本次改动最易漏的一环：`_board_is_dealer` 取不到值就回落 False（不豁免），
+        所以「线上庄家漏豁免」不会报错、只会静默少豁免。此处走完整 `decide` 路径钉住。
+        """
+        p = SmartV5Policy()
+        hand = C(self._CASE)
+        # 闲家（seat=0, dealer=1）→ 追单骑
+        got = p.decide(_Board(hand, seat=0, dealer=1))
+        self.assertEqual(got, {"action": "discard", "tile": "2t"})
+        # 庄家（seat=0, dealer=0）→ 豁免，回退 v3
+        got = p.decide(_Board(hand, seat=0, dealer=0))
+        self.assertEqual(got, {"action": "discard", "tile": "5t"})
+
+    def test_board_without_seat_falls_back_unexempted(self):
+        """板子没有 `seat`/`dealer`（老桩/离线直调）→ 视为非庄，不豁免。"""
+        class _NoSeat:
+            my_hand = C(V5TankiDiscardTest._CASE)
+            my_melds = ()
+            catch_play = False
+            drawn_tile = None
+
+            def is_my_turn(self):
+                return True
+
+            def visible_counts(self):
+                return list(_Z)
+
+        got = SmartV5Policy().decide(_NoSeat())
+        self.assertEqual(got, {"action": "discard", "tile": "2t"})
+
+    def test_wait_nonwhite_excludes_white(self):
+        """`_wait_nonwhite` 必须排除白 —— 判据口径的根。
+
+        含白口径下同一形是 11 vs 12，`2×11>=12` 成立 → 会把「两面满 8 张」也判成
+        该换单骑，与用户「两面 8 张 / 单骑 3 张 → 不换」的口径相反（见 §9.3）。
+        """
+        after = L(self._CASE_TANKI)
+        self.assertEqual(_wait_nonwhite(after, [], _Z), 7)    # 3t×3 + 4t×4
+        self.assertEqual(_wait_quality(after, [], _Z), 11)    # 再加 白×4
+
+    @staticmethod
+    def _best_nonwhite(ids):
+        """与 `_pick_discard_v3` 同口径的最优候选非白存量（只取 0 向听候选）。"""
+        best, keep = 1 << 30, []
+        for t in sorted(set(ids)):
+            if t == BAI:
+                continue
+            after = list(ids)
+            after.remove(t)
+            if len(after) != 13:
+                continue
+            s = shanten(after, []).best
+            if s < best:
+                best, keep = s, [after]
+            elif s == best:
+                keep.append(after)
+        return max((_wait_nonwhite(a, [], _Z) for a in keep), default=0)
+
+    def test_followup_never_breaks_tenpai_and_respects_formula(self):
+        """后继摸牌：规则要么不触发（回退 v3），要么触发时必须过判据公式。
+
+        防「换单骑后锁死 / 为单骑牺牲过多」这类回归（用户 2026-09-16 追问：
+        后续会不会更新成更宽的听口）。同时钉住「规则不是空转」——至少触发一次。
+        """
+        p = SmartV5Policy()
+        fired = 0
+        for code in ids2codes(range(34)):
+            if code == BAI:
+                continue
+            ids = L(self._CASE_TANKI + code)
+            got = _pick_discard_v5(ids, [], list(_Z), v5=p, is_dealer=False)
+            after = list(ids)
+            after.remove(got)
+            self.assertEqual(shanten(after, []).best, 0,
+                             f"摸 {code} 后规则破坏了听牌")
+            if got == _pick_discard_v3(ids, [], _Z):
+                continue
+            fired += 1
+            self.assertIsNotNone(_tanki_wait(after, []),
+                                 f"摸 {code}：非真单骑候选却改选")
+            self.assertGreaterEqual(2 * _wait_nonwhite(after, [], _Z),
+                                    self._best_nonwhite(ids),
+                                    f"摸 {code}：触发但不满足判据公式")
+        self.assertGreater(fired, 0, "规则一次都没触发 —— 该测试失去意义")
+
+    def test_ratio_is_env_tunable(self):
+        """`HZ_V5_TANKI_RATIO` 类级读入 `_tanki_ratio`（消融/调参用）。"""
+        import importlib
+        import os
+
+        import hzbot.strategy.smart as sm
+        old = os.environ.get("HZ_V5_TANKI_RATIO")
+        os.environ["HZ_V5_TANKI_RATIO"] = "3"
+        try:
+            importlib.reload(sm)
+            self.assertEqual(sm.SmartV5Policy()._tanki_ratio, 3)
+        finally:
+            if old is None:
+                os.environ.pop("HZ_V5_TANKI_RATIO", None)
+            else:
+                os.environ["HZ_V5_TANKI_RATIO"] = old
+            importlib.reload(sm)
+
+
 # ---------------------------------------------------------------- §4 k1 分档门
 
 class V5K1GateTest(unittest.TestCase):
@@ -376,19 +549,35 @@ class V5K1GateTest(unittest.TestCase):
     # 仅 k1（无 k0）的平胡听手，2 白（沿用 test_badcases 的 _K1 fixture）
     _K1 = "1w1w1w4b5b6b8b9b3t3t7t8t白白"
 
+    @staticmethod
+    def _v5_k1():
+        """k1 自 2026-09-16 起**默认关** → 测 k1 行为必须显式打开。
+
+        ⚠️ 别再退回裸 `SmartV5Policy()`：默认关之后，所有「期望弃胡」的断言会因
+        k1 静默不触发而**假通过**（本文件头部第 16 行记过同类坑）。
+        """
+        p = SmartV5Policy()
+        p.k1_enabled = True
+        return p
+
+    def test_k1_is_off_by_default(self):
+        """2026-09-16 口径：k1 默认关 —— 它是 v5 唯一的默认拒胡来源，真服净亏 −0.645 分/局。"""
+        self.assertFalse(SmartV5Policy().k1_enabled)
+        self.assertEqual(SmartV5Policy().decide_hu(_hu(self._K1)), "hu")
+
     def test_v5_does_k1_for_non_dealer(self):
         """闲家 2 白 + 活墙 64 ≥43 → 弃胡追（v3 默认直接胡）。"""
-        r = SmartV5Policy().decide_hu(_hu(self._K1))
+        r = self._v5_k1().decide_hu(_hu(self._K1))
         self.assertEqual(r["action"], "pass")
         self.assertEqual(SmartV3Policy().decide_hu(_hu(self._K1)), "hu")
 
     def test_v5_does_not_k1_for_dealer_at_2_white(self):
         """庄家 2 白 → 不做 k1（庄胡 ×8 求稳）。"""
-        self.assertEqual(SmartV5Policy().decide_hu(_hu(self._K1, is_dealer=True)), "hu")
+        self.assertEqual(self._v5_k1().decide_hu(_hu(self._K1, is_dealer=True)), "hu")
 
     def test_v5_respects_wall_gate_for_two_white(self):
         """闲家 2 白但活墙 42 <43 → 直接胡。"""
-        self.assertEqual(SmartV5Policy().decide_hu(
+        self.assertEqual(self._v5_k1().decide_hu(
             _hu(self._K1, wall=62, tail=20)), "hu")     # 活墙 42
 
     def test_v3_unchanged_by_default(self):
@@ -419,7 +608,7 @@ class V5K1GateTest(unittest.TestCase):
         """对手有人 3 副露及以上 → 自摸直接胡；最多 2 副露 → 照常追。"""
         for opp, want_chase in [((0, 0, 0), True), ((2, 1, 0), True), ((2, 2, 2), True),
                                 ((3, 0, 0), False), ((2, 2, 3), False), ((0, 0, 4), False)]:
-            got = SmartV5Policy().decide_hu(self._hu_opp(opp))
+            got = self._v5_k1().decide_hu(self._hu_opp(opp))
             if want_chase:
                 self.assertEqual(got["action"], "pass", f"opp={opp}")
             else:
@@ -427,30 +616,35 @@ class V5K1GateTest(unittest.TestCase):
 
     def test_opp_gate_overrides_wall_depth(self):
         """**不管还剩多少牌墙**：活墙 84（局初满墙）但对手 3 副露 → 也必须直接胡。"""
-        self.assertEqual(SmartV5Policy().decide_hu(self._hu_opp((3, 0, 0), wall=84)), "hu")
-        self.assertEqual(SmartV5Policy().decide_hu(self._hu_opp((2, 2, 2), wall=84))["action"],
+        self.assertEqual(self._v5_k1().decide_hu(self._hu_opp((3, 0, 0), wall=84)), "hu")
+        self.assertEqual(self._v5_k1().decide_hu(self._hu_opp((2, 2, 2), wall=84))["action"],
                          "pass")
 
     def test_opp_gate_does_not_touch_v3(self):
         self.assertEqual(SmartV3Policy().decide_hu(self._hu_opp((4, 4, 4))), "hu")
 
     def test_opp_gate_env_escape(self):
-        """`HZ_V5_K1_OPP=0` 关掉这道附加门（消融用）。"""
+        """`HZ_V5_K1_OPP=0` 关掉这道附加门（消融用）。
+
+        k1 本身自 2026-09-16 默认关，这里要一并 `HZ_V5_K1=1` 才谈得上「门是否生效」。
+        """
         import importlib
 
         import hzbot.strategy.smart as sm
-        old = os.environ.get("HZ_V5_K1_OPP")
-        os.environ["HZ_V5_K1_OPP"] = "0"
+        old = {k: os.environ.get(k) for k in ("HZ_V5_K1_OPP", "HZ_V5_K1")}
+        os.environ.update({"HZ_V5_K1_OPP": "0", "HZ_V5_K1": "1"})
         try:
             importlib.reload(sm)
             p = sm.SmartV5Policy()
+            self.assertTrue(p.k1_enabled)
             self.assertFalse(p.k1_opp_gate)
             self.assertEqual(p.decide_hu(self._hu_opp((4, 4, 4)))["action"], "pass")
         finally:
-            if old is None:
-                os.environ.pop("HZ_V5_K1_OPP", None)
-            else:
-                os.environ["HZ_V5_K1_OPP"] = old
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
             importlib.reload(sm)
 
 

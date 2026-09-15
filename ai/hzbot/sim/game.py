@@ -191,6 +191,7 @@ class _Game:
             catch_play=self.catch_active,
             up_player=((self.last_discarder + 1) % 4 == seat_idx),
             chi_count=sum(1 for m in seat.melds if m.get("kind") == "chi"),
+            is_dealer=(seat_idx == self.dealer),
         )
 
     def _gang_candidates(self, seat_idx: int) -> list[tuple[str, str]]:

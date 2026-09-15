@@ -1173,6 +1173,7 @@ class GamePlayer:
             catch_play=self.catch_discarder >= 0,
             up_player=((ev.get("seat", -1) + 1) % 4 == self.seat),
             chi_count=sum(1 for md in self.melds if md.get("kind") == "chi"),
+            is_dealer=(self._dealer == self.seat),
         )
 
     def _gang_ctx(self, turn: _Turn, cands):

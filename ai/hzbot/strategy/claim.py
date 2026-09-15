@@ -75,6 +75,10 @@ class ClaimCtx:
     catch_play: bool
     up_player: bool                 # 出牌者为本座上一家（只有它可吃）
     chi_count: int                  # 已有 chi 摊数
+    # 本局本座是否为庄（与 base.HuCtx.is_dealer 同语义）。v5 §3 的庄家豁免用：
+    # 庄胡 ×8 求稳，不做「转单骑」这类投机（用户 2026-09-16）。默认 False =
+    # 不豁免，旧调用方（未填该字段）行为逐字节不变。
+    is_dealer: bool = False
 
 
 @dataclass(frozen=True)

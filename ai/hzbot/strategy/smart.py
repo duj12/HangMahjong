@@ -45,6 +45,25 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _board_is_dealer(board) -> bool:
+    """board 的庄位是否为本座。
+
+    net（`hzbot/net/state.py` 的 Board）与 sim（`hzbot/sim/board_view.py` 的 BoardView）
+    两侧都暴露 ``seat`` / ``dealer``。取不到（离线直调、测试桩）→ False =
+    **不豁免**，退回各自策略的旧行为。
+    """
+    if board is None:
+        return False
+    seat = getattr(board, "seat", None)
+    dealer = getattr(board, "dealer", None)
+    if seat is None or dealer is None:
+        return False
+    try:
+        return int(seat) >= 0 and int(seat) == int(dealer)
+    except (TypeError, ValueError):
+        return False
+
+
 def _pub_counts(board):
     """统一取公开计数：本地模拟器 BoardView 走 visible_counts()；真服 _Turn 走 pub_counts。"""
     f = getattr(board, "visible_counts", None)
@@ -94,14 +113,17 @@ class SmartPolicy(Policy):
         fn = {"v2": _pick_discard_v2, "v3": _pick_discard_v3, "v4": _pick_discard_v4,
               "v5": _pick_discard_v5}[eff]
         t = fn(ids, melds, pub, hold, ctx=self._mortal_pick(board),
-               shape=getattr(self, "shape_key", True), **self._discard_kwargs())
+               shape=getattr(self, "shape_key", True), **self._discard_kwargs(board))
         if t is None:
             return {"action": "discard", "tile": hand[-1]}
         return {"action": "discard", "tile": ids2codes([t])[0]}
 
-    def _discard_kwargs(self) -> dict:
-        """给弃牌函数注入实例级配置（默认无）。smart5 覆盖为 ``{"v5": self}``——
-        让 ``_pick_discard_v5`` 能读实例上的开关与平手随机流（与 `shape_key` 同款思路）。"""
+    def _discard_kwargs(self, board=None) -> dict:
+        """给弃牌函数注入实例级配置（默认无）。smart5 覆盖为 ``{"v5": self, ...}``——
+        让 ``_pick_discard_v5`` 能读实例上的开关、平手随机流与庄位（与 `shape_key` 同款思路）。
+
+        ``board`` 可为 None（测试/离线直调）→ 取不到就回落默认值。
+        """
         return {}
 
     def _mortal_pick(self, board):
@@ -358,9 +380,13 @@ class SmartV5Policy(SmartV3Policy):
       取消 v3 那条「有自然刻子且无白可以碰」的例外。
     - **§2 七对弃牌**：存量优先（先弃存量最少的），分档 5→4/6→3/7→2/8→1/9→字牌，
       同级同存量随机；刻子默认保留，仅「第 4 张已被打出 + 无白 + 已七对听牌」时切刻子改单骑。
-    - **§3 听牌单骑转化**：活墙 >= 32（牌局一半前），听牌态可碰雀头 / 吃成面子 → 拆一搭转单骑。
-    - **§4 k1 分档门**：白>=3 活墙>=32（庄闲都做）；白 1~2 活墙>=43（仅闲家）；
-      **且对手没人超过 2 副露**（有人 3 副露及以上 → 自摸直接胡，与墙深无关）。
+    - **§3 转单骑（两侧，2026-09-16 补齐弃牌侧）**：
+      **副露侧**（`reform_to_tanki`）活墙 >= 32、听牌态可碰雀头 / 吃成面子 → 拆一搭转单骑；
+      **弃牌侧**（`_tanki_discard`）听牌态存在真单骑弃张且
+      `_tanki_ratio × 单骑非白存量 >= 最优非白存量` 时取单骑 —— 为后手「摸白 → 爆头」
+      保住 4面子+白 的结构。**两侧都只对闲家生效**（庄胡 ×8 求稳）。
+    - **§4 k1 分档门**（**默认关**，2026-09-16 改）：白>=3 活墙>=32（庄闲都做）；
+      白 1~2 活墙>=43（仅闲家）；**且对手没人超过 2 副露**（有人 3 副露及以上 → 自摸直接胡）。
     - **§5 爆头听飘财副露**：爆头听时若副露后切白仍任意即胡且还有摸牌机会 → 吃/碰记飘（×2）。
 
     与 v3 的关系：**`SmartV3Policy` 行为零变化**，v5 只做三处增补（派发表加 `"v5"`、
@@ -377,8 +403,12 @@ class SmartV5Policy(SmartV3Policy):
     # §3 听牌单骑转化 / §5 爆头听飘财副露
     tanki_reform_enabled = os.environ.get("HZ_V5_TANKI") != "0"
     drift_claim_enabled = os.environ.get("HZ_V5_DRIFT") != "0"
-    # §4 k1（`HZ_K1=0` 亦全局关，与 v3 共用语义）
-    k1_enabled = (os.environ.get("HZ_V5_K1", "1") != "0"
+    # §4 k1（`HZ_K1=0` 亦全局关）。
+    # 2026-09-16 起**默认关**：真服自由对战实测 k1 是 v5 唯一的默认拒胡来源 ——
+    # v5 拒胡/局 0.198 = v3（0.042~0.057）的约 3.9 倍，净亏 −0.645 分/局（36 轮/351 桌）。
+    # 要复现旧行为显式 `HZ_V5_K1=1`。注意 v3 的 `HZ_K1` 是**正向**开关（`=="1"` 才开），
+    # 这里的 `HZ_K1=0` 只作全局否决，别把两者语义混了。
+    k1_enabled = (os.environ.get("HZ_V5_K1", "0") != "0"
                   and os.environ.get("HZ_K1") != "0")
     # §4 附加门（用户 2026-09-14）：对手最多允许多少副露。有人超过就自摸直接胡，与墙深无关。
     k1_opp_gate = os.environ.get("HZ_V5_K1_OPP") != "0"
@@ -387,9 +417,12 @@ class SmartV5Policy(SmartV3Policy):
     k1_live_third = _env_int("HZ_V5_K1_LIVE_THIRD", K1_LIVE_THIRD)
     _k1_min_white = 1                 # §4 把 ev.chase_baotou 的白数下限放宽到 1
     _seed = _env_int("HZ_V5_SEED", 0)
+    # §3 弃牌侧的判据倍率：`ratio × 单骑非白存量 >= 最优非白存量` 就取单骑。
+    # 2 = 用户 2026-09-16 口径（两面 4/单骑 2 → 4>=4 换；两面 8/单骑 3 → 6<8 不换）。
+    _tanki_ratio = _env_int("HZ_V5_TANKI_RATIO", 2)
 
-    def _discard_kwargs(self):
-        return {"v5": self}
+    def _discard_kwargs(self, board=None):
+        return {"v5": self, "is_dealer": _board_is_dealer(board)}
 
     def _tie_rng(self, ids, pub):
         """§2 平手弃张的**确定性**伪随机流：种子 = `HZ_V5_SEED` ⊕ 手牌/可见张指纹。
@@ -410,6 +443,9 @@ class SmartV5Policy(SmartV3Policy):
 
         §5 排最前是因为"飘"是 ×2 的**升级**，优先于其它任何副露考虑（它本身只在
         **已在爆头听**时生效，不会抢走普通局面的副露）。
+
+        **§3 庄家豁免**（用户 2026-09-16）：庄胡 ×8 求稳，庄家不做「转单骑」这类投机，
+        只有闲家才追单骑 —— 与 §3 弃牌侧、以及 v3 既有的「非庄才做 k1」同一条口径。
         """
         if self.drift_claim_enabled:
             act = self._v5_emit(*drift_claim(ctx))
@@ -426,7 +462,8 @@ class SmartV5Policy(SmartV3Policy):
         if (self.seven_lock_enabled and not reaches_baotou
                 and seven_lock(parse(ctx.conc), has_meld=bool(ctx.melds))):
             return None
-        if self.tanki_reform_enabled and not reaches_baotou:
+        if (self.tanki_reform_enabled and not reaches_baotou
+                and not getattr(ctx, "is_dealer", False)):
             act = self._v5_emit(*reform_to_tanki(ctx))
             if act:
                 return act
@@ -531,6 +568,89 @@ def _wait_quality(after_ids, melds, pub) -> int:
     for w in tenpai_waits(after_ids, melds):
         tot += max(0, 4 - pub[w] - own[w])
     return tot
+
+
+def _wait_nonwhite(after_ids, melds, pub) -> int:
+    """``_wait_quality`` 的**排除财神**版：只数非白听口的存量。
+
+    v5 §3 弃牌侧（真单骑优先）用。白是百搭、两侧都能胡，计入会把比值压平到失真：
+    用户口径「两面 8 张 / 单骑 3 张」里的 8 是**经典两面张数 = 不含白**，
+    含白会变成 12 vs 7、`2×7≥12` 反而成立 → 变成「两面满 8 张也去追单骑」，
+    与口径相反（见 docs/STRATEGY §9.3）。
+    """
+    own = counts(after_ids)
+    tot = 0
+    for w in tenpai_waits(after_ids, melds):
+        if w == BAI:
+            continue
+        tot += max(0, 4 - pub[w] - own[w])
+    return tot
+
+
+def _tanki_discard(ids, melds, pub, hold=None, shape=None,
+                   is_dealer=False, ratio=2):
+    """(v5 §3 弃牌侧) 听牌态「真单骑优先」：为后手「摸白 → 爆头」保住 4面子+白 的结构。
+
+    背景（用户 2026-09-16）：`1w2w3w4w5w6w7b8b9b5t5t5t2t3t`，v3 弃 `5t` 退回
+    「雀头+搭子」形（听 1t/4t/白，存量 12）；但那条路摸到白是**直接平胡**，
+    没有任何弃张能进「摸任意即胡」。弃 `2t` 保留 `5t5t5t` 成面子、走 `4面子+3t`
+    真单骑形，摸到白可 k0 弃 `3t` → 4面子+白 = 爆头（×2 起），存量只掉到 11。
+
+    判据（用户口径）：**`ratio × 单骑非白存量 >= 最优非白存量`** 就取单骑。
+    例：两面 4 / 单骑 2 → `4>=4` 换；两面 8 / 单骑 3 → `6<8` 不换（鱼形 ≤4 张是该式特例）。
+
+    这是**持续**判据、非一次性转换：`decide()` 每次摸牌都重新枚举，后继若开出
+    真正更宽的听口，`最优非白` 上升、规则自动不触发（切两面的代价是拆掉刻子、
+    爆头路径关闭 —— 判据门槛就是该取舍的定价）。
+
+    返回要打出的牌 id；`None` = 本条不适用 → 调用方回退 `_pick_discard_v3`。
+    """
+    from hzbot.strategy.claim import _tanki_wait
+
+    if is_dealer:
+        return None                      # 庄家豁免：庄胡 ×8，纯牌效（用户 2026-09-16）
+    if pub[BAI] >= 4:
+        return None                      # 白绝张 → 爆头路径不存在
+    # 刻意**不设墙深门**（§3 副露侧有 `TANKI_LIVE_MIN`）：那需要 tail（牌底 20 张），
+    # 而 tail 是 net 侧 `_infer_wall_tail` 的运行时自校准产物、sim 没有；跨引擎对齐
+    # 的收益不抵风险。触发条件（真单骑 + 白活着 + 听牌态）本身已够窄。
+
+    # 候选枚举与早退口径**逐字对齐** `_pick_discard_v3` 的候选段：任一处走不通都
+    # 直接 None 交给 v3，绝不在候选集上自作主张。改了 v3 那段请同步这里。
+    m = len(melds)
+    held = set(hold or ())
+    cands = [t for t in sorted(set(ids)) if t != BAI and t not in held]
+    if not cands:
+        cands = [t for t in sorted(set(ids)) if t != BAI]
+    if not cands:
+        return None
+    cands = _narrow_cands(ids, melds, cands, shape)
+    best = 1 << 30
+    keep = []
+    for t in cands:
+        after = ids[:]
+        after.remove(t)
+        if len(after) != 13 - 3 * m:
+            continue
+        s = shanten(after, melds).best
+        if s < best:
+            best, keep = s, [(t, after)]
+        elif s == best:
+            keep.append((t, after))
+    if best != 0 or not keep:
+        return None                      # 只在听牌态生效，其余整体交给 v3
+    # 真单骑候选（复用 §3 副露侧的原语，不另写形状分析）
+    tanki = [(t, a) for t, a in keep if _tanki_wait(a, melds) is not None]
+    if not tanki:
+        return None
+    best_q = max(_wait_nonwhite(a, melds, pub) for _, a in keep)
+    qualified = [(t, a) for t, a in tanki if ratio * _wait_nonwhite(a, melds, pub) >= best_q]
+    if not qualified:
+        return None
+    # 合格集内用 v3 同款键取最优（单骑之间自然选存量更多的）
+    return max(qualified, key=lambda kv: (_wait_quality(kv[1], melds, pub),
+                                          blocks.cut_priority(kv[0]),
+                                          _struct_score(kv[1], pub)))[0]
 
 
 def _advance_sum(after_ids, melds, pub) -> int:
@@ -889,17 +1009,21 @@ def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None, shape=None):
     return max(tied, key=lambda kv: _tiebreak_key(kv[0], kv[1], melds, pub, shape))[0]
 
 
-def _pick_discard_v5(ids, melds, pub, hold=None, ctx=None, shape=None, v5=None):
-    """(v5) v3 弃牌骨架 + 七对路线分叉（§2）。
+def _pick_discard_v5(ids, melds, pub, hold=None, ctx=None, shape=None, v5=None,
+                     is_dealer=False):
+    """(v5) v3 弃牌骨架 + 七对路线分叉（§2）+ 真单骑优先（§3 弃牌侧）。
 
-    与 v3 的**唯一**分歧：门清且处于七对路线（`seven.seven_lock`）时，弃牌改由
-    `seven.pick_discard_seven_v5` 按「存量升序 → 弃张优先级升序 → 平手随机」决定。
-    该函数返回 None（退化形：无单张可切，全是对/刻/杠）时**回退 v3** —— 强行按七对
-    规则会拆对子、自损向听。其余情况（含已副露、非七对）**逐字**走 `_pick_discard_v3`。
+    与 v3 的两处分歧，任一命中就接管，否则**逐字**走 `_pick_discard_v3`：
+
+    - **§2**：门清且处于七对路线（`seven.seven_lock`）→ `seven.pick_discard_seven_v5`
+      按「存量升序 → 弃张优先级升序 → 平手随机」决定；返回 None（退化形）时回退。
+    - **§3 弃牌侧**：听牌态 + 闲家 + 白还活着 → `_tanki_discard` 在「真单骑形」与
+      「最优听牌」之间按 `ratio × 单骑非白 >= 最优非白` 取向。
 
     签名与 `_pick_discard_v3` 保持位置参数一致（`tools/shape_analyze.py`、
     `mortal/probe.py` 与 tests 都按位置调用）。``v5`` 是策略实例（取 §2 的开关与
-    平手随机流），为 None 时退化为纯 v3。
+    平手随机流），为 None 时退化为纯 v3；``is_dealer`` 由
+    `SmartV5Policy._discard_kwargs` 从 board 注入（v2/v3/v4 拿不到、也不需要）。
     """
     if v5 is not None and getattr(v5, "seven_discard_enabled", True) and not melds:
         if seven_lock(ids):
@@ -908,6 +1032,12 @@ def _pick_discard_v5(ids, melds, pub, hold=None, ctx=None, shape=None, v5=None):
             t = pick_discard_seven_v5(ids, pub, rng=v5._tie_rng(ids, pub))
             if t is not None and t not in set(hold or ()):
                 return t
+    if v5 is not None and getattr(v5, "tanki_reform_enabled", True):
+        t = _tanki_discard(ids, melds, pub, hold, shape,
+                           is_dealer=is_dealer,
+                           ratio=getattr(v5, "_tanki_ratio", 2))
+        if t is not None and t not in set(hold or ()):
+            return t
     return _pick_discard_v3(ids, melds, pub, hold, ctx, shape)
 
 
