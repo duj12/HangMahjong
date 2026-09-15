@@ -3,8 +3,15 @@
 #
 #   ./run_free_forever.sh [日志目录]     日志目录默认 logs/free_forever_<日期>_<时分>
 #
-# 停止：touch <日志目录>/STOP  → 当前轮打完后不再开新轮（轮间检查，不打断在跑的那一局）
-#       急停：pkill -f run_free_forever.sh; pkill -f hzbot.main_free
+# 停止（**只停循环，不动正在跑的那一局**）——三种都行，效果一样：
+#   1) ./stop_free.sh [日志目录]                 ← 推荐，最不容易出错
+#   2) touch <日志目录>/STOP
+#   3) kill <本脚本 pid>                          ← 脚本内 trap 会把它转成"置 STOP + 退循环"
+#
+#   ★ 正在跑的会话进程**忽略 SIGTERM**（PROTECT_SESSION=0 可关）⇒ 就算误敲
+#     `pkill -f hzbot.main_free` 也打不到它，那一轮一定打到底。
+#     只有 SIGKILL 能立刻掐断（`kill -9` / `pkill -9`）——**请别这么干**：
+#     掐断 = 该桌剩下几局由服务端摸切代打，直接损害平台分数且不可挽回。
 #
 # 三层保护：
 #   1) 开局前探 /api/me —— 不通就指数退避（30→600s 封顶），**不烧轮次**；
@@ -53,8 +60,19 @@ probe() {
 
 # 跑一轮会话，带看门狗。日志超过 STALL_SECS 秒没增长就杀掉重开。
 run_one_session() {
-  /usr/bin/caffeinate -dims "$PY" -m hzbot.main_free \
-      --tokens "$TOKEN_FILE" --policy "$POLICY" >> "$LOG" 2>&1 &
+  # ★ 会话进程**忽略 SIGTERM**（PROTECT_SESSION=0 可关）：外层的 `kill`、
+  #   甚至误用 `pkill -f hzbot.main_free`，都**打不到正在跑的这一轮** —— 它一定打到底。
+  #   要真停只能 SIGKILL（`kill -9` / `pkill -9`）；看门狗本来就 TERM 后 5s 补 KILL，不受影响。
+  #   理由：掐断会话 = 该桌剩下几局由**服务端摸切代打**，直接损害平台分数且不可挽回
+  #   （2026-09-15 两次踩过）。
+  if [ "${PROTECT_SESSION:-1}" = "1" ]; then
+    ( trap '' TERM
+      exec /usr/bin/caffeinate -dims "$PY" -m hzbot.main_free \
+        --tokens "$TOKEN_FILE" --policy "$POLICY" ) >> "$LOG" 2>&1 &
+  else
+    /usr/bin/caffeinate -dims "$PY" -m hzbot.main_free \
+        --tokens "$TOKEN_FILE" --policy "$POLICY" >> "$LOG" 2>&1 &
+  fi
   local pid=$! last=0 stall=0 size
   while kill -0 "$pid" 2>/dev/null; do
     sleep "$POLL_SECS"
@@ -64,10 +82,7 @@ run_one_session() {
       stall=$(( stall + POLL_SECS ))
       if [ "$stall" -ge "$STALL_SECS" ]; then
         echo "  ⚠ 看门狗：会话日志 ${stall}s 无增长 → 判定卡死，杀掉本会话重开" >> "$LOG"
-        pkill -TERM -P "$pid" 2>/dev/null      # caffeinate 的子进程 = python
-        kill -TERM "$pid" 2>/dev/null
-        sleep 5
-        pkill -KILL -P "$pid" 2>/dev/null
+        pkill -KILL -P "$pid" 2>/dev/null     # 子进程忽略 TERM → 直接 KILL
         kill -KILL "$pid" 2>/dev/null
         break
       fi
@@ -80,6 +95,15 @@ run_one_session() {
 
 START_TS=$(date +%s)
 round=0; fails=0; backoff=30
+
+# ★ 收到 TERM/INT（别人 `kill` 本脚本）→ **只置 STOP、只退循环**，绝不动正在跑的会话进程。
+#   这样"停外层的循环脚本"与"停正在跑的那一局"彻底解耦：前者随时可停，后者一定打到底。
+on_stop() {
+  touch "$STOP"
+  echo "---- $(date '+%F %T') 收到停止信号 → 已置 STOP：只停循环，等当前轮打完（不动会话进程）----" >> "$LOG"
+}
+trap on_stop TERM INT
+
 echo "================ 连续对战启动 $(date '+%F %T') · commit=$(git -C "$AI_DIR/.." rev-parse --short HEAD) · policy=$POLICY · 上限 ${MAX_HOURS}h ================" >> "$LOG"
 
 while :; do
