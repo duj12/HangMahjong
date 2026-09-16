@@ -41,6 +41,9 @@ MAX_FAIL="${MAX_FAIL:-30}"            # 连续失败上限（网络长时间不�
 MIN_ROUND_SEC="${MIN_ROUND_SEC:-90}"  # 单轮最短有效时长
 STALL_SECS="${STALL_SECS:-180}"       # 看门狗：日志多久无增长算卡死
 POLL_SECS="${POLL_SECS:-30}"          # 看门狗巡检间隔
+# 轮间节奏（按上一轮结算净分，用户 2026-09-16）：赢了立即开、输了先歇。
+WIN_GAP_SECS="${WIN_GAP_SECS:-20}"    # 上一轮净分 > 0 时的轮间间隔
+PENALTY_SECS="${PENALTY_SECS:-60}"    # 上一轮净分 ≤ 0 时的额外等待（=0 关闭该逻辑）
 
 cd "$AI_DIR" || { echo "找不到 $AI_DIR" >&2; exit 1; }
 
@@ -128,10 +131,16 @@ while :; do
   round=$(( round + 1 ))
   t0=$(date +%s)
   echo "================ 第 $round 轮开始 $(date '+%F %T') ================" >> "$LOG"
+  before=$(wc -l < "$LOG" 2>/dev/null | tr -d ' ' || echo 0)   # ★ 必须数**行号**（tail -n 用的是行号，
+                                                               #   用 grep -c 数"终局条数"会切错位置）
   run_one_session
   code=$?
   dt=$(( $(date +%s) - t0 ))
-  { echo "================ 第 $round 轮结束 $(date '+%F %T') exit=$code 耗时=${dt}s"; } >> "$LOG"
+  # 本轮 10 桌的结算净分之和（只看本轮开始之后新增的那几行）
+  net=$(tail -n +$((before + 1)) "$LOG" 2>/dev/null \
+        | awk '/终局 seat=/ { for (i=1; i<=NF; i++) if ($i ~ /^我净=/) { sub("我净=", "", $i); s += $i } }
+               END { print s + 0 }')
+  { echo "================ 第 $round 轮结束 $(date '+%F %T') exit=$code 耗时=${dt}s 本轮净分=${net}"; } >> "$LOG"
 
   if [ "$dt" -lt "$MIN_ROUND_SEC" ]; then
     round=$(( round - 1 ))
@@ -141,7 +150,19 @@ while :; do
     sleep "$backoff"; backoff=$(( backoff * 2 )); [ "$backoff" -gt 600 ] && backoff=600
   else
     fails=0; backoff=30
-    sleep 20
+    # 按上一轮结算决定下一轮的入席时机（用户 2026-09-16）：
+    #   本轮净分 > 0 → 立即进下一轮（只留 WIN_GAP_SECS 的常规间隔）
+    #   本轮净分 ≤ 0 → 先歇 PENALTY_SECS 再匹配，错开刚赢我们的那批人
+    # ⚠️ 匹配是**排队凑满 4 人**、看起来不按实力分档 ⇒ 这条改的是"排到谁"，
+    #    不是"对手强弱分布"。跑一段对照 `本轮净分=` 的日志能看出到底有没有用。
+    #    `PENALTY_SECS=0` 关掉（退化成固定 WIN_GAP_SECS）。
+    if [ "$net" -gt 0 ]; then
+      echo "  本轮净分 +${net} > 0 → 立即进下一轮（间隔 ${WIN_GAP_SECS}s）" >> "$LOG"
+      sleep "$WIN_GAP_SECS"
+    else
+      echo "  本轮净分 ${net} ≤ 0 → 延后 ${PENALTY_SECS}s 再匹配（错开对手）" >> "$LOG"
+      sleep "$PENALTY_SECS"
+    fi
   fi
 done
 
