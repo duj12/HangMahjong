@@ -588,3 +588,34 @@ class AlreadyBaotouNoClaimTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DriftNotGatedByPairShapeTest(unittest.TestCase):
+    """副露窗口的「白富余飘」**不受 `_standalone_pair` 限制**（2026-09-16 修）。
+
+    飘是 ×2 的**升级**，跟"那对子是不是独立块"毫无关系 —— 只要"副露后切白仍爆头"就该做。
+    曾把 §3 的单骑口径（「只碰双碰/雀头」）连带套到飘上：复合形对子改走吃还能兜住，
+    但**chi 不可用时（非上家 / 已吃满 2 摊）飘就直接丢了**。
+
+    反例：`白白白6b7b7b8b`（M=2，**爆头听**，`7b7b` 是复合形 `6778b` 的一块）
+    别家打 `7b` → 碰掉再弃 1 白仍任意即胡（`白白 + 678b`）⇒ 必须碰并记飘。
+    """
+
+    _M2 = [{"kind": "chi", "tiles": ["1w", "2w", "3w"]},
+           {"kind": "chi", "tiles": ["4w", "5w", "6w"]}]
+
+    def test_drift_survives_when_chi_unavailable(self):
+        for up, cc, why in ((True, 0, "上家可吃"), (False, 0, "非上家不能吃"),
+                            (True, 2, "已吃满 2 摊")):
+            ctx = _claim(["白", "白", "白", "6b", "7b", "7b", "8b"], "7b",
+                         melds=self._M2, up=up, cc=cc, wall=104)
+            act, d = claim_reform(ctx)
+            self.assertEqual(act, {"action": "peng", "tile": "7b"}, why)
+            self.assertEqual(d, "白", why)
+
+    def test_non_drift_melds_still_respect_pair_shape(self):
+        """不飘的场合（②③）**仍然**只碰独立对子 —— §3 口径没被打死。"""
+        # `88w + 6778b + 白` 打 7b：既不飘也不该换听 → 过
+        ctx = _claim(["8w", "8w", "6b", "7b", "7b", "8b", "白"], "7b",
+                     melds=self._M2, wall=104)
+        self.assertEqual(claim_reform(ctx), (None, None))

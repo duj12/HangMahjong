@@ -629,16 +629,15 @@ def claim_reform(ctx):
         return best_d
 
     # ---- peng：待牌成对子（对碰） ----
-    # ⚠️ 必须 `_standalone_pair`：只碰**独立成块**的对子（双碰听的两对 / 雀头）。
-    # 复合形状里的对子不许碰 —— 实测 `88w + 6778b + 白`（M=2）别家打 `7b`：
-    # 碰后弃 `8w` 仍听，但**听口从 7 种掉到 2 种**（`7b` 自握 3 张、`8w` 自握 1 张，
-    # 都快绝），而正确打法是等 `8w` 碰掉直接爆头（碰 8w → 弃 7b → 678b + 白 = 摸任意即胡）。
-    # 用户口径 2026-09-14：「我要碰的是双碰、以及雀头，不是直接碰这种中膨胀的形状」。
-    if ids.count(ctx.tile) >= 2 and _standalone_pair(ids, ctx.tile):
+    if ids.count(ctx.tile) >= 2:
         rem = list(ids)
         for _ in range(2):
             rem.remove(ctx.tile)
-        # 白富余飘优先：碰后弃 1 白仍“任意即胡(爆头)”→ 碰并切白记飘
+        # ---- ① 白富余飘优先：碰后弃 1 白仍“任意即胡(爆头)”→ 碰并切白记飘 ----
+        # ★ 这一支**不受 `_standalone_pair` 限制**：飘是 **×2 的升级**，跟"对子是不是独立块"
+        #   毫无关系 —— 只要"副露后切白仍爆头"就该做。2026-09-16 复核发现把它套进
+        #   `_standalone_pair` 是个回归：复合形对子要么改走吃（能兜住）、要么**直接丢掉飘**
+        #   （不是上家 / 已吃满 2 摊时 chi 不可用）。
         if rem.count(BAI) >= 1:
             _wa = list(rem)
             _wa.remove(BAI)
@@ -648,7 +647,13 @@ def claim_reform(ctx):
         # 而爆头听不吃不碰就立刻轮到自己摸且必胡。**但不 return**：同一张牌可能同时
         # 可碰可吃（手上有 5b5b 与 6b7b，别家打 5b），吃那一支也许能飘 → 交给 chi 分支；
         # 全部吃法都不飘才自然落回 (None, None)。
-        if not already:
+        #
+        # ②③（进爆头听 / 换听保听）**才**受 `_standalone_pair` 限制：只碰**独立成块**的对子
+        # （双碰听的两对 / 雀头）；复合形状里的对子不许碰（用户口径 2026-09-14：
+        # 「我要碰的是双碰、以及雀头，不是直接碰这种中膨胀的形状」）。反例 `88w + 6778b + 白`
+        # （M=2）别家打 `7b`：碰后弃 `8w` 仍听，但**听口从 7 种掉到 2 种**，而正解是等 `8w`
+        # 碰掉直接爆头（碰 8w → 弃 7b → 678b + 白 = 摸任意即胡）。
+        if not already and _standalone_pair(ids, ctx.tile):
             # ② 弃一张非白 → 立即任意即胡(爆头听)：副露后进爆头听，下一摸任意即胡
             _peng_meld = {"kind": "peng", "tiles": [tcode] * 3}
             for d in sorted(set(x for x in rem if x != BAI)):
