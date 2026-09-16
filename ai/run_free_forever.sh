@@ -41,9 +41,9 @@ MAX_FAIL="${MAX_FAIL:-30}"            # 连续失败上限（网络长时间不�
 MIN_ROUND_SEC="${MIN_ROUND_SEC:-90}"  # 单轮最短有效时长
 STALL_SECS="${STALL_SECS:-180}"       # 看门狗：日志多久无增长算卡死
 POLL_SECS="${POLL_SECS:-30}"          # 看门狗巡检间隔
-# 轮间节奏（按上一轮结算净分，用户 2026-09-16）：赢了立即开、输了先歇。
-WIN_GAP_SECS="${WIN_GAP_SECS:-20}"    # 上一轮净分 > 0 时的轮间间隔
-PENALTY_SECS="${PENALTY_SECS:-60}"    # 上一轮净分 ≤ 0 时的额外等待（=0 关闭该逻辑）
+# 轮间节奏（按上一轮结算净分，用户 2026-09-16）：赢了**不额外等**、输了等满 1 分钟。
+WIN_GAP_SECS="${WIN_GAP_SECS:-0}"     # 上一轮净分 > 0 时的轮间间隔（0 = 不额外等，直接进下一桌）
+PENALTY_SECS="${PENALTY_SECS:-60}"    # 上一轮净分 ≤ 0 时的等待（取代上面那个间隔；=0 关闭该逻辑）
 
 cd "$AI_DIR" || { echo "找不到 $AI_DIR" >&2; exit 1; }
 
@@ -150,17 +150,18 @@ while :; do
     sleep "$backoff"; backoff=$(( backoff * 2 )); [ "$backoff" -gt 600 ] && backoff=600
   else
     fails=0; backoff=30
-    # 按上一轮结算决定下一轮的入席时机（用户 2026-09-16）：
-    #   本轮净分 > 0 → 立即进下一轮（只留 WIN_GAP_SECS 的常规间隔）
-    #   本轮净分 ≤ 0 → 先歇 PENALTY_SECS 再匹配，错开刚赢我们的那批人
+    # 按上一轮结算决定下一轮的入席时机（用户 2026-09-16 口径）：
+    #   本轮净分 > 0 → **不额外等**（WIN_GAP_SECS，默认 0）= 直接进下一桌
+    #   本轮净分 ≤ 0 → 等 PENALTY_SECS（默认 60s）再匹配，错开刚赢我们的那批人
+    # 注：两条是**取代**关系，不是叠加 —— 负分只等 60s，不再叠那 0s/20s。
     # ⚠️ 匹配是**排队凑满 4 人**、看起来不按实力分档 ⇒ 这条改的是"排到谁"，
     #    不是"对手强弱分布"。跑一段对照 `本轮净分=` 的日志能看出到底有没有用。
     #    `PENALTY_SECS=0` 关掉（退化成固定 WIN_GAP_SECS）。
     if [ "$net" -gt 0 ]; then
-      echo "  本轮净分 +${net} > 0 → 立即进下一轮（间隔 ${WIN_GAP_SECS}s）" >> "$LOG"
+      echo "  本轮净分 +${net} > 0 → 不额外等（${WIN_GAP_SECS}s），直接进下一桌" >> "$LOG"
       sleep "$WIN_GAP_SECS"
     else
-      echo "  本轮净分 ${net} ≤ 0 → 延后 ${PENALTY_SECS}s 再匹配（错开对手）" >> "$LOG"
+      echo "  本轮净分 ${net} ≤ 0 → 等 ${PENALTY_SECS}s 再匹配（错开对手）" >> "$LOG"
       sleep "$PENALTY_SECS"
     fi
   fi
