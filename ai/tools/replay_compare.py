@@ -1,0 +1,717 @@
+"""把日志里遇到过的某个选手的**每一手决策**回放给 smartv3 对拍，列出分歧。
+
+用在自由对战里碰到强手（榜上前 10 之类）之后复盘：把 TA 的每一手副露/切牌重放给
+`SmartV3Policy`，把两者选择不同的手挑出来，并打印当时的**四家牌面**，便于人工判定
+分歧是「牌效差」还是「路线偏好」。
+
+数据源（全部只读）：
+- 房间 id：扫 ``logs/**/*.log`` 抓（历史跑批里出现过的房间）
+- 牌谱：平台赛后事件流 API，**免认证**且覆盖自由房
+    GET /api/test-rooms/{room}/games                  → 局列表
+    GET /api/test-rooms/{room}/games/{batch}/events   → 该局完整事件流
+
+用法::
+
+    python3 tools/replay_compare.py --name "Astra-0"
+    python3 tools/replay_compare.py --name "Astra-0" --rooms a_f1a09dac5f6d,a_xxx
+    python3 tools/replay_compare.py --name "Astra-0" --all      # 连一致的手也列
+    python3 tools/replay_compare.py --name "Astra-0" --hands    # 额外显示四家暗牌
+    python3 tools/replay_compare.py --name "Astra-0" --limit 40 # 最多扫多少局
+
+⚠️ 回放口径有三处**踩过坑**，改动前先读 `_replay_round` 的注释：
+庄家首打无摸牌事件 / 补杠是升格不新增一副 / 副露后的弃张出自 `decide_claim` 的强制弃张。
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import ssl
+import sys
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from hzbot.engine.eval_hand import shanten, ukeire, win_any_draw  # noqa: E402
+from hzbot.engine.hu import win_from_state  # noqa: E402
+from hzbot.engine.tiles import BAI, ids2codes, parse  # noqa: E402
+from hzbot.strategy.base import HuCtx  # noqa: E402
+from hzbot.strategy.claim import ClaimCtx  # noqa: E402
+from hzbot.strategy.smart import SmartV3Policy  # noqa: E402
+
+SERVER = os.environ.get("HZ_SERVER", "https://10.240.169.190:18080")
+AI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOG_DIR = os.path.join(AI_DIR, "logs")
+CACHE_DIR = os.path.join(LOG_DIR, "_replay_cache")
+
+ORDER = ids2codes(range(34))
+IDX = {c: i for i, c in enumerate(ORDER)}
+ROOM_RE = re.compile(r"\b([at]_[0-9a-f]{12})\b")
+WALL_AFTER_DEAL = 83          # 136 − 4×13
+
+
+# ---------------------------------------------------------------- 取数
+
+def _ssl_ctx():
+    return ssl._create_unverified_context()
+
+
+def _get(path: str, timeout: float = 30.0, tries: int = 4):
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(SERVER + path, headers={"User-Agent": "hzboot-replay"})
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as f:
+                return json.load(f)
+        except Exception as e:                                  # noqa: BLE001
+            last = e
+            time.sleep(0.4 * (2 ** i))
+    raise last
+
+
+def collect_rooms(log_dir: str = LOG_DIR, pattern: str = "") -> list[str]:
+    """扫历史日志抓房间 id（去重）。日志是只读的，不产生任何写请求。
+
+    `pattern` 给定时只扫匹配的日志（相对 `log_dir` 的 glob，如 ``free_smart3_*/*.log``），
+    用来把范围收窄到「最近几天」而不是全部历史。
+    """
+    found = set()
+    pat = os.path.join(log_dir, pattern or "**/*.log")
+    for p in glob.glob(pat, recursive=True):
+        try:
+            txt = open(p, errors="ignore").read()
+        except OSError:
+            continue
+        found.update(ROOM_RE.findall(txt))
+    return sorted(found)
+
+
+def load_game(room: str, batch: int) -> dict | None:
+    """取一局完整事件流（带磁盘缓存，重跑不再打网）。"""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, f"{room}_{batch}.json")
+    if os.path.exists(path):
+        try:
+            return json.load(open(path))
+        except json.JSONDecodeError:
+            pass
+    try:
+        d = _get(f"/api/test-rooms/{room}/games/{batch}/events")
+    except Exception:                                           # noqa: BLE001
+        return None
+    with open(path, "w") as f:
+        json.dump(d, f, ensure_ascii=False)
+    return d
+
+
+def iter_games(room: str):
+    """该房所有**已结束**的局（room → [(batch, game_id), ...]）。带缓存。
+
+    局列表也要打网；不缓存的话每次重跑都要重新问 300+ 个房，慢且没必要。
+    """
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, f"{room}.games.json")
+    games = None
+    if os.path.exists(path):
+        try:
+            games = json.load(open(path))
+        except json.JSONDecodeError:
+            games = None
+    if games is None:
+        try:
+            games = _get(f"/api/test-rooms/{room}/games").get("games") or []
+        except Exception:                                       # noqa: BLE001
+            return []
+        with open(path, "w") as f:
+            json.dump(games, f, ensure_ascii=False)
+    return [(g["batch"], g.get("game_id")) for g in games if g.get("status") == "finished"]
+
+
+# ---------------------------------------------------------------- 回放
+
+class _Board:
+    """`SmartV3Policy.decide(board)` 的最小桩。"""
+
+    def __init__(self, hand, melds, pub, catch, drawn, seat, dealer):
+        self.my_hand = list(hand)
+        self.my_melds = list(melds)
+        self._pub = list(pub)
+        self.catch_play = catch
+        self.drawn_tile = drawn
+        self.seat = seat
+        self.dealer = dealer
+
+    def is_my_turn(self):
+        return True
+
+    def visible_counts(self):
+        return list(self._pub)
+
+
+def _visible(pond, melds):
+    """34 维已亮出计数 = 全部副露牌 + 全部河牌（不含本座暗牌）。"""
+    out = [0] * 34
+    for ms in melds:
+        for md in ms:
+            for t in (md.get("tiles") or []):
+                out[IDX[t]] += 1
+    for pl in pond:
+        for t in pl:
+            out[IDX[t]] += 1
+    return out
+
+
+def _apply_claim(hands, melds, pond, seat, etype, tile, data):
+    """把一次副露落到盘面。⚠️ 补杠是把已有的碰**升格**、不新增一副，且第 4 张从手里出。"""
+    if etype == "peng":
+        for _ in range(2):
+            if tile in hands[seat]:
+                hands[seat].remove(tile)
+        melds[seat].append({"kind": "peng", "tiles": [tile] * 3})
+    elif etype == "chi":
+        for x in (data.get("tiles") or []):
+            if x != tile and x in hands[seat]:
+                hands[seat].remove(x)
+        melds[seat].append({"kind": "chi", "tiles": sorted(data.get("tiles") or [])})
+    else:
+        kind = data.get("kind", "ming")
+        if kind == "bu":
+            if tile in hands[seat]:
+                hands[seat].remove(tile)
+            for md in melds[seat]:
+                if md.get("kind") == "peng" and (md.get("tiles") or [None])[0] == tile:
+                    md["kind"], md["tiles"] = "gang", [tile] * 4
+                    break
+            else:
+                melds[seat].append({"kind": "gang", "tiles": [tile] * 4})
+        else:
+            for _ in range(4 if kind == "an" else 3):
+                if tile in hands[seat]:
+                    hands[seat].remove(tile)
+            melds[seat].append({"kind": "gang", "tiles": [tile] * 4})
+    for o in range(4):                      # 被吃碰走的那张从河里移除
+        if o != seat and tile in pond[o]:
+            pond[o].remove(tile)
+            break
+
+
+def replay_round(blocks, round_meta, seat, room, game_id):
+    """回放一局，产出 `seat` 的**每一个决策点**（摸牌后 + 副露后）。
+
+    三条踩过坑的口径，改之前先想清楚：
+    1. **庄家起手 14 张、首打不产生 `tile_drawn`**（门户 §2.1「第 14 张开局直抽」）——
+       不补这一步会整局丢掉庄家的第一手。
+    2. **补杠是升格**（见 `_apply_claim`）——当新增一副会让手牌张数校验全线崩。
+    3. **副露后的弃张出自 `decide_claim`**：吃/碰本身会写 `_forced_discard`（如飘财切白），
+       没写的话才由下一回合的 `decide` 选。只跑 `decide` 会把这手误判成分歧。
+    """
+    hands = [list(h) for h in (blocks[0].get("start_hands") or [])]
+    if len(hands) < 4:
+        return []
+    melds = [[] for _ in range(4)]
+    pond = [[] for _ in range(4)]
+    draws = 0
+    catch = -1                              # 抓打圈：打白者座位（-1 = 无圈）
+    dealer = round_meta.get("dealer", -1)
+    pending = None
+    pending_hu = None                       # 摸成胡时的判胡点（等结算/弃牌定「胡 or 弃胡」）
+    buf = None                              # 当前「别人打出的这张牌」的响应窗口
+    if dealer == seat:                      # ⚠️ 口径 1
+        pending = {"kind": "draw", "drawn": None, "wall": WALL_AFTER_DEAL,
+                   "pre": list(hands[seat]), "pre_melds": _snap_melds(melds[seat]),
+                   "snap": _snapshot(hands, melds, pond)}
+        if win_from_state(parse(list(hands[seat])), melds[seat]):      # 天胡
+            pending_hu = {"kind": "hu", "drawn": None, "wall": WALL_AFTER_DEAL,
+                          "pre": list(hands[seat]), "pre_melds": _snap_melds(melds[seat]),
+                          "snap": _snapshot(hands, melds, pond), "catch": False,
+                          "drawn_white": False, "opp_melds": (0, 0, 0)}
+    out = []
+
+    evs = []
+    for b in sorted(blocks, key=lambda x: x.get("seq_start", 0)):
+        evs.extend(b.get("events") or [])
+    evs.sort(key=lambda e: e.get("seq", 0))
+
+    for e in evs:
+        etype, s = e.get("type"), e.get("seat", -1)
+        data = e.get("data") or {}
+        if etype == "tile_drawn":
+            _flush_pass(buf, out, room, game_id, round_meta, seat)
+            buf = None
+            if 0 <= s < 4:
+                hands[s].append(e.get("tile"))
+                draws += 1
+                if s == seat:
+                    pending = {"kind": "draw", "drawn": e.get("tile"),
+                               "wall": WALL_AFTER_DEAL - draws,
+                               "pre": list(hands[seat]), "pre_melds": _snap_melds(melds[seat]),
+                               "snap": _snapshot(hands, melds, pond)}
+                    # 摸成胡 → 多一个「判胡 vs 弃胡」决策点（舍此工具就漏了第三类对比）
+                    if win_from_state(parse(list(hands[seat])), melds[seat]):
+                        pending_hu = {"kind": "hu", "drawn": e.get("tile"),
+                                      "wall": WALL_AFTER_DEAL - draws,
+                                      "pre": list(hands[seat]),
+                                      "pre_melds": _snap_melds(melds[seat]),
+                                      "snap": _snapshot(hands, melds, pond),
+                                      "catch": catch >= 0 and catch != seat,
+                                      "drawn_white": e.get("tile") == BAI,
+                                      "opp_melds": tuple(len(melds[i]) for i in range(4)
+                                                         if i != seat)}
+        elif etype == "tile_discarded":
+            tile = e.get("tile")
+            if not (0 <= s < 4):
+                continue
+            if s == seat and pending:
+                if pending_hu is not None:
+                    out.append(_record(pending_hu, room, game_id, round_meta, seat,
+                                       actual_discard=tile, claim=None))
+                    pending_hu = None
+                else:
+                    out.append(_record(pending, room, game_id, round_meta, seat,
+                                       actual_discard=tile, claim=pending.get("claim")))
+                pending = None
+                buf = None
+            else:
+                _flush_pass(buf, out, room, game_id, round_meta, seat)
+                buf = None
+            if tile in hands[s]:
+                hands[s].remove(tile)
+            pond[s].append(tile)
+            if tile == BAI:
+                catch = s
+            elif catch >= 0 and s != catch:
+                catch = -1
+            # ⚠️ 快照必须在这张牌**落进河里、抓打圈状态更新之后**取 ——
+            # 副露窗口看到的就是这个局面（真服 `_pub` 也含这张）。取早了会让
+            # 副露后那次 decide 的可见计数少 1，弃张选错。
+            if s != seat:
+                buf = {"kind": "pass", "tile": tile, "discarder": s,
+                       "wall": WALL_AFTER_DEAL - draws,
+                       "chi_count": sum(1 for md in melds[seat] if md.get("kind") == "chi"),
+                       "catch": catch >= 0 and catch != seat,
+                       "asked": set(), "claim": None,
+                       "snap": _snapshot(hands, melds, pond),
+                       "pre": list(hands[seat]), "pre_melds": _snap_melds(melds[seat])}
+        elif etype == "round_ended":
+            if pending_hu is not None and s == seat:
+                out.append(_record(pending_hu, room, game_id, round_meta, seat,
+                                   actual_discard=None, claim=None))
+            pending_hu = None
+        elif etype in ("timeout", "pass"):
+            # 服务器为**每个座位**都开响应窗口（peng / chi 各一次）；
+            # 没要的那些只会留下 timeout/pass —— 只记实际碰吃的会漏掉一半对比。
+            if s == seat and data.get("kind") == "response" and buf is not None:
+                if data.get("window") in ("peng", "chi"):
+                    buf["asked"].add(data["window"])
+        elif etype in ("peng", "chi", "gang"):
+            if not (0 <= s < 4):
+                continue
+            tile = e.get("tile")
+            if buf is not None and buf.get("tile") == tile:      # ⚠️ 口径 3：副露窗口
+                if s == seat and etype in ("peng", "chi"):
+                    pending = {"kind": "claim", "drawn": tile,
+                               "wall": buf["wall"],
+                               "pre": buf["pre"], "pre_melds": buf["pre_melds"],
+                               "tile": tile, "discarder": buf["discarder"],
+                               "chi_count": buf["chi_count"], "catch": buf["catch"],
+                               "snap": buf["snap"],
+                               "claim": {"action": etype,
+                                         "consumes": [x for x in (data.get("tiles") or [])
+                                                      if x != tile]}}
+                else:
+                    _flush_pass(buf, out, room, game_id, round_meta, seat)
+                buf = None
+            _apply_claim(hands, melds, pond, s, etype, tile, data)
+    _flush_pass(buf, out, room, game_id, round_meta, seat)
+    return out
+
+
+def _record(pending, room, game_id, round_meta, seat, actual_discard, claim):
+    """把一次决策点整理成记录。`claim=None` → 这一手是摸牌后的普通弃牌。"""
+    return {**pending, "room": room, "game": game_id,
+            "round": round_meta.get("round_no"), "seat": seat,
+            "hand": list(pending["pre"]),
+            "melds": _snap_melds(pending["pre_melds"]),
+            "others": pending["snap"]["others"],
+            "actual_action": claim,
+            "actual_discard": actual_discard,
+            # 自检：暗牌 + 3×副露 必须等于 14−3M（摸牌后）或 13−3M（副露窗口、未付张）。
+            # 重建漂移（庄家首打 / 补杠 / 抓打圈）都会在这里露馅。
+            "bad": _count_ok(pending)}
+
+
+def _flush_pass(buf, out, room, game_id, round_meta, seat):
+    """窗口关掉了而目标**没要** —— 只要服务器问过它，就记一个 pass 决策点。
+
+    没有这一步，「TA 没碰、但 v3 会碰」这类分歧永远抓不到（实测一局约 27 个窗口，
+    其中真正碰吃的只有 4 个）。
+    """
+    if not buf or not buf.get("asked") or buf.get("claim"):
+        return
+    out.append(_record(buf, room, game_id, round_meta, seat,
+                       actual_discard=None, claim=None))
+
+
+def _count_ok(pending):
+    """张数自检：摸牌后手牌该是 14−3M；副露窗口（未付张）该是 13−3M。返回 None = 正常。"""
+    want = (13 if pending["kind"] in ("claim", "pass") else 14) - 3 * len(pending["pre_melds"])
+    got = len(pending["pre"])
+    return None if got == want else f"手牌{got}≠{want}"
+
+
+
+# ---------------------------------------------------------------- v3 决策
+
+def v3_decide(rec, policy):
+    """让 smartv3 在同一状态下决策，返回 (动作, 弃张)。
+
+    - 摸牌后 → `decide`，动作恒为「弃」（`tile == drawn` 时另标摸切）。
+    - 副露后 → `decide_claim`；它若写了 `_forced_discard`（飘财切白、进爆头听等）就用它，
+      否则在**吃完之后**的手上再跑一次 `decide` 取弃张（普通碰/吃走这条）。
+    """
+    pub = [0] * 34
+    for o in rec["others"]:
+        for md in o["melds"]:
+            for t in (md.get("tiles") or []):
+                pub[IDX[t]] += 1
+        for t in o["pond"]:
+            pub[IDX[t]] += 1
+    dealer_seat = rec.get("dealer", -1)
+    is_dealer = dealer_seat == rec["seat"]
+
+    if rec["kind"] == "hu":
+        conc = parse(list(rec["pre"]))
+        drawn = parse([rec["drawn"]])[0] if rec.get("drawn") else None
+        before = list(conc)
+        if drawn is not None and drawn in before:
+            before.remove(drawn)
+        ctx = HuCtx(conc14=tuple(conc), melds=tuple(rec["pre_melds"]),
+                    pending_baotou=bool(before) and win_any_draw(before, rec["pre_melds"]),
+                    visible=tuple(pub), wall_remaining=rec["wall"], tail=20,
+                    catch_play=rec["catch"], drawn_white=rec["drawn_white"],
+                    is_dealer=is_dealer, opp_melds=tuple(rec["opp_melds"]))
+        r = policy.decide_hu(ctx)
+        if r == "hu":
+            return ("胡", None)
+        d = r.get("discard")
+        return ("弃胡", ids2codes([d])[0] if d is not None else None)
+
+    if rec["kind"] == "draw":
+        act = policy.decide(_Board(rec["hand"], rec["melds"], pub, False,
+                                   rec["drawn"], rec["seat"], dealer_seat))
+        return ("弃", act["tile"] if act else None)
+
+    discarder = rec.get("discarder", -1)
+    ctx = ClaimCtx(conc=tuple(rec["pre"]), melds=tuple(rec["pre_melds"]),
+                   tile=parse([rec["tile"]])[0], visible=tuple(pub),
+                   wall_remaining=rec["wall"], tail=20, catch_play=rec["catch"],
+                   up_player=(discarder + 1) % 4 == rec["seat"],
+                   chi_count=rec["chi_count"], is_dealer=is_dealer)
+    policy._forced_discard = None
+    try:
+        act = policy.decide_claim(ctx) or None
+    except Exception:                                           # noqa: BLE001
+        act = None
+    forced = policy._forced_discard
+    policy._forced_discard = None       # ⚠️ 必须清：否则下一手 decide 会把它当预置值吃掉
+    if act is None:
+        return (None, None)
+    if forced is None:                      # 普通碰/吃：弃张由「吃完之后」的 decide 定
+        after, post_melds, post_pub = _post_claim(rec, act, pub)
+        a2 = policy.decide(_Board(after, post_melds, post_pub, False, None,
+                                  rec["seat"], dealer_seat))
+        forced = a2["tile"] if a2 else None
+    return (act, forced)
+
+
+def _snapshot(hands, melds, pond):
+    """决策那一刻的四家盘面。
+
+    ⚠️ **必须在副露落地之前取**：拿弃牌时刻的快照会让 `pub` 把「目标自己刚碰出来的
+    那一副」也算进去，可见张数虚高 —— 实测 v3 会误判成「这牌快绝了」而放弃碰。
+    """
+    return {"others": [{"melds": _snap_melds(melds[i]),
+                        "pond": list(pond[i]),
+                        "hand": list(hands[i])} for i in range(4)]}
+
+
+_HONORS = ("东", "南", "西", "北", "中", "发")
+
+
+def fmt_tiles(codes):
+    """牌码列表 → `123w456b456789t东南白`（万→筒→条→字牌→白，同类只写一个字母在末尾）。"""
+    num = {"w": [], "b": [], "t": []}
+    honors, whites = [], 0
+    for c in codes:
+        if c == "白":
+            whites += 1
+        elif len(c) == 2 and c[1] in num:
+            num[c[1]].append(c[0])
+        else:
+            honors.append(c)
+    out = "".join("".join(sorted(num[k])) + k for k in ("w", "b", "t") if num[k])
+    out += "".join(h for h in _HONORS if h in honors)
+    return out + "白" * whites
+
+
+def _snap_melds(melds):
+    """深拷一份副露快照（`dict(m)` 是浅拷，共享 tiles 列表；且活列表会被后续补杠改写）。"""
+    return [{"kind": md.get("kind"), "tiles": list(md.get("tiles") or [])} for md in melds]
+
+
+def _post_claim(rec, act, pub):
+    """按 v3 的动作算出「副露完成之后」的暗牌 / 副露 / 已亮出计数（供再跑一次 decide）。
+
+    ⚠️ 可见计数要用**副露完成之后**的：真服 `_pub` 在别人打出时已 +1，碰再 +2（吃各 +1），
+    用决策前的快照会让「刚碰出来的那一副」少算 —— 实测弃张会因此选错。
+    """
+    after = list(rec["pre"])
+    if act.get("action") == "peng":
+        paid = [rec["tile"], rec["tile"]]
+    else:
+        paid = list(act.get("consumes") or [])
+    for t in paid:
+        if t in after:
+            after.remove(t)
+    tiles = sorted(paid + [rec["tile"]]) if act.get("action") == "chi" else [rec["tile"]] * 3
+    post_pub = list(pub)
+    for t in tiles:
+        if t != rec["tile"]:
+            post_pub[IDX[t]] += 1               # 手里亮出来的那 1~2 张
+    post_pub[IDX[rec["tile"]]] += 1 if act.get("action") == "chi" else 2
+    return after, list(rec["pre_melds"]) + [{"kind": act.get("action"), "tiles": tiles}], post_pub
+
+
+def _fmt_act(act, rec):
+    if act is None:
+        return "过"
+    if act in ("弃", "胡", "弃胡"):
+        return act
+    a = act.get("action")
+    if a == "chi":
+        return f"吃 {rec['tile']} 付 {'/'.join(act.get('consumes') or [])}"
+    if a == "peng":
+        return f"碰 {rec['tile']}"
+    if a == "gang_ming":
+        return f"明杠 {rec['tile']}"
+    return a or "过"
+
+
+def _efficiency(hand, melds, pub, pick):
+    """弃 `pick` 之后的 (向听, 进张数)；听牌态才给进张。"""
+    if pick is None:
+        return None
+    ids = parse(list(hand))
+    try:
+        ids.remove(parse([pick])[0])
+    except ValueError:
+        return None
+    if len(ids) != 13 - 3 * len(melds):
+        return None
+    sh = shanten(ids, melds).best
+    if sh != 0:
+        return (sh, 0)
+    try:
+        return (sh, sum(v["weight"] for v in ukeire(ids, melds, visible=list(pub)).values()))
+    except Exception:                                           # noqa: BLE001
+        return (sh, None)
+
+
+# ---------------------------------------------------------------- 输出
+
+def _fmt_melds(melds):
+    if not melds:
+        return "-"
+    return " ".join(f"{md.get('kind')}:{fmt_tiles(md.get('tiles') or [])}" for md in melds)
+
+
+def _fmt_pond(pond, limit=14):
+    """河牌按**打出顺序**列（不排序、不合并 —— 顺序本身就是信息）。"""
+    if not pond:
+        return "-"
+    s = " ".join(pond[:limit])
+    return s + (" …" if len(pond) > limit else "")
+
+
+def _actual_act(rec):
+    """该选手复盘里**实际做**的动作（与 v3 的返回值同构，便于直接比）。"""
+    if rec["kind"] == "hu":
+        return "胡" if rec["actual_discard"] is None else "弃胡"
+    if rec["kind"] == "draw":
+        return "弃"
+    if rec["kind"] == "claim":
+        return rec.get("actual_action") or {}
+    return None                              # pass：窗口开着但没要
+
+
+def report(rec, v3_act, v3_pick, pub, show_hands, same):
+    label = "摸牌后"
+    if rec["kind"] == "hu":
+        label = f"判胡点（摸到 {rec.get('drawn') or '起手'}）"
+    elif rec["kind"] == "claim":
+        label = f"副露窗口（座{rec.get('discarder')} 打 {rec['tile']}）· 实际要了"
+    elif rec["kind"] == "pass":
+        label = f"副露窗口（座{rec.get('discarder')} 打 {rec['tile']}）· 实际没要"
+    print(f"\n── 房 {rec.get('room', '?')} · {rec['game']} · 第{rec['round']}局 · "
+          f"{label} · {'一致' if same else '★分歧'} ──")
+    print(f"  活墙 {rec['wall']} · "
+          f"{'庄家' if rec.get('dealer') == rec['seat'] else '闲家'} · "
+          f"抓打圈 {'是' if rec.get('catch') else '否'}")
+    print(f"  {rec['name']}(座{rec['seat']}) 暗牌[{len(rec['hand'])}] {fmt_tiles(rec['hand'])}")
+    print(f"  　副露 {_fmt_melds(rec['melds'])}")
+    mark = "  " if same else "❌"
+    v3txt = _fmt_act(v3_act, rec) + (f" → 弃【{v3_pick}】" if v3_pick else "")
+    actxt = (_fmt_act(_actual_act(rec), rec)
+             + (f" → 弃【{rec['actual_discard']}】" if rec["actual_discard"] else ""))
+    print(f"  {mark} smartv3 : {v3txt}")
+    print(f"  {mark} 实际打法 : {actxt}")
+    if not same:
+        a = _efficiency(rec["hand"], rec["melds"], pub, v3_pick)
+        b = _efficiency(rec["hand"], rec["melds"], pub, rec["actual_discard"])
+        if a and b:
+            tag = "平" if a == b else ("v3 更好" if (a[0], -a[1]) < (b[0], -b[1]) else "对方更好")
+            print(f"  　牌效 : v3 向听{a[0]} 进张{a[1]} | 对方 向听{b[0]} 进张{b[1]} → {tag}")
+    print("  四家:")
+    for i, o in enumerate(rec["others"]):
+        who = "◀目标" if i == rec["seat"] else "      "
+        hid = f"  暗牌[{len(o['hand'])}] {fmt_tiles(o['hand'])}" if show_hands else ""
+        print(f"    座{i} {who} 副露 {_fmt_melds(o['melds']):<20s} 河 {_fmt_pond(o['pond'])}{hid}")
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="replay_compare",
+                                 description="把日志里某选手的每一手决策回放给 smartv3 对拍")
+    ap.add_argument("--name", required=True, help="目标选手的用户名（与回放里的 name 完全一致）")
+    ap.add_argument("--rooms", default="", help="限定房间 id，逗号分隔（默认扫全部日志）")
+    ap.add_argument("--game", default="", help="只回放 game_id 含该子串的局（如 _r1_b2_）")
+    ap.add_argument("--logs", default="", help="只扫匹配的日志（相对 logs/ 的 glob，"
+                                              "如 'free_smart3_*/*.log'）；默认扫全部历史日志")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="最多回放多少局**含该选手**的局（0 = 不限）")
+    ap.add_argument("--jobs", type=int, default=6, help="取牌谱并发")
+    ap.add_argument("--all", action="store_true", help="连一致的手也打印")
+    ap.add_argument("--hands", action="store_true", help="额外显示四家暗牌（仅复盘可得）")
+    args = ap.parse_args(argv)
+
+    rooms = ([r.strip() for r in args.rooms.split(",") if r.strip()]
+             if args.rooms else collect_rooms(pattern=args.logs))
+    if not rooms:
+        print(f"没在 {LOG_DIR} 下找到任何房间 id —— 日志为空？")
+        return 1
+    print(f"扫 {len(rooms)} 个房间，找 「{args.name}」 …")
+
+    def fetch(room):
+        return room, iter_games(room)
+
+    plan = []
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        for room, games in ex.map(fetch, rooms):
+            for batch, _gid in games:
+                plan.append((room, batch))
+    print(f"共 {len(plan)} 局待回放（各房已结束的局）")
+
+    policy = SmartV3Policy()
+    games_seen = games_hit = 0
+    recs = []
+
+    def work(item):
+        room, batch = item
+        return room, batch, load_game(room, batch)
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+        for room, batch, d in ex.map(work, plan):
+            if args.limit and games_hit >= args.limit:
+                break
+            if not d:
+                continue
+            seats = d.get("seats") or []
+            names = [s.get("name") or s.get("user_id") for s in seats]
+            if args.name not in names:
+                continue
+            if args.game and args.game not in (d.get("game_id") or ""):
+                continue
+            seat = names.index(args.name)
+            byround = {}
+            for b in d.get("blocks", []):
+                byround.setdefault(b.get("round_no"), []).append(b)
+            rmeta = {r["round_no"]: r for r in d.get("rounds", [])}
+            for rn, blocks in sorted(byround.items()):
+                if len(blocks[0].get("start_hands") or []) < 4:
+                    continue
+                for rec in replay_round(blocks, {**rmeta.get(rn, {}), "round_no": rn},
+                                        seat, d.get("room_id", room), d.get("game_id", batch)):
+                    rec["name"] = args.name
+                    rec["dealer"] = rmeta.get(rn, {}).get("dealer", -1)
+                    recs.append(rec)
+            games_hit += 1
+
+    print(f"命中 {games_hit} 局，{len(recs)} 个决策点\n")
+    if not recs:
+        return 0
+
+    # 重建四家盘面已随 rec 带出；这里逐手调 v3 并统计
+    n_same = n_diff = n_bad = 0
+    per_game = {}
+    by_kind = {"draw": [0, 0], "claim": [0, 0], "pass": [0, 0], "hu": [0, 0]}
+    for rec in recs:
+        pub = [0] * 34
+        for o in rec["others"]:
+            for md in o["melds"]:
+                for t in (md.get("tiles") or []):
+                    pub[IDX[t]] += 1
+            for t in o["pond"]:
+                pub[IDX[t]] += 1
+        if rec.get("bad"):
+            n_bad += 1
+        v3_act, v3_pick = v3_decide(rec, policy)
+        if rec["kind"] == "hu":
+            same = (_fmt_act(v3_act, rec) == _fmt_act(_actual_act(rec), rec)
+                    and (v3_act == "胡" or v3_pick == rec["actual_discard"]))
+        elif rec["kind"] == "pass":
+            same = v3_act is None                    # 两边都不副露 = 一致
+        else:
+            same = (v3_pick == rec["actual_discard"]
+                    and _fmt_act(v3_act, rec) == _fmt_act(_actual_act(rec), rec))
+        g = per_game.setdefault(rec["game"], {"room": rec.get("room", "?"), "rounds": set(),
+                                              "n": 0, "diff": 0, "by": {}})
+        g["rounds"].add(rec["round"])
+        g["n"] += 1
+        g["diff"] += (not same)
+        g["by"][rec["kind"]] = g["by"].get(rec["kind"], 0) + 1
+        by_kind[rec["kind"]][0 if same else 1] += 1
+        n_same += same
+        n_diff += (not same)
+        if args.all or not same:
+            report(rec, v3_act, v3_pick, pub, args.hands, same)
+
+    for g in per_game.values():
+        g["rounds"] = len(g["rounds"])           # set → 计数（必须赶在汇总打印之前）
+    print(f"\n{'='*72}")
+    print("按局汇总（房 · game_id · 小局数 · 决策手数 · 分歧）")
+    print(f"  {'房号':<16s}{'game_id':<26s}{'小局':>4s}{'手数':>6s}{'分歧':>6s}")
+    for gid in sorted(per_game):
+        g = per_game[gid]
+        print(f"  {g['room']:<16s}{gid:<26s}{g['rounds']:>4d}{g['n']:>6d}{g['diff']:>6d}")
+    print(f"\n  —— 命中 {len(per_game)} 局 / {sum(g['rounds'] for g in per_game.values())} 小局 / "
+          f"{len({g['room'] for g in per_game.values()})} 个房间")
+    print(f"\n{'='*72}")
+    print(f"合计 {len(recs)} 手：一致 {n_same} / 分歧 {n_diff}")
+    for k, lbl in (("draw", "摸牌后"), ("claim", "副露后·实际要了"),
+                   ("pass", "副露后·实际没要"), ("hu", "判胡/弃胡")):
+        s, d = by_kind[k]
+        print(f"  {lbl}：{s + d} 手，一致 {s} / 分歧 {d}")
+    if n_bad:
+        print(f"⚠️ 有 {n_bad} 手**张数自检不过** —— 回放可能漂移，结论先别信，"
+              f"先查 `replay_round` 的三条口径注释。")
+    print(f"（缓存 {CACHE_DIR}；重跑不再打网）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
