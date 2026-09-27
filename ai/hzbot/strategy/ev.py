@@ -176,6 +176,75 @@ def chase(
     return {"action": "pass", "discard": BAI}
 
 
+def one_draw_to_any(conc_ids, melds) -> bool:
+    """`conc_ids`（13-3M）能否「再摸一张(真/白) → 最优弃一 → 摸任意即胡」。
+
+    = 爆头潜力的 **Tier 1**。从 `chase_baotou._one_draw_to_any` 原样提出（行为不变），
+    供 v6 的 §1/§3/§6/§9 共用 —— 见 `baotou_tier`。
+    """
+    need = 13 - 3 * len(melds or ())
+    if len(conc_ids) != need:
+        return False
+    base = counts(conc_ids)
+    for t in range(34):
+        if t == BAI:
+            if base[BAI] >= 4:
+                continue
+            b = list(conc_ids) + [BAI]
+        else:
+            if base[t] >= 4:
+                continue
+            b = list(conc_ids) + [t]
+        seen = set()
+        for u in range(34):
+            if u == BAI or u in seen or b.count(u) <= 0:
+                continue
+            seen.add(u)
+            c = list(b)
+            c.remove(u)
+            if len(c) == need and win_any_draw(c, melds):
+                return True
+    return False
+
+
+def baotou_tier(conc_ids, melds):
+    """爆头潜力的三档度量，返回 ``(tier, 加权摸张数)``。
+
+    - **Tier 0**：当前暗牌已是「摸任意即胡」→ 摸张数 = 全活墙（无意义，返回 0）。
+    - **Tier 1**：存在未绝摸张 `w`，摸到后弃一张即「摸任意即胡」→ 返回可用的摸张数之和。
+    - **Tier 2**：无明确路径。
+
+    v6 的 §1（同级副露）/ §3（对子）/ §6（碰门）/ §9（早旬弃胡）
+    共用同一判据 —— 分散写会漂移。
+    """
+    if win_any_draw(conc_ids, melds):
+        return 0, 0
+    need = 13 - 3 * len(melds or ())
+    if len(conc_ids) != need:
+        return 2, 0
+    base = counts(conc_ids)
+    total = 0
+    for t in range(34):
+        left = 4 - (base[BAI] if t == BAI else base[t])
+        if left <= 0:
+            continue
+        b = list(conc_ids) + [t]
+        hit = False
+        seen = set()
+        for u in range(34):
+            if u == BAI or u in seen or b.count(u) <= 0:
+                continue
+            seen.add(u)
+            c = list(b)
+            c.remove(u)
+            if len(c) == need and win_any_draw(c, melds):
+                hit = True
+                break
+        if hit:
+            total += left
+    return (1, total) if total else (2, 0)
+
+
 def chase_baotou(
     conc14_ids,
     melds,
@@ -216,29 +285,8 @@ def chase_baotou(
     need = 13 - 3 * m
 
     def _one_draw_to_any(after):
-        """A 能否"再摸一张(真/白) → 最优弃一 → 任意即胡"（双白拆搭→靠再摸收紧到爆头听）。"""
-        if len(after) != need:
-            return False
-        base = counts(after)
-        for t in range(34):
-            if t == BAI:
-                if base[BAI] >= 4:
-                    continue
-                b = after + [BAI]
-            else:
-                if base[t] >= 4:
-                    continue
-                b = after + [t]
-            seen = set()
-            for u in range(34):
-                if u == BAI or u in seen or b.count(u) <= 0:
-                    continue
-                seen.add(u)
-                c = list(b)
-                c.remove(u)
-                if len(c) == need and win_any_draw(c, melds):
-                    return True
-        return False
+        """见模块级 `one_draw_to_any`（同一实现，此处保留壳以免改动调用点）。"""
+        return one_draw_to_any(after, melds)
 
     # 候选弃张里挑“能最快到任意即胡”的：0=立刻(有爆必爆)，1=再摸一把(仅普通双白旧扩展)
     best_k, cands = 9, []

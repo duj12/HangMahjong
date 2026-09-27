@@ -603,6 +603,53 @@ class SmartV6Policy(SmartV3Policy):
     def _discard_kwargs(self, board=None):
         return {"v6": self}
 
+    def decide_claim(self, ctx):
+        """副露窗口：§7 七对硬闸 → v3 的既有顺序（明杠 → claim_reform → value_claim）。
+
+        `v6=self` 经 `replace` 注入 ctx —— `ClaimCtx` 是 frozen dataclass，
+        §1/§2/§6 在 `claim.py` 里读 `getattr(ctx, "v6", None)`；为 None 时全部 v6
+        分支关闭，v3/v5 与引擎自建的 ctx 逐字节不变。
+        """
+        from dataclasses import replace
+
+        ctx = replace(ctx, v6=self)
+        # §7 七对保护（移植 v5 §1）：门清 + 七对路线 → 不碰不吃不明杠。
+        # **爆头升级优先**（`any_meld_reaches_baotou`）—— 那是比七对更大的升级，
+        # 闸门只该拦平级/降级的副露（用户 2026-09-15 反例，见 STRATEGY §9.3）。
+        if self.seven_enabled and not ctx.catch_play:
+            from hzbot.strategy.claim import any_meld_reaches_baotou
+
+            if not any_meld_reaches_baotou(ctx):
+                from hzbot.strategy.seven import seven_lock
+
+                if seven_lock(parse(ctx.conc), has_meld=bool(ctx.melds)):
+                    return None
+        return super().decide_claim(ctx)
+
+    def decide_gang(self, ctx):
+        """自家杠：§4 早旬暗刻留手 / §7 七对捏（在 `value_gang` 内按 ctx.v6 生效）。"""
+        from dataclasses import replace
+
+        return value_gang(replace(ctx, v6=self))
+
+    def _k1_decision(self, ctx) -> bool:
+        """§9 早旬弃胡追爆头（**默认关**）。
+
+        v3 的 `_k1_decision` 是 `HZ_K1=="1" and not is_dealer`（默认 False）——
+        即「非爆头的自摸直接胡掉」。v6 §9 在**早旬**（活墙 ≥ `early_chase_wall`）
+        放开 k1：「弃一张 → 再摸一把就能收紧到爆头听」时弃胡。
+
+        ⚠️ **风险最高的一条**：与 v5 的 k1 同一方向，而 k1 在真服净亏 −0.645 分/局、
+        拒胡是 v3 的 3.9 倍（见 STRATEGY §9.4）。故默认关，需真服正面证据才打开。
+        两道保护仍由 `decide_hu` 把守：抓打圈必胡、爆头圈摸真牌必胡。
+        """
+        if super()._k1_decision(ctx):
+            return True                      # `HZ_K1=1` 的旧逃生门保留，别被 v6 覆盖掉
+        if not self.early_chase_enabled:
+            return False
+        return (getattr(ctx, "wall_remaining", 0) - getattr(ctx, "tail", 0)
+                >= self.early_chase_wall)
+
 
 class SmartV6No1(SmartV6Policy):
     """v6 关 §1 非听牌同级副露——离线消融对照臂。"""

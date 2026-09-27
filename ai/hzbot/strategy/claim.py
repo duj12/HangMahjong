@@ -79,6 +79,9 @@ class ClaimCtx:
     # 庄胡 ×8 求稳，不做「转单骑」这类投机（用户 2026-09-16）。默认 False =
     # 不豁免，旧调用方（未填该字段）行为逐字节不变。
     is_dealer: bool = False
+    # v6 策略实例（`SmartV6Policy` 经 `decide_claim` 注入）。默认 None → 全部 v6 分支关闭，
+    # v3/v5 与引擎自建的 ctx 行为逐字节不变。
+    v6: object = None
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,8 @@ class GangCtx:
     tail: int
     catch_play: bool
     candidates: tuple               # ((kind, code), ...) kind ∈ gang_an/gang_bu
+    # v6 策略实例（`SmartV6Policy.decide_gang` 注入）。默认 None → v6 分支全关。
+    v6: object = None
 
 
 # ---- 基础工具 ----
@@ -340,6 +345,7 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
     conc_ids = _ids(ctx.conc)
     melds = list(ctx.melds)
     tile = ctx.tile
+    v6 = getattr(ctx, "v6", None)          # v6 策略实例；None = 全部 v6 分支关闭
     n = conc_ids.count(tile)
     full = full_claim()
     can_draw = has_draw_chance(ctx)
@@ -388,9 +394,15 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
         # 能吃碰去爆头 → 一定碰（先于绝张等启发式，用户口径）；但要有摸牌机会才算数
         if can_draw and _reaches_baotou(conc_ids, melds, [tile, tile], meld2):
             return {"action": "peng", "tile": _code(tile)}
-        if left_unseen(ctx.conc, ctx.visible, tile) <= 0:
-            return None                  # 绝张不碰（第 4 张已亮/死，补不了杠）
         s_a, h_a = _open_hand(conc_ids, melds, [tile, tile], meld2)
+        if left_unseen(ctx.conc, ctx.visible, tile) <= 0:
+            # §6 绝张**不硬拒**：绝张只降低「补杠」价值，不该阻止当前副露本身的
+            # 结构/爆头收益（`bugs/pengcuo.txt` 的 `8w` 那手就是绝张 —— 但那是**死对子**，
+            # 碰掉它未必坏）。仅当碰后爆头潜力明确变好时才放行，否则维持 v3 的「绝张不碰」。
+            if not (v6 is not None and getattr(v6, "peng_gate_enabled", False)
+                    and h_a is not None
+                    and _tier_gain(conc_ids, melds, h_a, melds + [meld2])):
+                return None
         if h_a is not None and _accept_open(conc_ids, melds, ctx.visible,
                                             s_a, h_a, len(melds) + 1,
                                             allow_same_shanten=True,   # 同级(不退向听)也收
@@ -401,24 +413,77 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
     if ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None:
         if baotou_now or tenpai_no_meld:
             return None                  # 已在爆头听/摸不到牌 → 保住这次摸牌，不吃
+        # §2 v6：吃法**跨吃法比较**（v3 是「首个通过就 return」，从不比较）
+        best = None
         for paid in chi_consumes(_code(tile), ctx.conc):
             pay_ids = [parse([c])[0] for c in paid]
             tiles3 = sorted([tile] + pay_ids)
             meld2 = {"kind": "chi", "tiles": [_code(i) for i in tiles3]}
+            act = {"action": "chi", "tile": _code(tile), "consumes": [c for c in paid]}
             if can_draw and _reaches_baotou(conc_ids, melds, pay_ids, meld2):
-                return {"action": "chi", "tile": _code(tile),
-                        "consumes": [c for c in paid]}
+                return act               # 副露即进爆头听 = 升级，任何口径都直接收
             if (not full) and _is_ryanmen(pay_ids[0], pay_ids[1]) and s0 >= 2:
                 continue                 # 旧门控：吃两面 = 把两面好型拆死 → 远态不吃
             s_a, h_a = _open_hand(conc_ids, melds, pay_ids, meld2)
-            if h_a is not None and _accept_open(
+            if h_a is None:
+                continue
+            if not _accept_open(
                     conc_ids, melds, ctx.visible, s_a, h_a, len(melds) + 1,
                     allow_tenpai_retune=full,
                     strict_retune=full,     # 全牌效：听牌态换听须**严格变宽**（不吃零收益）
+                    # §1 v6：非听牌态同级也收 —— 但**只在朝爆头/单骑靠**时
+                    # （用户原话「往往也可以副露去改善形状，但**要注意副露的必要性**」）
+                    allow_same_shanten=bool(
+                        v6 is not None and getattr(v6, "open_same_enabled", False)
+                        and s0 != 0
+                        and _open_worth_it(conc_ids, melds, h_a, melds + [meld2])),
                     draw_chance=can_draw):
-                return {"action": "chi", "tile": _code(tile),
-                        "consumes": [c for c in paid]}
+                continue
+            if v6 is None or not getattr(v6, "chi_best_enabled", False):
+                return act                   # v3/v5：首个通过即返回
+            key = _chi_key(h_a, melds + [meld2], ctx.visible)
+            if best is None or key > best[0]:
+                best = (key, act)
+        if best is not None:
+            return best[1]
     return None
+
+
+def _tier_gain(conc_ids, melds, h_after, melds_after) -> bool:
+    """副露后「爆头潜力」是否变好（v6 §6 用）。
+
+    比较 `ev.baotou_tier` 的 `(tier, 摸张数)`：tier 变小（更接近爆头），或 tier 相同而
+    摸张数变多 → 视为变好。tier 2→2 且摸张数不增 → False（不得以此为借口乱副露）。
+    """
+    from hzbot.strategy.ev import baotou_tier
+
+    t0, n0 = baotou_tier(conc_ids, melds)
+    t1, n1 = baotou_tier(h_after, melds_after)
+    return t1 < t0 or (t1 == t0 and n1 > n0)
+
+
+def _open_worth_it(conc_ids, melds, h_after, melds_after) -> bool:
+    """§1 的「副露必要性」门：同向听副露只在**进张不亏**时才收。
+
+    用户原话「往往也可以副露去改善形状，**但要注意副露的必要性**」。
+    实测只用「爆头 tier 改善」当门太严：`bugs/baotou.txt` 的
+    `6667w223356b78t白` 打 `1b`（Astra 吃 `2b/3b`）副露后 tier 2→2 不变，
+    但进张（`_eff_total`）不亏 —— 那正是用户说的「改善形状」。
+
+    进张（`ukeire` 的 win+advance 权重和）是 v3 的通用尺度，前后手牌都是 13−3M 可比。
+    """
+    from hzbot.strategy.smart import _eff_total
+
+    return _eff_total(h_after, melds_after, None) >= _eff_total(conc_ids, melds, None)
+
+
+def _chi_key(h_after, melds_after, visible) -> tuple:
+    """§2 跨吃法的比较键（越大越好）：向听低 → 爆头 tier 低 → 爆头摸张多 → 听口存量多。"""
+    from hzbot.strategy.ev import baotou_tier
+
+    sh = shanten(h_after, melds_after).best
+    tier, n = baotou_tier(h_after, melds_after)
+    return (-sh, -tier, n, _wait_value(h_after, melds_after, visible))
 
 
 def _accept_open(conc_ids: list[int], melds, visible: tuple,
@@ -478,7 +543,18 @@ def value_gang(ctx: GangCtx) -> dict | None:
     conc_ids = _ids(ctx.conc)
     melds = list(ctx.melds)
 
+    v6 = getattr(ctx, "v6", None)
+
     if kind == "gang_an":
+        # §4 v6：早旬**捏暗刻**，等摸白杠爆
+        # （`bugs/gang.txt`：「手里已经有暗刻的情况，如果牌墙还比较深，可以考虑先留着不暗杠，
+        #  等摸到白板进行杠爆」）。
+        # 与 v5 §2「刻子是豪七本钱」同源，但这里守的是**杠爆** —— 杠后补摸必胡（杠上花+爆头）。
+        # v3 的原口径是「已听(s_keep==0) 就直接杠」，这条把它按墙深挡回去。
+        if v6 is not None and getattr(v6, "hold_trip_enabled", False):
+            live = ctx.wall_remaining - ctx.tail
+            if live >= getattr(v6, "hold_trip_wall", 40):
+                return None                 # 牌墙还深 → 捏着等摸白杠爆（杠爆先杠已在上游处理）
         # 捏着 quad、弃一张非 quad 的最优 13-手（评估七对/爆头用）
         _, h_keep = _best_discard_avoid(conc_ids, melds, tile)
         if h_keep is not None:
@@ -511,6 +587,11 @@ def value_gang(ctx: GangCtx) -> dict | None:
     if shanten(_remove(conc_ids, tile, 1), melds).best != 0:
         return None
     return {"kind": "gang_bu", "tile": code}
+
+
+def _code_has_white(conc_ids) -> bool:
+    """手里是否有财神（白）—— §4 的「杠爆潜力」预筛。"""
+    return BAI in conc_ids
 
 
 def _best_discard_avoid(hand_ids: list[int], melds, avoid: int) -> tuple[int, list[int] | None]:
@@ -601,6 +682,7 @@ def claim_reform(ctx):
     waits = set(tenpai_waits(ids, melds))
     if ctx.tile not in waits:
         return None, None
+    v6 = getattr(ctx, "v6", None)      # v6 策略实例；碰/吃两个分支都要用，故在分支前取
     tcode = ids2codes([ctx.tile])[0]
     m_after = len(melds) + 1
     # 已在爆头听 → **只保留"切白记飘"这一条**（那是 ×2 升级）；②进爆头听 / ③换听保听 都失去意义
@@ -661,14 +743,24 @@ def claim_reform(ctx):
                 _aa.remove(d)
                 if win_any_draw(_aa, melds + [_peng_meld]):
                     return {"action": "peng", "tile": tcode}, ids2codes([d])[0]
-            keep_tenpai = []
-            for d in sorted(set(rem)):
-                if d == BAI:
-                    continue
-                H = list(rem)
-                H.remove(d)
-                if BAI in H and tenpai_waits(H, melds + [{"kind": "peng", "tiles": [tcode] * 3}]):
-                    keep_tenpai.append(d)
+            # §6 v6：**绝张不碰**这一支（`bugs/pengcuo.txt`）。v3 的 `claim_reform` 碰分支
+            # **完全没有绝张检查**（`value_claim` 的碰分支才有）—— 实测 `6788w999b56t白`
+            # +吃345b 打 `8w`（绝张）时，v3 碰掉 `8w8w` 再弃 `9b`，**拆掉了 `999b` 刻子**；
+            # Astra 选择过。绝张只降低「补杠」价值，② 的爆头升级仍照收，只挡 ③ 换听保听。
+            # **不早退**：同一张牌可能同时可碰可吃（沿用 §9.5 修 bug 时的写法）。
+            if (v6 is not None and getattr(v6, "peng_gate_enabled", False)
+                    and left_unseen(ctx.conc, ctx.visible, ctx.tile) <= 0):
+                keep_tenpai = []
+            else:
+                keep_tenpai = []
+                for d in sorted(set(rem)):
+                    if d == BAI:
+                        continue
+                    H = list(rem)
+                    H.remove(d)
+                    if BAI in H and tenpai_waits(
+                            H, melds + [{"kind": "peng", "tiles": [tcode] * 3}]):
+                        keep_tenpai.append(d)
             if keep_tenpai:
                 d = _newness_after(list(rem), keep_tenpai)
                 if d is not None and _retune_ok(
@@ -677,6 +769,11 @@ def claim_reform(ctx):
                     return {"action": "peng", "tile": tcode}, ids2codes([d])[0]
 
     # ---- chi：仅上家；待牌能凑顺（付张2张） ----
+    # §2 v6：**跨吃法比较**。v3 是「首个通过的吃法就 return」，从不比较 ——
+    # 实测 `bugs/chicuo.txt` 的 `3355667w3378t白白` 打 `4w`：吃 `3w/5w` 的听口存量是 28、
+    # 吃 `5w/6w` 是 34（更好），但 `chi_consumes` 把 `3w/5w` 排在前面，后者**从没被算过**。
+    compare = v6 is not None and getattr(v6, "chi_best_enabled", False)
+    best = None
     if ctx.up_player and ctx.chi_count < 2:
         for (c1, c2) in chi_consumes(tcode, ctx.conc):
             rem = list(ids)
@@ -697,28 +794,42 @@ def claim_reform(ctx):
                 continue
             # ② 弃一张非白 → 立即任意即胡(爆头听)：副露后进爆头听，下一摸任意即胡
             _chi_meld = {"kind": "chi", "tiles": sorted([tcode, c1, c2])}
+            _hit = None
             for d in sorted(set(x for x in rem if x != BAI)):
                 _aa = list(rem)
                 _aa.remove(d)
                 if win_any_draw(_aa, melds + [_chi_meld]):
-                    return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]},
-                            ids2codes([d])[0])
-            keep_tenpai = []
-            for d in sorted(set(rem)):
-                if d == BAI:
-                    continue
-                H = list(rem)
-                H.remove(d)
-                if BAI in H and tenpai_waits(
-                        H, melds + [{"kind": "chi", "tiles": sorted([tcode, c1, c2])}]):
-                    keep_tenpai.append(d)
-            if keep_tenpai:
-                d = _newness_after(list(rem), keep_tenpai)
-                if d is not None and _retune_ok(
-                        ids, melds, rem, d, ctx.visible, len(melds) + 1,
-                        {"kind": "chi", "tiles": sorted([tcode, c1, c2])}):
-                    return ({"action": "chi", "tile": tcode, "consumes": [c1, c2]},
-                            ids2codes([d])[0])
+                    _hit = d
+                    break
+            if _hit is None:
+                keep_tenpai = []
+                for d in sorted(set(rem)):
+                    if d == BAI:
+                        continue
+                    H = list(rem)
+                    H.remove(d)
+                    if BAI in H and tenpai_waits(
+                            H, melds + [{"kind": "chi", "tiles": sorted([tcode, c1, c2])}]):
+                        keep_tenpai.append(d)
+                if keep_tenpai:
+                    d = _newness_after(list(rem), keep_tenpai)
+                    if d is not None and _retune_ok(
+                            ids, melds, rem, d, ctx.visible, len(melds) + 1,
+                            {"kind": "chi", "tiles": sorted([tcode, c1, c2])}):
+                        _hit = d
+            if _hit is None:
+                continue
+            act = ({"action": "chi", "tile": tcode, "consumes": [c1, c2]},
+                   ids2codes([_hit])[0])
+            if not compare:
+                return act                       # v3/v5：首个通过即返回
+            after = list(rem)
+            after.remove(_hit)
+            key = _chi_key(after, melds + [_chi_meld], ctx.visible)
+            if best is None or key > best[0]:
+                best = (key, act)
+    if best is not None:
+        return best[1]
     return None, None
 
 

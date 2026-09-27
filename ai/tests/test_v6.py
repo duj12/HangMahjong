@@ -16,8 +16,7 @@
 | §8 | 保留有关联的牌 | `HZ_V6_CONNECT_W` |
 | §9 | 早旬弃胡追爆头 | `HZ_V6_EARLY_CHASE`（**默认关**） |
 
-⚠️ **本文件分批写**：批 1（§3/§5/§8，弃牌评分）已实现，下面对应的用例是活的；
-§1/§2/§4/§6/§7/§9 的开关**已声明但尚未接线**，它们的用例等实现后再补。
+九条**全部已接线**（2026-09-27 一次写完）。
 """
 from __future__ import annotations
 
@@ -25,10 +24,37 @@ import random
 import unittest
 
 from hzbot.engine import blocks
-from hzbot.engine.tiles import parse, ids2codes
-from hzbot.strategy.smart import (SmartV3Policy, SmartV6No3, SmartV6No5, SmartV6No8,
-                                  SmartV6Policy, _cut_loss_v6, _pick_discard_v3,
-                                  _pick_discard_v6, _primary_score, _primary_score_v6)
+from hzbot.engine.tiles import BAI, parse, ids2codes
+from hzbot.strategy.base import HuCtx
+from hzbot.strategy.smart import (SmartV3Policy, SmartV6No1, SmartV6No3, SmartV6No4,
+                                  SmartV6No5, SmartV6No6, SmartV6No8, SmartV6Policy,
+                                  _cut_loss_v6, _pick_discard_v3, _pick_discard_v6,
+                                  _primary_score, _primary_score_v6)
+
+
+def _claim(conc_codes, tile, melds=(), visible=None, up=True, wall=84, tail=20,
+           catch=False, cc=0, is_dealer=False):
+    """`conc_codes` 收**码串列表**（与 `C()` 配套）。"""
+    from hzbot.strategy.claim import ClaimCtx
+
+    return ClaimCtx(conc=tuple(conc_codes), melds=tuple(melds),
+                    tile=parse([tile])[0], visible=tuple(visible or _Z),
+                    wall_remaining=wall, tail=tail, catch_play=catch,
+                    up_player=up, chi_count=cc, is_dealer=is_dealer)
+
+
+def _hu(hand, *, wall=84, tail=20, is_dealer=False, pending=False, drawn_white=False,
+        catch=False):
+    """`hand` 可传紧凑码串或 **id 列表**。
+
+    ⚠️ `HuCtx.conc14` 要的是 **id**（`chase_baotou` 内部按 id 比较，含 `BAI`），
+    传码串会让 `BAI not in ids` 恒成立 → 判胡路径静默退化成「直接胡」，
+    等价类用例会**空转通过**。
+    """
+    codes = tuple(hand) if isinstance(hand, (list, tuple)) else L(hand)
+    return HuCtx(conc14=codes, melds=(), pending_baotou=pending,
+                 visible=tuple(_Z), wall_remaining=wall, tail=tail,
+                 is_dealer=is_dealer, drawn_white=drawn_white, catch_play=catch)
 
 _Z = [0] * 34
 
@@ -115,6 +141,70 @@ class V6FallbackTest(unittest.TestCase):
         ids = L("67788w999b56t白")
         self.assertEqual(_pick_discard_v6(list(ids), [], list(_Z), v6=None),
                          _pick_discard_v3(list(ids), [], list(_Z)))
+
+    @staticmethod
+    def _all_off():
+        """九个开关**全部**退回 v3 口径（含尚未被上面 `_v3_equivalent` 覆盖的那些）。"""
+        p = V6FallbackTest._v3_equivalent()
+        p.open_same_enabled = False
+        p.chi_best_enabled = False
+        p.hold_trip_enabled = False
+        p.peng_gate_enabled = False
+        p.early_chase_enabled = False
+        return p
+
+    _CLAIM_CTX_ARGS = dict(melds=(), visible=None, wall=60, tail=20, catch=False,
+                           up=True, cc=0, is_dealer=False)
+
+    def test_claim_equals_v3_when_all_off(self):
+        """副露决策也要等价 —— §1/§2/§6/§7 全在 `decide_claim` 这条路上。"""
+        p = self._all_off()
+        v3 = SmartV3Policy()
+        bad = []
+        for seed in range(60):
+            rng = random.Random(seed)
+            ids = sorted(rng.sample(list(range(34)) * 4, 13))
+            ctx = _claim(ids2codes(ids), ids2codes([rng.choice(ids)])[0],
+                         up=bool(seed % 2), cc=0, is_dealer=bool(seed % 3 == 0))
+            if v3.decide_claim(ctx) != p.decide_claim(ctx):
+                bad.append(seed)
+        self.assertEqual(bad, [], f"这些 seed 上副露决策与 v3 不一致: {bad[:10]}")
+
+    def test_gang_equals_v3_when_all_off(self):
+        """杠决策也要等价 —— §4 在 `value_gang` 里。"""
+        from collections import Counter
+
+        from hzbot.strategy.claim import GangCtx
+        p = self._all_off()
+        v3 = SmartV3Policy()
+        bad = []
+        for seed in range(60):
+            rng = random.Random(seed + 9000)
+            ids = sorted(rng.sample(list(range(34)) * 4, 14))
+            cands = [("gang_an", ids2codes([t])[0])
+                     for t, n in Counter(ids).items() if t != BAI and n >= 4]
+            if not cands:
+                continue
+            ctx = GangCtx(conc=tuple(ids2codes(ids)), melds=(), visible=tuple(_Z),
+                          wall_remaining=60, tail=20, catch_play=False,
+                          candidates=tuple(cands))
+            if v3.decide_gang(ctx) != p.decide_gang(ctx):
+                bad.append(seed)
+        self.assertEqual(bad, [], f"这些 seed 上杠决策与 v3 不一致: {bad[:10]}")
+
+    def test_hu_equals_v3_when_all_off(self):
+        """判胡决策也要等价 —— §9 经 `_k1_decision` 钩子。"""
+        p = self._all_off()
+        v3 = SmartV3Policy()
+        bad = []
+        for seed in range(60):
+            rng = random.Random(seed + 7000)
+            ids = sorted(rng.sample(list(range(34)) * 4, 14))
+            ctx = _hu(ids, wall=60, tail=20, drawn_white=bool(seed % 2),
+                      is_dealer=bool(seed % 3 == 0))
+            if v3.decide_hu(ctx) != p.decide_hu(ctx):
+                bad.append(seed)
+        self.assertEqual(bad, [], f"这些 seed 上判胡与 v3 不一致: {bad[:10]}")
 
 
 class V6TripLossTest(unittest.TestCase):
@@ -283,6 +373,111 @@ class V6RegistryTest(unittest.TestCase):
                 else:
                     os.environ[k] = v
             importlib.reload(sm)
+
+
+class V6ClaimTest(unittest.TestCase):
+    """§1 同级副露 / §2 吃法比较 / §6 碰门（`bugs/baotou.txt` / `chicuo.txt` / `pengcuo.txt`）。"""
+
+    def test_open_same_shanten_when_worth_it(self):
+        """§1：非听牌同级吃，只要**进张不亏**就收（`bugs/baotou.txt` 的 `1b` 那手）。
+
+        v3 的吃要求**严格推进向听**（吃分支没传 `allow_same_shanten`），所以过；
+        v6 按「进张不亏」放行。
+        """
+        from hzbot.strategy.claim import ClaimCtx
+        hand = "6667w223356b78t白"                       # 用户样例：v3 过 / Astra 吃 2b3b
+        ctx = _claim(C(hand), "1b", up=True, wall=70)
+        self.assertIsNone(SmartV3Policy().decide_claim(ctx))
+        self.assertEqual(SmartV6Policy().decide_claim(ctx),
+                         {"action": "chi", "tile": "1b", "consumes": ["2b", "3b"]})
+        self.assertIsNone(SmartV6No1().decide_claim(ctx))
+
+    def test_peng_gate_blocks_dead_tile(self):
+        """§6：绝张不碰 —— `bugs/pengcuo.txt` 的 `8w` 那手。
+
+        v3 的 `claim_reform` 碰分支**没有绝张检查**，会碰掉一对死牌并拆走 `999b` 刻子；
+        Astra 过。可见张必须给真实的（河里已有两张 8w），全零 `pub` 下它不是绝张。
+        """
+        hand = "6788w999b56t白"
+        pub = list(_Z)
+        pub[parse(["8w"])[0]] = 2
+        ctx = _claim(C(hand), "8w", melds=_melds("chi:3b4b5b"), visible=pub,
+                     up=True, cc=1, wall=57)
+        self.assertEqual(SmartV3Policy().decide_claim(ctx), {"action": "peng", "tile": "8w"})
+        self.assertIsNone(SmartV6Policy().decide_claim(ctx))
+        self.assertEqual(SmartV6No6().decide_claim(ctx), {"action": "peng", "tile": "8w"})
+
+    def test_chi_best_compares_consumes(self):
+        """§2 的机制 + §7 的保护 —— `bugs/chicuo.txt` 的 `3355667w3378t白白` 打 `4w`。
+
+        这手值得说明：**Astra 是「过」**，而 v3 吃了 `3w/5w`（`chi_consumes` 的**首个通过项**；
+        另一个吃法 `5w/6w` 的听口存量是 34 比它更好，却**从没被算过** —— 这就是 §2 要修的缺陷）。
+        v6 在这手上**也过**，但**是 §7 七对保护拦下来的**（`pair_units=4` 且有白 →
+        `seven_lock` 命中），顺带和 Astra 一致。
+
+        所以本用例钉两件事：① v3 的「首个通过即返回」确实取了较差的吃法；
+        ② v6 端到端结果 = Astra。§2 的跨吃法比较本身在 `claim_reform` 内生效
+        （`compare=True` 时收集全部吃法再取 `_chi_key` 最优），单测在此手上观察不到差异。
+        """
+        hand = "3355667w3378t白白"
+        ctx = _claim(C(hand), "4w", up=True, wall=64)
+        v3_act = SmartV3Policy().decide_claim(ctx)
+        self.assertEqual(v3_act["consumes"], ["3w", "5w"], "v3 取首个通过项")
+        self.assertIsNone(SmartV6Policy().decide_claim(ctx), "v6 = Astra 的过（§7 拦下）")
+        # 关掉 §7 后不再被七对闸门拦 → 回到「会吃」（此时走 §2 的跨吃法比较）
+        off7 = SmartV6Policy()
+        off7.seven_enabled = False
+        self.assertIsNotNone(off7.decide_claim(ctx))
+
+
+class V6GangTest(unittest.TestCase):
+    """§4 早旬暗刻留手（`bugs/gang.txt`）。"""
+
+    def test_hold_trip_early(self):
+        """早旬（活墙 ≥ `hold_trip_wall`）捏暗刻等摸白杠爆；Astra 也是留。
+
+        用户原话：「如果牌墙还比较深，可以考虑先留着不暗杠，**等摸到白板**进行杠爆」
+        —— 注意是「等着摸到」，**不要求手里已经有白**。
+        """
+        from hzbot.strategy.claim import GangCtx
+        ctx = GangCtx(conc=tuple(C("45555w234789b")), melds=tuple(_melds("peng:东东东")),
+                      visible=tuple(_Z), wall_remaining=72, tail=20, catch_play=False,
+                      candidates=(("gang_an", "5w"),))
+        self.assertEqual(SmartV3Policy().decide_gang(ctx), {"kind": "gang_an", "tile": "5w"})
+        self.assertIsNone(SmartV6Policy().decide_gang(ctx))
+        self.assertEqual(SmartV6No4().decide_gang(ctx), {"kind": "gang_an", "tile": "5w"})
+
+    def test_gang_when_wall_shallow(self):
+        """晚旬不走 §4，退回 v3 的「已听就杠」。"""
+        from hzbot.strategy.claim import GangCtx
+        ctx = GangCtx(conc=tuple(C("45555w234789b")), melds=tuple(_melds("peng:东东东")),
+                      visible=tuple(_Z), wall_remaining=40, tail=20,  # 活墙 20 < 40
+                      catch_play=False, candidates=(("gang_an", "5w"),))
+        self.assertEqual(SmartV6Policy().decide_gang(ctx),
+                         SmartV3Policy().decide_gang(ctx))
+
+
+class V6EarlyChaseTest(unittest.TestCase):
+    """§9 早旬弃胡追爆头（`bugs/qihu.txt`）—— **默认关**。"""
+
+    def test_off_by_default(self):
+        self.assertFalse(SmartV6Policy().early_chase_enabled)
+
+    def test_early_chase_when_enabled(self):
+        """`3355667w33378t白白` 摸 3t（活墙 63）：v3 胡；v6 开 §9 则弃胡。"""
+        ctx = _hu("3355667w33378t白白", wall=83, tail=20, is_dealer=True)
+        self.assertEqual(SmartV3Policy().decide_hu(ctx), "hu")
+        self.assertEqual(SmartV6Policy().decide_hu(ctx), "hu")     # 默认关 → 与 v3 同
+        p = SmartV6Policy()
+        p.early_chase_enabled = True
+        self.assertEqual(p.decide_hu(ctx)["action"], "pass")
+
+    def test_catch_play_still_guards(self):
+        """抓打圈必胡这道保护不受 §9 影响。"""
+        ctx = _hu("3355667w33378t白白", wall=83, tail=20, catch=True)
+        p = SmartV6Policy()
+        p.early_chase_enabled = True
+        self.assertEqual(p.decide_hu(ctx), "hu")
 
 
 if __name__ == "__main__":
