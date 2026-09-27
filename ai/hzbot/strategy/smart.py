@@ -111,7 +111,7 @@ class SmartPolicy(Policy):
         hold = protected_tiles(hand, melds) if getattr(self, "hold_quad", True) else set()
         eff = getattr(self, "efficiency", "v2")
         fn = {"v2": _pick_discard_v2, "v3": _pick_discard_v3, "v4": _pick_discard_v4,
-              "v5": _pick_discard_v5}[eff]
+              "v5": _pick_discard_v5, "v6": _pick_discard_v6}[eff]
         t = fn(ids, melds, pub, hold, ctx=self._mortal_pick(board),
                shape=getattr(self, "shape_key", True), **self._discard_kwargs(board))
         if t is None:
@@ -545,6 +545,129 @@ class SmartV5NoDrift(SmartV5Policy):
     drift_claim_enabled = False
 
 
+class SmartV6Policy(SmartV3Policy):
+    """迭代 v6（用户 2026-09-27 口径）：v3 + 九条针对 Astra-0 复盘结论的改动。
+
+    口径来源是 `bugs/` 的九份复盘（每条都有真实牌谱样例）；完整说明见 docs/STRATEGY §10。
+    **每条一个独立开关**，可单独消融、单独回退 —— 九个自由度混在一起就验不出来了。
+
+    - **§1 非听牌同级副露**：`HZ_V6_OPEN_SAME`（默认开）—— 非听牌态吃/碰不推进向听也收，
+      但要「副露后朝爆头/单骑靠」。
+    - **§2 吃法要比较**：`HZ_V6_CHI_BEST`（默认开）—— v3 的吃分支「首个通过就 return」，
+      从不跨吃法比较（实测选过存量 28 的吃法，而另一个是 34）。
+    - **§3 对子 > 边坎**：`HZ_V6_PAIR_W`（默认 2.5；v3 是 1.5）—— 「碰可碰三家、
+      吃只吃上家」，这个自由度 v3 没有任何建模。
+    - **§4 早旬暗刻留手**：`HZ_V6_HOLD_TRIP`（默认开）+ `HZ_V6_HOLD_TRIP_WALL`（默认 40）
+      —— 手里有暗刻、牌墙还深时先留着，等摸白杠爆。
+    - **§5 刻子不拆**：`HZ_V6_TRIP_LOSS`（默认 60；顺子仍是 30）—— v3 的 `cut_loss`
+      对刻子与顺子同价（都是 30），**分不清两者**。
+    - **§6 碰的对错**：`HZ_V6_PENG_GATE`（默认开）—— 绝张只降低补杠价值，不阻止当前
+      副露自身的结构/爆头收益。
+    - **§7 七对/豪七**：`HZ_V6_SEVEN`（默认开）—— 移植 v5 的 `seven_lock` +
+      `pick_discard_seven_v5` + 杠侧捏张。
+    - **§8 保留有关联的牌**：`HZ_V6_CONNECT_W`（默认 1.0；v3 是 0）—— v3 的
+      `_connection_score`（自持邻居）排在 tiebreak 末位、几乎不起作用，这里折进主键。
+    - **§9 早旬弃胡追爆头**：`HZ_V6_EARLY_CHASE`（默认关，**风险最高**）+
+      `HZ_V6_EARLY_CHASE_WALL`（默认 50）—— 与 v5 的 k1 同向，而 k1 真服净亏
+      −0.645 分/局（见 docs/STRATEGY §9.4）。**默认关，需真服正面证据才打开。**
+
+    环境变量**全部类级读**：每桌重建走 `type(policy)()`，实例级设置会在重建后丢失
+    （见 `SmartPolicy.enable_chi` 的注释）。
+    """
+
+    name = "smart6"
+    efficiency = "v6"
+    # §1 非听牌同级副露（朝爆头/单骑靠）
+    open_same_enabled = os.environ.get("HZ_V6_OPEN_SAME") != "0"
+    # §2 吃法跨吃法比较，取最优
+    chi_best_enabled = os.environ.get("HZ_V6_CHI_BEST") != "0"
+    # §3 对子权重（v3 = blocks.PAIR_VALUE = 1.5）
+    pair_w = _env_int("HZ_V6_PAIR_W", 250) / 100.0
+    # §4 早旬暗刻留手
+    hold_trip_enabled = os.environ.get("HZ_V6_HOLD_TRIP") != "0"
+    hold_trip_wall = _env_int("HZ_V6_HOLD_TRIP_WALL", 40)
+    # §5 刻子拆形代价（v3 = blocks.FACE_LOSS = 30）
+    trip_loss = _env_int("HZ_V6_TRIP_LOSS", 60)
+    # §5 听牌态的「破刻子罚」（单位=张，从听口存量里扣；0 = 退回 v3）
+    trip_wait_penalty = _env_int("HZ_V6_TRIP_WAIT_PENALTY", 2)
+    # §6 碰门：绝张不硬拒
+    peng_gate_enabled = os.environ.get("HZ_V6_PENG_GATE") != "0"
+    # §7 七对 / 豪七
+    seven_enabled = os.environ.get("HZ_V6_SEVEN") != "0"
+    # §8 自持关联张进主键（v3 = 0，排在 tiebreak 末位）
+    connect_w = _env_int("HZ_V6_CONNECT_W", 100) / 100.0
+    # §9 早旬弃胡追爆头（**默认关**：与 v5 k1 同向，k1 真服净亏）
+    early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") == "1"
+    early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 50)
+
+    def _discard_kwargs(self, board=None):
+        return {"v6": self}
+
+
+class SmartV6No1(SmartV6Policy):
+    """v6 关 §1 非听牌同级副露——离线消融对照臂。"""
+
+    name = "smart6n1"
+    open_same_enabled = False
+
+
+class SmartV6No2(SmartV6Policy):
+    """v6 关 §2 吃法比较——离线消融对照臂。"""
+
+    name = "smart6n2"
+    chi_best_enabled = False
+
+
+class SmartV6No3(SmartV6Policy):
+    """v6 关 §3 对子权重（退回 v3 的 1.5）——离线消融对照臂。"""
+
+    name = "smart6n3"
+    pair_w = 1.5
+
+
+class SmartV6No4(SmartV6Policy):
+    """v6 关 §4 早旬暗刻留手——离线消融对照臂。"""
+
+    name = "smart6n4"
+    hold_trip_enabled = False
+
+
+class SmartV6No5(SmartV6Policy):
+    """v6 关 §5 刻子加价（退回 v3 的 30，且关掉听牌态破刻子罚）——离线消融对照臂。"""
+
+    name = "smart6n5"
+    trip_loss = 30
+    trip_wait_penalty = 0
+
+
+class SmartV6No6(SmartV6Policy):
+    """v6 关 §6 碰门——离线消融对照臂。"""
+
+    name = "smart6n6"
+    peng_gate_enabled = False
+
+
+class SmartV6No7(SmartV6Policy):
+    """v6 关 §7 七对/豪七——离线消融对照臂。"""
+
+    name = "smart6n7"
+    seven_enabled = False
+
+
+class SmartV6No8(SmartV6Policy):
+    """v6 关 §8 自持关联张（退回 v3 的 0）——离线消融对照臂。"""
+
+    name = "smart6n8"
+    connect_w = 0.0
+
+
+class SmartV6No9(SmartV6Policy):
+    """v6 关 §9 早旬弃胡（默认就是关，此臂用于显式钉住）——离线消融对照臂。"""
+
+    name = "smart6n9"
+    early_chase_enabled = False
+
+
 class SmartPolicyControl(SmartPolicy):
     """P3b A/B 对照臂：smart 弃牌 + 旧口径 碰/明杠/杠（无吃、明杠遇即杠）。
 
@@ -850,6 +973,54 @@ def _primary_score(t, after, melds, pub, shape_on=None):
     return score
 
 
+def _cut_loss_v6(t, after, melds, pub, trip_loss=None):
+    """v3 的 `blocks.cut_loss`，但**刻子单独加价**（顺子仍是 `FACE_LOSS=30`）。
+
+    用户口径（`bugs/kezi+danqi.txt`）：「手里有刻子的情况，尽量不要拆 …… 保留刻子也是
+    为了单骑的形状，有爆头甚至杠爆的机会」。
+
+    ⚠️ v3 的 `blocks.cut_loss` 对**刻子和顺子同价**（都走 `if b.kind == FACE: return 30`）
+    —— 它**分不清两者**。实测 `67788w999b56t白`+吃345b：拆 `999b` 刻子与拆 `678w` 顺子
+    都是 `30.0`，于是 v3 只按进张多（18 vs 17）就拆了刻子。这里把刻子提到 `trip_loss`。
+
+    不改 `blocks.py`（v3 共享）。
+    """
+    hand = after + [t]
+    for b in blocks.decompose(hand):
+        if t not in b.tiles:
+            continue
+        if b.kind == blocks.FACE and len(set(b.tiles)) == 1:
+            return float(blocks.FACE_LOSS if trip_loss is None else trip_loss)   # 刻子
+        break
+    return blocks.cut_loss(t, hand, pub)
+
+
+def _primary_score_v6(t, after, melds, pub, shape_on=None, *,
+                      pair_w=None, trip_loss=None, connect_w=0.0):
+    """v6 主键：v3 的三项 + 对子权重（§3）、刻子加价（§5）、自持关联张进主键（§8）。
+
+    用户三条口径（`bugs/`）：
+    - **§3 对子 > 边坎**：`789w335599b12t`+吃345t 那手，v3 只多 2 张进张就拆了对子。
+      原话「不看对子带来的碰的自由度（可以碰三家，吃只能吃上家）」—— 全仓无此建模，
+      故直接调高 `pair_w`。
+    - **§5 刻子不拆**：见 `_cut_loss_v6`。
+    - **§8 孤张 vs 有关联**：`_connection_score`（自持邻居）在 v3 里排 `_tiebreak_key`
+      **最后一位**、几乎不起作用；这里按 `connect_w` 折进主键。
+
+    ⚠️ 三个系数全默认 v3 值（`pair_w=PAIR_W`、`trip_loss=FACE_LOSS`、`connect_w=0`）
+    时，本函数与 `_primary_score` **逐字节等价** —— 这是 `V6FallbackTest` 的锚点。
+    """
+    on = SHAPE_KEY_ENABLED if shape_on is None else shape_on
+    score = _eff_total(after, melds, pub)
+    if on:
+        hand = after + [t]
+        score += (PAIR_W if pair_w is None else pair_w) * blocks.pair_count(after)
+        score -= BLOCK_LOSS_W * _cut_loss_v6(t, after, melds, pub, trip_loss)
+        if connect_w:
+            score += connect_w * _connection_score(after)
+    return score
+
+
 def _tiebreak_key(t, after, melds, pub, shape_on=None):
     """主键打平后的破平键：形状项 → 弃张优先级 → 靠张 → 结构分。"""
     on = SHAPE_KEY_ENABLED if shape_on is None else shape_on
@@ -904,14 +1075,21 @@ def _narrow_cands(ids, melds, cands, shape=None):
     return keep or cands
 
 
-def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None):
+def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None, scorer=None,
+                     tenpai_key=None):
     """(v3) 新版弃牌：去门控 + 存量化进张排序 + 搭子形状加成 + 5 搭收窄。
 
     return 要打出的牌 id（含刚摸的 14-3M 张手牌）。永不出财神。
 
     hold：本轮不可打的牌 id 集（如“捏第 4 张等补杠/暗杠”）；若无其它可打再解禁。
     shape：按实例覆盖形状层开关（消融 A/B）；None → 取 HZ_SHAPE_KEY。
+    scorer：非听态同向听的**主键**，默认 `_primary_score`（= v3 口径）。v6 传
+        `_primary_score_v6` 覆盖对子/刻子/关联张三项；**默认 None 时 v3 逐字节不变**。
+    tenpai_key：听牌态的择优键 `(t, after) -> tuple`，默认 v3 的
+        `(听口存量, cut_priority, _struct_score)`。同上，默认 None 时 v3 不变。
     """
+    if scorer is None:
+        scorer = _primary_score
     m = len(melds)
     held = set(hold or ())
     cands = [t for t in sorted(set(ids)) if t != BAI and t not in held]
@@ -941,13 +1119,15 @@ def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None):
                 return t
     if best == 0:
         # 听牌：先比听牌张存量，再比形状（同为 4 张听口时留两面、切坎/边，保改良）
-        return max(keep, key=lambda kv: (_wait_quality(kv[1], melds, pub),
-                                         blocks.cut_priority(kv[0]),
-                                         _struct_score(kv[1], pub)))[0]
+        key = tenpai_key or (lambda tt, aa: (
+            _wait_quality(aa, melds, pub),
+            blocks.cut_priority(tt),
+            _struct_score(aa, pub)))
+        return max(keep, key=lambda kv: key(kv[0], kv[1]))[0]
     # 两级比较：**先比主键，只在打平的候选里才算形状项**。
     # 形状项是纯破平键，但对每个候选都算要多花 ~140ms/决策（14 候选 × 6ms 枚举，
     # 2026-09-13 实测 80ms → 220ms）；两级写法语义完全等价而代价≈0。
-    scored = [(_primary_score(t, a, melds, pub, shape), (t, a)) for t, a in keep]
+    scored = [(scorer(t, a, melds, pub, shape), (t, a)) for t, a in keep]
     top = max(s for s, _ in scored)
     tied = [kv for s, kv in scored if s == top]
     if len(tied) == 1:
@@ -1043,6 +1223,55 @@ def _pick_discard_v5(ids, melds, pub, hold=None, ctx=None, shape=None, v5=None,
         if t is not None and t not in set(hold or ()):
             return t
     return _pick_discard_v3(ids, melds, pub, hold, ctx, shape)
+
+
+def _breaks_trip(t, after) -> bool:
+    """切 `t` 是否在拆**刻子**（`after + [t]` 里同种 3 张读作 FACE）。"""
+    hand = after + [t]
+    for b in blocks.decompose(hand):
+        if t in b.tiles:
+            return b.kind == blocks.FACE and len(set(b.tiles)) == 1
+    return False
+
+
+def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None):
+    """(v6) v3 弃牌骨架 + 七对分叉（§7）+ v6 主键（§3 对子 / §5 刻子 / §8 关联张）。
+
+    与 v3 的分歧**全部经两个钩子**（`scorer` 管非听态、`tenpai_key` 管听牌态），
+    候选枚举、向听分桶、爆头快捷分支与 v3 **逐字一致**；系数退化为 v3 值时
+    与 v3 逐字节等价（`V6FallbackTest` 的锚点）。
+
+    ⚠️ **听牌态必须单独处理**：v3 的听牌分支用的是 `_wait_quality`（听口存量），
+    **不经过 `_primary_score`** —— 所以 §3/§5/§8 只改主键的话，对听牌的手毫无作用。
+    实测用户 `bugs/kezi+danqi.txt` 的样例 `67788w999b56t白`+吃345b **正是听牌态**：
+    v3 弃 `9b`（拆 `999b` 刻子）只因它听口存量 18、`7w` 是 17 —— **只多 1 张就拆了刻子**。
+    故 §5 在听牌态按「破刻子罚 `trip_wait_penalty` 张」实现。
+
+    签名与 `_pick_discard_v3` 保持位置参数一致（`tools/shape_analyze.py`、
+    `mortal/probe.py` 与 tests 都按位置调用）。``v6`` 为 None 时退化为纯 v3。
+    """
+    if v6 is None:
+        return _pick_discard_v3(ids, melds, pub, hold, ctx, shape)
+    # §7 七对 / 豪七：门清 + 七对路线 → 存量优先弃牌（移植自 v5 §2）
+    if getattr(v6, "seven_enabled", False) and not melds and seven_lock(ids):
+        from hzbot.strategy.seven import pick_discard_seven_v5
+
+        t = pick_discard_seven_v5(ids, pub)
+        if t is not None and t not in set(hold or ()):
+            return t
+    scorer = (lambda t, a, m, p, sh: _primary_score_v6(
+        t, a, m, p, sh, pair_w=v6.pair_w, trip_loss=v6.trip_loss,
+        connect_w=v6.connect_w))
+    penalty = getattr(v6, "trip_wait_penalty", 0)
+
+    def tenpai_key(t, after):
+        wq = _wait_quality(after, melds, pub)
+        if penalty and _breaks_trip(t, after):
+            wq -= penalty                    # §5 听牌态：不为多几张胡牌拆刻子
+        return (wq, blocks.cut_priority(t), _struct_score(after, pub))
+
+    return _pick_discard_v3(ids, melds, pub, hold, ctx, shape,
+                            scorer=scorer, tenpai_key=tenpai_key)
 
 
 def _eff_total(ids13, melds, pub) -> float:

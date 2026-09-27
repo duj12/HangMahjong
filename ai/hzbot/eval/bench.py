@@ -25,7 +25,10 @@ from hzbot.strategy.smart import (SmartPolicy, SmartPolicyControl, SmartV3NoShap
                                   SmartV3Policy, SmartV3NoBaotouChase, SmartV4Policy,
                                   SmartV4PolicyNet, SmartV5NoDrift, SmartV5NoK1,
                                   SmartV5NoSevenDiscard, SmartV5NoSevenLock,
-                                  SmartV5NoTanki, SmartV5Policy)
+                                  SmartV5NoTanki, SmartV5Policy,
+                                  SmartV6No1, SmartV6No2, SmartV6No3, SmartV6No4,
+                                  SmartV6No5, SmartV6No6, SmartV6No7, SmartV6No8,
+                                  SmartV6No9, SmartV6Policy)
 
 REGISTRY = {
     # 统一命名：smart1(原 hz)/smart2(原 smart)/smart3/smart4(+mortal)；旧名 hz/smart 为别名
@@ -45,6 +48,17 @@ REGISTRY = {
     "smart5tk": SmartV5NoTanki,       # smart5 关 §3 听牌单骑转化（消融对照）
     "smart5k1": SmartV5NoK1,          # smart5 关 §4 k1 分档门（消融对照）
     "smart5df": SmartV5NoDrift,       # smart5 关 §5 爆头听飘财副露（消融对照）
+    # smart6：v3 + 九条 Astra-0 复盘结论（每条一个开关，见 docs/STRATEGY §10）
+    "smart6": SmartV6Policy,
+    "smart6n1": SmartV6No1,           # 关 §1 非听牌同级副露（消融对照）
+    "smart6n2": SmartV6No2,           # 关 §2 吃法比较（消融对照）
+    "smart6n3": SmartV6No3,           # 关 §3 对子权重（消融对照）
+    "smart6n4": SmartV6No4,           # 关 §4 早旬暗刻留手（消融对照）
+    "smart6n5": SmartV6No5,           # 关 §5 刻子加价（消融对照）
+    "smart6n6": SmartV6No6,           # 关 §6 碰门（消融对照）
+    "smart6n7": SmartV6No7,           # 关 §7 七对/豪七（消融对照）
+    "smart6n8": SmartV6No8,           # 关 §8 自持关联张（消融对照）
+    "smart6n9": SmartV6No9,           # 关 §9 早旬弃胡（消融对照）
     "mc": MCPolicy,                   # P4 触发态蒙特卡罗（已听/将听+墙浅），慢、仅供消融
     "baseline": BaselinePolicy,
     "random": RandomPolicy,

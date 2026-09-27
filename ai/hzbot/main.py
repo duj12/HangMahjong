@@ -22,7 +22,10 @@ from hzbot.strategy.base import BaselinePolicy, Policy, RandomPolicy, TsumogiriP
 from hzbot.strategy.hz import HzPolicy
 from hzbot.strategy.smart import (SmartPolicy, SmartV3Policy, SmartV5NoDrift,
                                   SmartV5NoK1, SmartV5NoSevenDiscard,
-                                  SmartV5NoSevenLock, SmartV5NoTanki, SmartV5Policy)
+                                  SmartV5NoSevenLock, SmartV5NoTanki, SmartV5Policy,
+                                  SmartV6No1, SmartV6No2, SmartV6No3, SmartV6No4,
+                                  SmartV6No5, SmartV6No6, SmartV6No7, SmartV6No8,
+                                  SmartV6No9, SmartV6Policy)
 
 POLICIES: dict[str, type[Policy]] = {
     "baseline": BaselinePolicy,
@@ -39,6 +42,17 @@ POLICIES: dict[str, type[Policy]] = {
     "smart5tk": SmartV5NoTanki,         # 关 §3 听牌单骑转化
     "smart5k1": SmartV5NoK1,            # 关 §4 k1 分档门
     "smart5df": SmartV5NoDrift,         # 关 §5 爆头听飘财副露
+    # smart6（v3 + 九条 Astra-0 复盘结论，每条一个独立开关）与其消融臂
+    "smart6": SmartV6Policy,
+    "smart6n1": SmartV6No1,             # 关 §1 非听牌同级副露
+    "smart6n2": SmartV6No2,             # 关 §2 吃法跨吃法比较
+    "smart6n3": SmartV6No3,             # 关 §3 对子权重
+    "smart6n4": SmartV6No4,             # 关 §4 早旬暗刻留手
+    "smart6n5": SmartV6No5,             # 关 §5 刻子加价
+    "smart6n6": SmartV6No6,             # 关 §6 碰门
+    "smart6n7": SmartV6No7,             # 关 §7 七对/豪七
+    "smart6n8": SmartV6No8,             # 关 §8 自持关联张
+    "smart6n9": SmartV6No9,             # 关 §9 早旬弃胡
     # 旧名兼容别名
     "hz": HzPolicy,
     "smart": SmartPolicy,

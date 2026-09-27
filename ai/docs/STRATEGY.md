@@ -682,3 +682,62 @@ python -m hzbot.eval.bench --n 400 --rounds 8 --seats smart5 smart5k1 smart5df s
 - **(c) net 的 `_infer_wall_tail` 会让活墙在局中跳变 20**：新门槛 32/43 比旧的 `min_wall_after_tail=4`
   敏感得多，局初若判不出「含死牌」则 `tail=0`，后续 `raw > 64` 才切 `tail=20`
   → **同局内活墙突然 −20**，k1 门可能从开到关。不是 bug（既有闸门同样受影响），但对拍要留意。
+
+## 10. v6（smart6）——按 Astra-0 复盘结论改造 v3（用户口径 2026-09-27）
+
+**来源**：用户人工比对了几百条「v3 vs Astra-0」的分歧，总结出 **9 类 v3 的弱点**，
+样例与说明在仓库根 `bugs/`（`baotou / chicuo / duizi>biankan / gang / kezi+danqi /
+pengcuo / qidui / qiecuo / qihu`）。
+
+**与 v5 的关系**：`SmartV6Policy(SmartV3Policy)` —— 继承 v3（不是 v5），
+七对/豪七从 v5 的 `seven.py` **照抄实现**，不继承 v5 的 §5 `drift_claim`。
+理由是**归因**：继承 v5 会让「v6 的改进」与「v5 继承来的行为」分不清。
+
+**九条各一个独立开关**（照 §9 的模式），可单独消融、单独回退：
+
+| § | 内容 | 开关 | 默认 |
+|---|---|---|---|
+| §1 | 非听牌同级副露（朝爆头/单骑靠） | `HZ_V6_OPEN_SAME` | 开 |
+| §2 | 吃法跨吃法比较（取最优） | `HZ_V6_CHI_BEST` | 开 |
+| §3 | 对子 > 边坎 | `HZ_V6_PAIR_W` | 2.5（v3 = 1.5） |
+| §4 | 早旬暗刻留手等摸白杠爆 | `HZ_V6_HOLD_TRIP` / `HZ_V6_HOLD_TRIP_WALL` | 开 / 40 |
+| §5 | 刻子不拆 | `HZ_V6_TRIP_LOSS` / `HZ_V6_TRIP_WAIT_PENALTY` | 60 / 2（v3 = 30 / 无） |
+| §6 | 碰的对错（绝张不硬拒） | `HZ_V6_PENG_GATE` | 开 |
+| §7 | 七对 / 豪华七对 | `HZ_V6_SEVEN` | 开 |
+| §8 | 保留有关联的牌 | `HZ_V6_CONNECT_W` | 1.0（v3 = 0） |
+| §9 | 早旬弃胡追爆头 | `HZ_V6_EARLY_CHASE` / `HZ_V6_EARLY_CHASE_WALL` | **关** / 50 |
+
+⚠️ **全部类级读 env**（每桌重建走 `type(policy)()`，实例级设置会丢）。
+
+### 10.1 实现进度（**分批做，每批 A/B 后再进下一批**）
+
+**批 1（§3 / §5 / §8，弃牌评分）—— 已实现。**
+
+三项都经 `_pick_discard_v3` 的两个**默认保持原行为**的钩子生效：
+`scorer=`（非听态主键）与 `tenpai_key=`（听牌态键）。默认 None 时 v3 逐字节不变 ——
+这是 `tests/test_v6.py::V6FallbackTest` 的锚点。
+
+⚠️ **听牌态必须单独处理**（实现时发现的坑）：v3 的听牌分支用的是 `_wait_quality`
+（听口存量），**不经过 `_primary_score`** —— 只改主键的话，**对听牌的手毫无作用**。
+用户 §5 的样例 `67788w999b56t白`+吃345b **正是听牌态**：v3 弃 `9b`（拆 `999b` 刻子）
+只因它听口存量 18、`7w` 是 17 —— **只多 1 张就拆了刻子**。
+故 §5 在听牌态按「**破刻子罚 `trip_wait_penalty` 张**」实现（罚 2 时翻转；罚 1 时两边
+打平、由 `cut_priority` 破平仍是 `9b`）。
+
+**§5 的根因**：v3 的 `blocks.cut_loss` 对**刻子和顺子同价**（都走 `if b.kind == FACE:
+return FACE_LOSS`）—— 它**分不清两者**。实测该手拆 `999b` 刻子与拆 `678w` 顺子都是 `30.0`。
+`_cut_loss_v6` 把刻子提到 `trip_loss`，**不改 `blocks.py`**（v3 共享）。
+
+**批 2（§1/§2/§6/§7 副露）、批 3（§4/§9 杠+判胡）—— 未实现**。
+开关已声明（`SmartV6Policy` 的类属性），消融臂 `smart6n1`…`smart6n9` 已注册，
+但**尚未接线** —— 批 2/3 落地前它们对行为无影响。
+
+### 10.2 跑法
+
+```bash
+python -m hzbot.eval.bench --seats smart6 smart6n3 smart3 smart3 --n 300 --rounds 8 --jobs 8
+cd ai && python tools/replay_compare.py --name "Astra-0" --policy smart6 --rooms a_27d33763ace3
+```
+
+**验收底线**：v6 平均分不显著低于 v3；**胡率下降 ≤ 2pp**；爆头 / 杠花 / 豪七三项不下降。
+**性能**：平均 <150ms、p95 <300ms。
