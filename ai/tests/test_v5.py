@@ -65,6 +65,17 @@ def _claim(conc, tile, melds=(), visible=None, up=True, wall=84, tail=20,
                     up_player=up, chi_count=cc, is_dealer=is_dealer)
 
 
+def _v5_tanki():
+    """§3 转单骑（副露侧 + 弃牌侧）自 2026-09-17 起**默认关** → 测 §3 行为必须显式打开。
+
+    ⚠️ 别退回裸 `SmartV5Policy()`：默认关之后，期望"有动作"的断言会失败，
+    而期望"过 / 回退 v3"的断言会**假通过**（同类坑见 §4 k1 的 `_v5_k1`）。
+    """
+    p = SmartV5Policy()
+    p.tanki_reform_enabled = True
+    return p
+
+
 def _m(*runs):
     """按码串列表造副露。"""
     return [{"kind": "chi", "tiles": list(r)} for r in runs]
@@ -308,7 +319,7 @@ class V5TankiReformTest(unittest.TestCase):
         act, d = reform_to_tanki(ctx)
         self.assertEqual(act, {"action": "peng", "tile": "4b"})
         self.assertIsNotNone(d)
-        self.assertEqual(SmartV5Policy().decide_claim(ctx), act)
+        self.assertEqual(_v5_tanki().decide_claim(ctx), act)
 
     def test_tanki_wait_helper(self):
         """`_tanki_wait` 只收**真单骑**（去掉一张后剩下恰好全是完整面子）。"""
@@ -346,7 +357,7 @@ class V5TankiReformTest(unittest.TestCase):
         碰成之后暗牌只剩 `7b7b`（14-3×4），副露 4 摊 —— 桩必须按这个状态建，
         否则 `_forced_is_sane` 会判它过期（这正是它的职责）。
         """
-        p = SmartV5Policy()
+        p = _v5_tanki()
         act = p.decide_claim(_claim("5b5b7b7b", "5b", _M3))
         self.assertEqual(act["action"], "peng")
         d = p._forced_discard
@@ -371,7 +382,7 @@ class V5TankiDiscardTest(unittest.TestCase):
     _CASE_TANKI = "1w2w3w4w5w6w7b8b9b5t5t5t3t"   # 弃 2t 之后的 13 张单骑形
 
     def _pick(self, hand, *, is_dealer=False, pub=None, v5=None):
-        p = v5 if v5 is not None else SmartV5Policy()
+        p = v5 if v5 is not None else _v5_tanki()
         t = _pick_discard_v5(L(hand), [], list(pub if pub is not None else _Z),
                              v5=p, is_dealer=is_dealer)
         return ids2codes([t])[0]
@@ -387,6 +398,12 @@ class V5TankiDiscardTest(unittest.TestCase):
     def test_dealer_exempt(self):
         """庄家豁免（庄胡 ×8 求稳）→ 与 v3 同选，不追单骑。"""
         self.assertEqual(self._pick(self._CASE, is_dealer=True), "5t")
+
+    def test_tanki_is_off_by_default(self):
+        """2026-09-17 口径：§3 转单骑默认关（真服牌谱显示它在宽听上开刀）。"""
+        self.assertFalse(SmartV5Policy().tanki_reform_enabled)
+        self.assertEqual(
+            ids2codes([_pick_discard_v5(L(self._CASE), [], list(_Z))])[0], "5t")
 
     def test_switch_off_falls_back_to_v3(self):
         p = SmartV5Policy()
@@ -409,7 +426,7 @@ class V5TankiDiscardTest(unittest.TestCase):
         tile = "5b"
         for want_dealer, label in ((False, "闲家应转单骑"), (True, "庄家应豁免")):
             ctx = _claim("5b5b7b7b", tile, _M3, is_dealer=want_dealer)
-            act = SmartV5Policy().decide_claim(ctx)
+            act = _v5_tanki().decide_claim(ctx)
             if want_dealer:
                 self.assertIsNone(act, label)
             else:
@@ -421,7 +438,7 @@ class V5TankiDiscardTest(unittest.TestCase):
         这是本次改动最易漏的一环：`_board_is_dealer` 取不到值就回落 False（不豁免），
         所以「线上庄家漏豁免」不会报错、只会静默少豁免。此处走完整 `decide` 路径钉住。
         """
-        p = SmartV5Policy()
+        p = _v5_tanki()
         hand = C(self._CASE)
         # 闲家（seat=0, dealer=1）→ 追单骑
         got = p.decide(_Board(hand, seat=0, dealer=1))
@@ -444,7 +461,7 @@ class V5TankiDiscardTest(unittest.TestCase):
             def visible_counts(self):
                 return list(_Z)
 
-        got = SmartV5Policy().decide(_NoSeat())
+        got = _v5_tanki().decide(_NoSeat())
         self.assertEqual(got, {"action": "discard", "tile": "2t"})
 
     def test_wait_nonwhite_excludes_white(self):
@@ -481,7 +498,7 @@ class V5TankiDiscardTest(unittest.TestCase):
         防「换单骑后锁死 / 为单骑牺牲过多」这类回归（用户 2026-09-16 追问：
         后续会不会更新成更宽的听口）。同时钉住「规则不是空转」——至少触发一次。
         """
-        p = SmartV5Policy()
+        p = _v5_tanki()
         fired = 0
         for code in ids2codes(range(34)):
             if code == BAI:

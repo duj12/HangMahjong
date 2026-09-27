@@ -400,8 +400,12 @@ class SmartV5Policy(SmartV3Policy):
     # §1 七对保护（副露侧） / §2 七对存量弃牌（弃牌侧）
     seven_lock_enabled = os.environ.get("HZ_V5_SEVEN") != "0"
     seven_discard_enabled = os.environ.get("HZ_V5_SEVEN_DISCARD") != "0"
-    # §3 听牌单骑转化 / §5 爆头听飘财副露
-    tanki_reform_enabled = os.environ.get("HZ_V5_TANKI") != "0"
+    # §3 转单骑（副露侧 `reform_to_tanki` + 弃牌侧 `_tanki_discard`）
+    # 2026-09-17 起**默认关**（用户口径）：查真服牌谱时发现它在宽听上开刀 ——
+    # `1w2w3w4w5w6w7b8b9b5t5t5t2t3t` 那类手会被判成该转单骑。要复现旧行为显式
+    # `HZ_V5_TANKI=1`。⚠️ 默认关后 `SmartV5NoTanki`（消融臂 smart5tk）与 `SmartV5Policy`
+    # 等价 —— 要跑「开 §3」的对照臂得用 `HZ_V5_TANKI=1`。
+    tanki_reform_enabled = os.environ.get("HZ_V5_TANKI", "0") != "0"
     drift_claim_enabled = os.environ.get("HZ_V5_DRIFT") != "0"
     # §4 k1（`HZ_K1=0` 亦全局关）。
     # 2026-09-16 起**默认关**：真服自由对战实测 k1 是 v5 唯一的默认拒胡来源 ——
