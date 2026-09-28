@@ -487,7 +487,9 @@ def _v6_candidate(ctx: ClaimCtx, act: dict, paid: list[int], meld: dict):
     eff1 = _eff_total(after, melds2, visible)
     sh0 = shanten(ids, list(ctx.melds)).best
     tier0, _ = _baotou_tier_visible(ids, list(ctx.melds), visible)
-    if (_breaks_pair(d, after) or _breaks_trip(d, after)) and not (
+    shape_decomp = getattr(ctx.v6, "shape_decomp", False)
+    if (_breaks_pair(d, after, shape_decomp)
+            or _breaks_trip(d, after, shape_decomp)) and not (
             sh1 < sh0 or tier1 < tier0):
         return None
     if (left_unseen(ctx.conc, ctx.visible, ctx.tile) <= 0
@@ -522,9 +524,8 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
     if sh0 == 0:
         if tier1 < tier0:
             return True
-        if tier1 > tier0:
-            return False
-        return n1 >= n0 + 2 and eff1 >= eff0 + 2
+        # 已听牌时，同级改听必须直接改善爆头 tier；仅多几张普通听口不值得副露。
+        return False
     if tier1 < tier0:
         return True
     if tier1 == tier0:

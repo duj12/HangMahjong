@@ -585,6 +585,8 @@ class SmartV6Policy(SmartV3Policy):
 
     name = "smart6"
     efficiency = "v6"
+    # 通用块拆法：先完整面子、再搭子，最后才对子/浮张。
+    shape_decomp = True
     # §1 非听牌同级副露（朝爆头/单骑靠）
     open_same_enabled = os.environ.get("HZ_V6_OPEN_SAME") != "0"
     # §2 吃法跨吃法比较，取最优
@@ -683,9 +685,10 @@ class SmartV6Policy(SmartV3Policy):
                     or one_draw_to_any(after, melds, visible)):
                 continue
             _, draws = baotou_tier(after, melds, visible)
-            if _breaks_connection(d, after):
+            if _breaks_connection(d, after, self.shape_decomp):
                 rank = 0       # 多块重叠处的冗余靠张，优先切
-            elif _breaks_pair(d, after) or _breaks_trip(d, after):
+            elif (_breaks_pair(d, after, self.shape_decomp)
+                  or _breaks_trip(d, after, self.shape_decomp)):
                 rank = 1       # 其次才是拆边对/刻
             elif is_honor(d):
                 rank = 2
@@ -1113,7 +1116,7 @@ def _primary_score(t, after, melds, pub, shape_on=None):
     return score
 
 
-def _cut_loss_v6(t, after, melds, pub, trip_loss=None):
+def _cut_loss_v6(t, after, melds, pub, trip_loss=None, v6_decomp=False):
     """v3 的 `blocks.cut_loss`，但**刻子单独加价**（顺子仍是 `FACE_LOSS=30`）。
 
     用户口径（`bugs/kezi+danqi.txt`）：「手里有刻子的情况，尽量不要拆 …… 保留刻子也是
@@ -1126,13 +1129,39 @@ def _cut_loss_v6(t, after, melds, pub, trip_loss=None):
     不改 `blocks.py`（v3 共享）。
     """
     hand = after + [t]
-    for b in blocks.decompose(hand):
+    decomposition = (blocks.decompose_v6(hand) if v6_decomp
+                     else blocks.decompose(hand))
+    if not v6_decomp:
+        for b in decomposition:
+            if t not in b.tiles:
+                continue
+            if b.kind == blocks.FACE and len(set(b.tiles)) == 1:
+                return float(blocks.FACE_LOSS if trip_loss is None else trip_loss)
+            break
+        return blocks.cut_loss(t, hand, pub, decomposition=decomposition)
+    costs = []
+    for b in decomposition:
         if t not in b.tiles:
             continue
         if b.kind == blocks.FACE and len(set(b.tiles)) == 1:
-            return float(blocks.FACE_LOSS if trip_loss is None else trip_loss)   # 刻子
-        break
-    return blocks.cut_loss(t, hand, pub)
+            cost = float(blocks.FACE_LOSS if trip_loss is None else trip_loss)
+        elif b.kind == blocks.FACE:
+            cost = float(blocks.FACE_LOSS)
+        elif b.kind == blocks.FLOAT:
+            cost = blocks.FLOAT_LOSS_SCALE * blocks.cut_connectivity(t, hand, pub)
+        else:
+            own = counts(hand)
+            vis = list(pub) if pub else [0] * blocks.N_KINDS
+            cost = 0.0
+            for w in blocks._waits_of(b):
+                if (0 <= w < blocks.N_KINDS
+                        and suit_of(w) == suit_of(b.tiles[0])):
+                    cost += max(0, 4 - vis[w] - own[w])
+        costs.append(cost)
+    if costs:
+        # 同一牌可能在多个块里：7w8w9w+9w 切 9w 应能切浮张，而不是误判为拆面子。
+        return min(costs)
+    return 0.0
 
 
 def _extends_trip(t, after) -> bool:
@@ -1155,16 +1184,20 @@ def _has_trip_extension(ids) -> bool:
     return False
 
 
-def _is_float_tile(t, after) -> bool:
-    for b in blocks.decompose(after + [t]):
-        if t in b.tiles:
-            return b.kind == blocks.FLOAT
-    return False
+def _is_float_tile(t, after, v6_decomp=False) -> bool:
+    decomposition = (blocks.decompose_v6(after + [t]) if v6_decomp
+                     else blocks.decompose(after + [t]))
+    if not v6_decomp:
+        for b in decomposition:
+            if t in b.tiles:
+                return b.kind == blocks.FLOAT
+        return False
+    return any(t in b.tiles and b.kind == blocks.FLOAT for b in decomposition)
 
 
 def _primary_score_v6(t, after, melds, pub, shape_on=None, *,
                       pair_w=None, trip_loss=None, connect_w=0.0,
-                      trip_extension_penalty=0.0):
+                      trip_extension_penalty=0.0, v6_decomp=False):
     """v6 主键：v3 的三项 + 对子权重（§3）、刻子加价（§5）、自持关联张进主键（§8）。
 
     用户三条口径（`bugs/`）：
@@ -1183,13 +1216,14 @@ def _primary_score_v6(t, after, melds, pub, shape_on=None, *,
     if on:
         hand = after + [t]
         score += (PAIR_W if pair_w is None else pair_w) * blocks.pair_count(after)
-        score -= BLOCK_LOSS_W * _cut_loss_v6(t, after, melds, pub, trip_loss)
+        score -= BLOCK_LOSS_W * _cut_loss_v6(
+            t, after, melds, pub, trip_loss, v6_decomp)
         if connect_w:
             score += connect_w * _connection_score(after)
         if trip_extension_penalty and _has_trip_extension(hand):
             if _extends_trip(t, after):
                 score -= trip_extension_penalty
-            if _is_float_tile(t, after):
+            elif _is_float_tile(t, after, v6_decomp):
                 score += trip_extension_penalty
     return score
 
@@ -1250,7 +1284,7 @@ def _narrow_cands(ids, melds, cands, shape=None):
 
 def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None, scorer=None,
                      tenpai_key=None, win_key=None, tiebreak_key=None,
-                     score_tolerance=0.0):
+                     score_tolerance=0.0, rank_key=None):
     """(v3) 新版弃牌：去门控 + 存量化进张排序 + 搭子形状加成 + 5 搭收窄。
 
     return 要打出的牌 id（含刚摸的 14-3M 张手牌）。永不出财神。
@@ -1304,8 +1338,15 @@ def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None, scorer=No
     # 形状项是纯破平键，但对每个候选都算要多花 ~140ms/决策（14 候选 × 6ms 枚举，
     # 2026-09-13 实测 80ms → 220ms）；两级写法语义完全等价而代价≈0。
     scored = [(scorer(t, a, melds, pub, shape), (t, a)) for t, a in keep]
-    top = max(s for s, _ in scored)
-    tied = [kv for s, kv in scored if s >= top - score_tolerance]
+    if rank_key is None:
+        top = max(s for s, _ in scored)
+        tied = [kv for s, kv in scored if s >= top - score_tolerance]
+    else:
+        ranked = [(rank_key(t, a), s, (t, a)) for s, (t, a) in scored]
+        top_rank = max(k for k, _, _ in ranked)
+        same_shape = [(s, kv) for k, s, kv in ranked if k == top_rank]
+        top = max(s for s, _ in same_shape)
+        tied = [kv for s, kv in same_shape if s >= top - score_tolerance]
     if len(tied) == 1:
         return tied[0][0]
     key_fn = tiebreak_key or _tiebreak_key
@@ -1402,32 +1443,51 @@ def _pick_discard_v5(ids, melds, pub, hold=None, ctx=None, shape=None, v5=None,
     return _pick_discard_v3(ids, melds, pub, hold, ctx, shape)
 
 
-def _breaks_trip(t, after) -> bool:
+def _breaks_trip(t, after, v6_decomp=False) -> bool:
     """切 `t` 是否在拆**刻子**（`after + [t]` 里同种 3 张读作 FACE）。"""
     hand = after + [t]
-    for b in blocks.decompose(hand):
-        if t in b.tiles:
-            return b.kind == blocks.FACE and len(set(b.tiles)) == 1
-    return False
+    decomposition = (blocks.decompose_v6(hand) if v6_decomp
+                     else blocks.decompose(hand))
+    if not v6_decomp:
+        for b in decomposition:
+            if t in b.tiles:
+                return b.kind == blocks.FACE and len(set(b.tiles)) == 1
+        return False
+    matching = [b for b in decomposition if t in b.tiles]
+    return bool(matching) and all(
+        b.kind == blocks.FACE and len(set(b.tiles)) == 1 for b in matching)
 
 
-def _breaks_pair(t, after) -> bool:
+def _breaks_pair(t, after, v6_decomp=False) -> bool:
     """切 `t` 是否拆掉一个**独立对子块**（复合形里的对张不算）。"""
     hand = after + [t]
-    for b in blocks.decompose(hand):
-        if t in b.tiles:
-            return b.kind == blocks.PAIR
-    return False
+    decomposition = (blocks.decompose_v6(hand) if v6_decomp
+                     else blocks.decompose(hand))
+    if not v6_decomp:
+        for b in decomposition:
+            if t in b.tiles:
+                return b.kind == blocks.PAIR
+        return False
+    matching = [b for b in decomposition if t in b.tiles]
+    return bool(matching) and all(b.kind == blocks.PAIR for b in matching)
 
 
-def _breaks_connection(t, after) -> bool:
+def _breaks_connection(t, after, v6_decomp=False) -> bool:
     """切 `t` 是否从两面/坎张/边张/顺子里抽出一张。"""
     hand = after + [t]
-    for b in blocks.decompose(hand):
-        if t in b.tiles:
-            return b.kind in (blocks.RYANMEN, blocks.KANCHAN,
-                              blocks.PENCHAN, blocks.FACE)
-    return False
+    decomposition = (blocks.decompose_v6(hand) if v6_decomp
+                     else blocks.decompose(hand))
+    if not v6_decomp:
+        for b in decomposition:
+            if t in b.tiles:
+                return b.kind in (blocks.RYANMEN, blocks.KANCHAN,
+                                  blocks.PENCHAN, blocks.FACE)
+        return False
+    matching = [b for b in decomposition if t in b.tiles]
+    return bool(matching) and all(
+        b.kind in (blocks.RYANMEN, blocks.KANCHAN,
+                   blocks.PENCHAN, blocks.FACE)
+        for b in matching)
 
 
 def _long_run_edge(t, after) -> bool:
@@ -1445,13 +1505,46 @@ def _long_run_edge(t, after) -> bool:
     return all(x in after and suit_of(x) == s for x in run)
 
 
-def _overlap_bonus(t, after) -> int:
+def _overlap_bonus(t, after, v6_decomp=False) -> int:
     """复合形里同一张牌同时服务多个块时，切这张的冗余收益。"""
     hand = after + [t]
-    overlap = sum(t in b.tiles for b in blocks.decompose(hand))
+    decomposition = (blocks.decompose_v6(hand) if v6_decomp
+                     else blocks.decompose(hand))
+    if not v6_decomp:
+        overlap = sum(t in b.tiles for b in decomposition)
+    else:
+        overlap = sum(t in b.tiles and b.kind != blocks.FLOAT
+                      for b in decomposition)
     if overlap <= 1:
         return 0
     return 20 * overlap * (5 - blocks.cut_priority(t))
+
+
+def _v6_shape_key(t, before, after, v6_decomp=True):
+    """按 v6 拆法保留已有块：先不拆面子，再尽量保留非浮张块。
+
+    块损失总数打平后仍走正常进张/对子/靠张评分，因此不会把“搭子 > 对子”
+    无条件全局化；它只保护当前拆法已经识别出的关联块。
+    """
+    decomposition = (blocks.decompose_v6(before) if v6_decomp
+                     else blocks.decompose(before))
+    left = counts(after)
+    lost_faces = 0
+    lost_extensions = 0
+    lost_non_float = 0
+    for b in decomposition:
+        if b.kind == blocks.FLOAT:
+            continue
+        need = counts(b.tiles)
+        if all(left[i] >= need[i] for i in range(34)):
+            for i in range(34):
+                left[i] -= need[i]
+            continue
+        lost_non_float += 1
+        lost_faces += b.kind == blocks.FACE
+    # 6667 的 7 不是普通浮张，而是刻子的延伸张；切它会丢掉杠爆/单骑的改良。
+    lost_extensions = int(_extends_trip(t, after))
+    return -lost_faces, -lost_extensions, -lost_non_float
 
 
 def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
@@ -1476,26 +1569,31 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
     """
     if v6 is None:
         return _pick_discard_v3(ids, melds, pub, hold, ctx, shape)
+    shape_decomp = getattr(v6, "shape_decomp", False)
     scorer = (lambda t, a, m, p, sh: _primary_score_v6(
         t, a, m, p, sh, pair_w=v6.pair_w, trip_loss=v6.trip_loss,
         connect_w=v6.connect_w,
-        trip_extension_penalty=v6.trip_extension_penalty))
+        trip_extension_penalty=v6.trip_extension_penalty,
+        v6_decomp=shape_decomp))
     penalty = getattr(v6, "trip_wait_penalty", 0)
     pair_penalty = getattr(v6, "pair_wait_penalty", 0)
     connect_penalty = getattr(v6, "connect_wait_penalty", 0)
 
     def tenpai_key(t, after):
         wq = _wait_quality(after, melds, pub)
-        if penalty and _breaks_trip(t, after):
+        if penalty and _breaks_trip(t, after, shape_decomp):
             wq -= penalty                    # §5 听牌态：不为多几张胡牌拆刻子
-        if pair_penalty and _breaks_pair(t, after):
+        if pair_penalty and _breaks_pair(t, after, shape_decomp):
             wq -= pair_penalty               # §3 听牌态：对子可碰三家，先保对子
-        if connect_penalty and _breaks_connection(t, after):
+        if connect_penalty and _breaks_connection(t, after, shape_decomp):
             wq -= connect_penalty           # §8 听牌态：保留有关联的靠张
-        overlap = _overlap_bonus(t, after) if v6.connect_w else 0
+        overlap = (_overlap_bonus(t, after, shape_decomp)
+                   if v6.connect_w else 0)
         pair_stock = 0
-        if pair_penalty and _breaks_pair(t, after):
-            for b in blocks.decompose(after):
+        if pair_penalty and _breaks_pair(t, after, shape_decomp):
+            decomposition = (blocks.decompose_v6(after) if shape_decomp
+                             else blocks.decompose(after))
+            for b in decomposition:
                 if b.kind != blocks.PAIR:
                     continue
                 p = b.tiles[0]
@@ -1520,6 +1618,9 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
     )
     extra = ({"tiebreak_key": v6_tiebreak, "score_tolerance": 0.25}
              if shaped and claim_tiebreak else {})
+    if shape_decomp:
+        extra["rank_key"] = (lambda t, after:
+                             _v6_shape_key(t, ids, after, True))
     normal_t = _pick_discard_v3(ids, melds, pub, hold, ctx, shape,
                                 scorer=scorer, tenpai_key=tenpai_key,
                                 win_key=tenpai_key, **extra)

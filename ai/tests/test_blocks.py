@@ -61,6 +61,37 @@ class CompoundShapeTest(unittest.TestCase):
                          _skeleton(parse(["5b", "5b"])))
 
 
+class V6DecomposeTest(unittest.TestCase):
+    def test_face_before_ryanmen_pair(self):
+        got = blocks.format_blocks(
+            blocks.decompose_v6(parse(["7w", "8w", "9w", "9w"])))
+        self.assertEqual(got, "face:7w8w9w float:9w")
+
+    def test_pair_splits_into_kanchan(self):
+        got = blocks.format_blocks(
+            blocks.decompose_v6(parse(["3b", "5b", "5b", "9b", "9b"])))
+        self.assertEqual(got, "kanchan:3b5b float:5b pair:9b9b")
+
+    def test_every_isolated_neighbor_uses_pair_as_taatsu(self):
+        for suit in "wbt":
+            base = {"w": 0, "b": 9, "t": 18}[suit]
+            for y in range(9):
+                for d in (-2, -1, 1, 2):
+                    x = y + d
+                    if not 0 <= x < 9:
+                        continue
+                    tiles = [base + x, base + y, base + y]
+                    got = blocks.decompose_v6(tiles)
+                    with self.subTest(suit=suit, x=x + 1, y=y + 1):
+                        self.assertEqual(
+                            [b.kind for b in got].count(blocks.FLOAT), 1)
+                        self.assertEqual(
+                            [b.kind for b in got].count(blocks.PAIR), 0)
+                        self.assertEqual(sum(
+                            b.kind in (blocks.RYANMEN, blocks.KANCHAN,
+                                       blocks.PENCHAN) for b in got), 1)
+
+
 class BruteForceExactnessTest(unittest.TestCase):
     """独立暴力枚举对拍：DFS 的 Σ RANK 必须等于全部读法的最大值。"""
 
@@ -103,6 +134,19 @@ class BruteForceExactnessTest(unittest.TestCase):
             want = max(blocks.rank_sum(r) for r in self._all_readings(ids))
             with self.subTest(ids=ids2codes(ids)):
                 self.assertAlmostEqual(blocks.rank_sum(blocks.decompose(ids)), want)
+
+    def test_v6_shape_vector_is_optimal(self):
+        random.seed(20260928)
+        for _ in range(200):
+            n = random.randint(2, 7)
+            tiles = [random.randrange(0, 9) for _ in range(n)]
+            if random.random() < 0.3:
+                tiles += [random.randrange(27, 33)]
+            ids = sorted(tiles)
+            want = max(blocks._v6_shape(r) for r in self._all_readings(ids))
+            with self.subTest(ids=ids2codes(ids)):
+                self.assertEqual(
+                    blocks._v6_shape(blocks.decompose_v6(ids)), want)
 
 
 class ProperCountTest(unittest.TestCase):

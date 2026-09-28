@@ -106,6 +106,7 @@ class V6FallbackTest(unittest.TestCase):
         p.connect_wait_penalty = 0
         p.connect_w = 0.0         # v3 里 _connection_score 排在 tiebreak 末位
         p.trip_extension_penalty = 0.0
+        p.shape_decomp = False    # v3 使用通用 decompose，不使用 v6 先面子后搭子
         p.seven_enabled = False
         return p
 
@@ -352,7 +353,7 @@ class V6ConnectTest(unittest.TestCase):
             _connection_score(after), places=6)
 
     def test_connect_w_flips_the_user_samples(self):
-        """两例都靠 §8 翻正；关掉 §8 必须退回 v3。"""
+        """关 §8 且关闭 v6 新拆法后必须退回 v3；新拆法本身可独立改第二例。"""
         from hzbot.engine.tiles import parse as _p
         for hand, meldspec, v3_pick, v6_pick in (
                 ("2788w999b556t白", "chi:3b4b5b", "8w", "2w"),
@@ -364,9 +365,11 @@ class V6ConnectTest(unittest.TestCase):
             self.assertEqual(
                 ids2codes([_pick_discard_v6(list(ids), melds, list(_Z),
                                             v6=SmartV6Policy())])[0], v6_pick, hand)
+            no_connect = SmartV6No8()
+            no_connect.shape_decomp = False
             self.assertEqual(
                 ids2codes([_pick_discard_v6(list(ids), melds, list(_Z),
-                                            v6=SmartV6No8())])[0], v3_pick,
+                                            v6=no_connect)])[0], v3_pick,
                 f"{hand}: 关掉 §8 应退回 v3")
 
 

@@ -175,7 +175,7 @@ class Smart6ClaimFixTest(unittest.TestCase):
                                    melds=[M("peng:888t")], visible=pub,
                                    up=False, wall=58))
         self.assertEqual(act, {"action": "peng", "tile": "3b"})
-        self.assertEqual(p._forced_discard, "4b")
+        self.assertEqual(p._forced_discard, "6t")
 
     def test_already_baotou_peng_white_drift(self):
         p = SmartV6Policy()
@@ -213,9 +213,9 @@ class Smart6DiscardFixTest(unittest.TestCase):
         pub = list(_Z)
         pub[parse(["5w"])[0]] = 1
         cases = [
-            ("335567w333t白白", [M("chi:7t8t9t")], "5w"),
-            ("66789w688b22789t白", (), "6b"),
-            ("66789w88b122678t白", (), "1t"),
+            ("335567w333t白白", [M("chi:7t8t9t")], "3w"),
+            ("66789w688b22789t白", (), "8b"),
+            ("66789w88b122678t白", (), "2t"),
             ("789w335599b12t", [M("chi:3t4t5t")], "1t"),
             ("7799w45678b89t", [M("chi:5w6w7w")], "9t"),
         ]
@@ -259,6 +259,13 @@ class Smart6DiscardFixTest(unittest.TestCase):
                 ("6667w223356b578t白", list(_Z), "5t")):
             self.assertEqual(ids2codes([_pick_discard_v6(
                 L(hand), [], visible, v6=p)])[0], want, hand)
+
+    def test_middle_pair_gap_keeps_355_structure(self):
+        pub = [1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0,
+               1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3, 3, 0, 2, 4, 1, 3, 0]
+        self.assertEqual(ids2codes([_pick_discard_v6(
+            L("7899w35599b12t"), [M("chi:3t4t5t")], pub,
+            v6=SmartV6Policy())])[0], "9w")
 
 
 class Smart6HuFixTest(unittest.TestCase):

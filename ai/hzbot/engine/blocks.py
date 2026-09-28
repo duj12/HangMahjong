@@ -138,12 +138,78 @@ def decompose(conc_ids) -> list[Block]:
     return list(_dfs(_counts33(conc_ids))[1])
 
 
+def _v6_shape(blocks_) -> tuple[int, ...]:
+    """v6 结构向量：面子、搭子、两面/坎张/边张、对子。"""
+    faces = sum(b.kind == FACE for b in blocks_)
+    taatsu = sum(b.kind in (RYANMEN, KANCHAN, PENCHAN) for b in blocks_)
+    ryanmen = sum(b.kind == RYANMEN for b in blocks_)
+    kanchan = sum(b.kind == KANCHAN for b in blocks_)
+    penchan = sum(b.kind == PENCHAN for b in blocks_)
+    pairs = sum(b.kind == PAIR for b in blocks_)
+    return faces, taatsu, ryanmen, kanchan, penchan, pairs
+
+
+@lru_cache(maxsize=1 << 12)
+def _dfs_v6(state: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[Block, ...]]:
+    """v6 拆块：完整面子 > 搭子 > 对子/浮张，使用显式字典序而非权重。"""
+    i = -1
+    for k in range(N_KINDS):
+        if state[k]:
+            i = k
+            break
+    if i < 0:
+        return ((0, 0, 0, 0, 0, 0), ())
+
+    s = list(state)
+    honor = _HONOR[i]
+    lo = i % 9
+    best: tuple[tuple[int, ...], tuple[Block, ...]] = ((-1,), ())
+
+    def take(kind: str, tiles: tuple[int, ...]) -> None:
+        nonlocal best
+        ns = s[:]
+        for t in tiles:
+            ns[t] -= 1
+        sub_shape, sub_blocks = _dfs_v6(tuple(ns))
+        faces, taatsu, ryanmen, kanchan, penchan, pairs = sub_shape
+        cand_shape = (
+            faces + (kind == FACE),
+            taatsu + (kind in (RYANMEN, KANCHAN, PENCHAN)),
+            ryanmen + (kind == RYANMEN),
+            kanchan + (kind == KANCHAN),
+            penchan + (kind == PENCHAN),
+            pairs + (kind == PAIR),
+        )
+        cand = (cand_shape, (Block(kind, tiles),) + sub_blocks)
+        if cand[0] > best[0]:
+            best = cand
+
+    if s[i] >= 3:
+        take(FACE, (i, i, i))
+    if not honor and lo <= 6 and s[i + 1] and s[i + 2]:
+        take(FACE, (i, i + 1, i + 2))
+    if not honor and lo <= 7 and s[i + 1]:
+        take(PENCHAN if lo in (0, 7) else RYANMEN, (i, i + 1))
+    if not honor and lo <= 6 and s[i + 2]:
+        take(KANCHAN, (i, i + 2))
+    if s[i] >= 2:
+        take(PAIR, (i, i))
+    take(FLOAT, (i,))
+
+    return best
+
+
+def decompose_v6(conc_ids) -> list[Block]:
+    """v6 专用块拆法：面子优先、其次搭子，不看牌种边缘/对子身份。"""
+    return list(_dfs_v6(_counts33(conc_ids))[1])
+
+
 def rank_sum(blocks) -> float:
     """选读法用的目标函数值（调试/测试用）。"""
     return sum(RANK[b.kind] for b in blocks)
 
 
-def cut_loss(t: int, conc_ids, pub=None) -> float:
+def cut_loss(t: int, conc_ids, pub=None, decomposition=None) -> float:
     """切 ``t`` 的**拆形代价**——按拆分逐块计价（用户口径 2026-09-13）。
 
     > 有了形状拆分搭子……就能更好去判断切某一张损的进张。
@@ -161,7 +227,7 @@ def cut_loss(t: int, conc_ids, pub=None) -> float:
     """
     c = _counts33(conc_ids)
     vis = list(pub) if pub else [0] * N_KINDS
-    for b in decompose(conc_ids):
+    for b in (decompose(conc_ids) if decomposition is None else decomposition):
         if t not in b.tiles:
             continue
         if b.kind == FACE:
