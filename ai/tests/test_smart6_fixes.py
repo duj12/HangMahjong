@@ -144,6 +144,17 @@ class Smart6ClaimFixTest(unittest.TestCase):
         self.assertEqual(act, {"action": "peng", "tile": "3b"})
         self.assertEqual(p._forced_discard, "4b")
 
+    def test_already_baotou_peng_white_drift(self):
+        p = SmartV6Policy()
+        pub = [1, 2, 1, 1, 2, 1, 1, 0, 2, 0, 2, 1, 1, 0, 1, 1,
+               1, 2, 3, 0, 0, 0, 1, 0, 2, 2, 2, 3, 0, 2, 3, 3, 2, 0]
+        act = p.decide_claim(claim(
+            "33567w333t白白", "3w",
+            melds=[M("chi:7t8t9t")], visible=pub,
+            up=False, wall=56, chi_count=1))
+        self.assertEqual(act, {"action": "peng", "tile": "3w"})
+        self.assertEqual(p._forced_discard, "白")
+
     def test_chi_choice_and_seven_guard(self):
         p = SmartV6Policy()
         self.assertIsNone(p.decide_claim(claim(

@@ -543,8 +543,7 @@ def value_claim_v6(ctx: ClaimCtx) -> dict | None:
     if n < 2 and not (ctx.up_player and ctx.chi_count < 2
                       and suit_of(tile) is not None):
         return None
-    if already_baotou(conc_ids, melds):
-        return None
+    already = already_baotou(conc_ids, melds)
     sh0 = shanten(conc_ids, melds).best
 
     candidates = []
@@ -576,6 +575,8 @@ def value_claim_v6(ctx: ClaimCtx) -> dict | None:
             continue
         after = list(rem)
         after.remove(d)
+        if already and key[0] < 100:
+            continue
         if (key[0] < 99 and shanten(after, melds + [meld]).best == sh0
                 and not getattr(ctx.v6, "open_same_enabled", True)):
             continue
