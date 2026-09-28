@@ -493,7 +493,8 @@ def _v6_candidate(ctx: ClaimCtx, act: dict, paid: list[int], meld: dict):
             sh1 < sh0 or tier1 < tier0):
         return None
     if (left_unseen(ctx.conc, ctx.visible, ctx.tile) <= 0
-            and ctx.wall_remaining - ctx.tail < 32):
+            and ctx.wall_remaining - ctx.tail < 32
+            and not (sh1 < sh0 or tier1 < tier0)):
         return None
     key = (-sh1, -tier1, n1, eff1, _connection_score(after))
     return act, dcode, key

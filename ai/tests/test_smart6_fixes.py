@@ -147,6 +147,16 @@ class Smart6ClaimFixTest(unittest.TestCase):
             {"action": "chi", "tile": "4t", "consumes": ["3t", "5t"]})
         self.assertEqual(p._forced_discard, "6b")
 
+    def test_dead_tile_peng_allowed_when_it_improves_baotou(self):
+        p = SmartV6Policy()
+        pub = [2, 4, 2, 2, 0, 0, 1, 3, 2, 1, 1, 1, 2, 1, 1, 1,
+               0, 1, 3, 2, 2, 2, 4, 2, 1, 1, 2, 3, 2, 2, 3, 0, 4, 0]
+        act = p.decide_claim(claim(
+            "66789w88b22678t白", "2t",
+            visible=pub, up=False, wall=49))
+        self.assertEqual(act, {"action": "peng", "tile": "2t"})
+        self.assertEqual(p._forced_discard, "9w")
+
     def test_small_same_shanten_chi_is_blocked_when_tenpai(self):
         p = SmartV6Policy()
         pub = [0, 0, 0, 1, 0, 0, 0, 1, 3, 3, 1, 0, 0, 0, 0, 0,
