@@ -121,7 +121,7 @@ class Smart6ClaimFixTest(unittest.TestCase):
                                                melds=[M("chi:678b")], wall=51)),
                          {"action": "peng", "tile": "4t"})
 
-    def test_wrong_peng_and_wrong_chi_are_blocked(self):
+    def test_dead_peng_blocked_and_shanten_improving_chi_allowed(self):
         p = SmartV6Policy()
         dead_peng = [2, 2, 1, 4, 3, 0, 1, 2, 3, 4, 1, 2, 2, 2, 2, 2,
                      2, 0, 4, 2, 1, 1, 2, 2, 3, 0, 4, 3, 3, 3, 3, 3, 2, 0]
@@ -130,9 +130,11 @@ class Smart6ClaimFixTest(unittest.TestCase):
             visible=dead_peng, up=True, wall=37, chi_count=1)))
         dead_chi = [0, 1, 1, 2, 1, 1, 0, 1, 2, 2, 3, 0, 0, 0, 0, 0,
                     1, 1, 1, 2, 0, 1, 0, 3, 2, 1, 2, 3, 4, 2, 2, 2, 4, 0]
-        self.assertIsNone(p.decide_claim(claim(
+        self.assertEqual(p.decide_claim(claim(
             "11w6b1233445t", "4t", melds=[M("chi:234w")],
-            visible=dead_chi, up=True, wall=51)))
+            visible=dead_chi, up=True, wall=51)),
+            {"action": "chi", "tile": "4t", "consumes": ["3t", "5t"]})
+        self.assertEqual(p._forced_discard, "6b")
 
     def test_correct_deadish_peng_keeps_structured_discard(self):
         p = SmartV6Policy()
@@ -154,6 +156,16 @@ class Smart6ClaimFixTest(unittest.TestCase):
             up=False, wall=56, chi_count=1))
         self.assertEqual(act, {"action": "peng", "tile": "3w"})
         self.assertEqual(p._forced_discard, "白")
+
+    def test_shanten_improving_peng_not_blocked_by_eff_gate(self):
+        p = SmartV6Policy()
+        pub = [0] * 34
+
+        act = p.decide_claim(claim(
+            "555w247899b58t东东", "东",
+            visible=pub, up=False, wall=82))
+        self.assertEqual(act, {"action": "peng", "tile": "东"})
+        self.assertEqual(p._forced_discard, "8t")
 
     def test_chi_choice_and_seven_guard(self):
         p = SmartV6Policy()

@@ -517,7 +517,7 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
     eff0 = _eff_total(ids, melds, visible)
     eff1 = _eff_total(after, melds2, visible)
     if sh1 < sh0:
-        return tier1 < tier0 or eff1 >= 0.5 * eff0
+        return True
     if tier1 < tier0:
         return True
     if tier1 == tier0:
