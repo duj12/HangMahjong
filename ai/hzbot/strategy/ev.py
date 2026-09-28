@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 from hzbot.engine.eval_hand import win_any_draw
 from hzbot.engine.hu import is_chiitoi_ids
@@ -176,17 +177,28 @@ def chase(
     return {"action": "pass", "discard": BAI}
 
 
-def one_draw_to_any(conc_ids, melds) -> bool:
-    """`conc_ids`（13-3M）能否「再摸一张(真/白) → 最优弃一 → 摸任意即胡」。
+def _visible_tuple(visible):
+    if visible is None or len(visible) != 34:
+        return tuple([0] * 34)
+    return tuple(visible)
 
-    = 爆头潜力的 **Tier 1**。从 `chase_baotou._one_draw_to_any` 原样提出（行为不变），
-    供 v6 的 §1/§3/§6/§9 共用 —— 见 `baotou_tier`。
-    """
-    need = 13 - 3 * len(melds or ())
+
+def _meld_cache_key(melds):
+    return tuple((m.get("kind", ""), tuple(m.get("tiles") or ()))
+                 for m in melds or ())
+
+
+@lru_cache(maxsize=4096)
+def _one_draw_to_any_cached(ids_key, meld_key, visible_key) -> bool:
+    conc_ids = list(ids_key)
+    melds = [{"kind": k, "tiles": list(tiles)} for k, tiles in meld_key]
+    need = 13 - 3 * len(melds)
     if len(conc_ids) != need:
         return False
     base = counts(conc_ids)
     for t in range(34):
+        if 4 - visible_key[t] - base[t] <= 0:
+            continue
         if t == BAI:
             if base[BAI] >= 4:
                 continue
@@ -207,7 +219,45 @@ def one_draw_to_any(conc_ids, melds) -> bool:
     return False
 
 
-def baotou_tier(conc_ids, melds):
+def one_draw_to_any(conc_ids, melds, visible=()) -> bool:
+    """`conc_ids` 能否摸一张活牌后弃一张进入爆头听；死张不计。"""
+    return _one_draw_to_any_cached(tuple(conc_ids), _meld_cache_key(melds),
+                                   _visible_tuple(visible))
+
+
+@lru_cache(maxsize=4096)
+def _baotou_tier_cached(ids_key, meld_key, visible_key):
+    conc_ids = list(ids_key)
+    melds = [{"kind": k, "tiles": list(tiles)} for k, tiles in meld_key]
+    if win_any_draw(conc_ids, melds):
+        return 0, 0
+    need = 13 - 3 * len(melds)
+    if len(conc_ids) != need:
+        return 2, 0
+    base = counts(conc_ids)
+    total = 0
+    for t in range(34):
+        left = 4 - visible_key[t] - base[t]
+        if left <= 0:
+            continue
+        b = list(conc_ids) + [t]
+        hit = False
+        seen = set()
+        for u in range(34):
+            if u == BAI or u in seen or b.count(u) <= 0:
+                continue
+            seen.add(u)
+            c = list(b)
+            c.remove(u)
+            if len(c) == need and win_any_draw(c, melds):
+                hit = True
+                break
+        if hit:
+            total += left
+    return (1, total) if total else (2, 0)
+
+
+def baotou_tier(conc_ids, melds, visible=()):
     """爆头潜力的三档度量，返回 ``(tier, 加权摸张数)``。
 
     - **Tier 0**：当前暗牌已是「摸任意即胡」→ 摸张数 = 全活墙（无意义，返回 0）。
@@ -217,6 +267,8 @@ def baotou_tier(conc_ids, melds):
     v6 的 §1（同级副露）/ §3（对子）/ §6（碰门）/ §9（早旬弃胡）
     共用同一判据 —— 分散写会漂移。
     """
+    return _baotou_tier_cached(tuple(conc_ids), _meld_cache_key(melds),
+                               _visible_tuple(visible))
     if win_any_draw(conc_ids, melds):
         return 0, 0
     need = 13 - 3 * len(melds or ())
@@ -250,6 +302,7 @@ def chase_baotou(
     melds,
     *,
     pending_baotou: bool,
+    visible=(),
     wall_remaining: int = 0,
     tail: int = 0,
     cfg: EvConfig | None = None,
@@ -295,7 +348,8 @@ def chase_baotou(
         after.remove(d)
         if len(after) != need:
             continue
-        k = 0 if win_any_draw(after, melds) else (1 if _one_draw_to_any(after) else 9)
+        k = 0 if win_any_draw(after, melds) else (
+            1 if one_draw_to_any(after, melds, visible) else 9)
         if k < best_k:
             best_k, cands = k, [d]
         elif k == best_k:

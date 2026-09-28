@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 import random
+from functools import lru_cache
 
 from hzbot.engine import blocks, shape
 from hzbot.engine.eval_hand import shanten, tenpai_waits, ukeire, win_any_draw
@@ -108,7 +109,9 @@ class SmartPolicy(Policy):
         ids = parse(hand)
         melds = list(board.my_melds)
         pub = _pub_counts(board)
-        hold = protected_tiles(hand, melds) if getattr(self, "hold_quad", True) else set()
+        hold = (protected_tiles(hand, melds, protect_all_quads=(
+                    getattr(self, "efficiency", "") == "v6"))
+                if getattr(self, "hold_quad", True) else set())
         eff = getattr(self, "efficiency", "v2")
         fn = {"v2": _pick_discard_v2, "v3": _pick_discard_v3, "v4": _pick_discard_v4,
               "v5": _pick_discard_v5, "v6": _pick_discard_v6}[eff]
@@ -254,10 +257,15 @@ class SmartV3Policy(SmartPolicy):
             # v3 默认关（用户 2026-09-12 口径"非爆头的自摸直接胡掉"），
             # smart5 按「白数 × 墙深 × 庄闲」分档打开（见 STRATEGY §9.4）。
             r = chase_baotou(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
+                             visible=ctx.visible,
                              wall_remaining=ctx.wall_remaining, tail=ctx.tail,
                              allow_k1=self._k1_decision(ctx),
                              k1_min_white=self._k1_min_white)
             if r:
+                if isinstance(r, dict) and r.get("action") == "pass":
+                    fn = getattr(self, "_v6_chase_discard", None)
+                    if fn is not None:
+                        r["discard"] = fn(ctx, r["discard"])
                 return r
         return "hu"
 
@@ -585,30 +593,36 @@ class SmartV6Policy(SmartV3Policy):
     pair_w = _env_int("HZ_V6_PAIR_W", 250) / 100.0
     # §4 早旬暗刻留手
     hold_trip_enabled = os.environ.get("HZ_V6_HOLD_TRIP") != "0"
-    hold_trip_wall = _env_int("HZ_V6_HOLD_TRIP_WALL", 40)
+    hold_trip_wall = _env_int("HZ_V6_HOLD_TRIP_WALL", 32)
     # §5 刻子拆形代价（v3 = blocks.FACE_LOSS = 30）
     trip_loss = _env_int("HZ_V6_TRIP_LOSS", 60)
     # §5 听牌态的「破刻子罚」（单位=张，从听口存量里扣；0 = 退回 v3）
-    trip_wait_penalty = _env_int("HZ_V6_TRIP_WAIT_PENALTY", 2)
+    trip_wait_penalty = _env_int("HZ_V6_TRIP_WAIT_PENALTY", 4)
+    # §3 听牌态的「拆对子罚」：对子可碰三家，边坎只能等进张。
+    pair_wait_penalty = _env_int("HZ_V6_PAIR_WAIT_PENALTY", 3)
     # §6 碰门：绝张不硬拒
     peng_gate_enabled = os.environ.get("HZ_V6_PENG_GATE") != "0"
     # §7 七对 / 豪七
     seven_enabled = os.environ.get("HZ_V6_SEVEN") != "0"
     # §8 自持关联张进主键（v3 = 0，排在 tiebreak 末位）
     connect_w = _env_int("HZ_V6_CONNECT_W", 100) / 100.0
-    # §9 早旬弃胡追爆头（**默认关**：与 v5 k1 同向，k1 真服净亏）
-    early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") == "1"
-    early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 50)
+    # 听牌态拆两面/坎张/边张/顺子时，从听口存量里扣的关联张罚。
+    connect_wait_penalty = _env_int("HZ_V6_CONNECT_WAIT_PENALTY", 2)
+    # §9 早旬弃胡追爆头（保守开：白>=1 / 对手<=1副露 / 非七对，见 _k1_decision）
+    early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") != "0"
+    early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 32)
+    early_chase_min_white = _env_int("HZ_V6_EARLY_CHASE_WHITE", 1)
+    early_chase_min_draws = _env_int("HZ_V6_EARLY_CHASE_DRAWS", 5)
+    _k1_min_white = 1
 
     def _discard_kwargs(self, board=None):
         return {"v6": self}
 
     def decide_claim(self, ctx):
-        """副露窗口：§7 七对硬闸 → v3 的既有顺序（明杠 → claim_reform → value_claim）。
+        """副露窗口：§7 七对硬闸 → 明杠 → v6 统一吃碰评分。
 
         `v6=self` 经 `replace` 注入 ctx —— `ClaimCtx` 是 frozen dataclass，
-        §1/§2/§6 在 `claim.py` 里读 `getattr(ctx, "v6", None)`；为 None 时全部 v6
-        分支关闭，v3/v5 与引擎自建的 ctx 逐字节不变。
+        v6 不再回落到 v3 的普通 claim_reform/value_claim 开口决策。
         """
         from dataclasses import replace
 
@@ -624,13 +638,62 @@ class SmartV6Policy(SmartV3Policy):
 
                 if seven_lock(parse(ctx.conc), has_meld=bool(ctx.melds)):
                     return None
-        return super().decide_claim(ctx)
+        from hzbot.strategy.claim import ming_gang_claim, value_claim_v6
+
+        # §6 消融臂：死对子恢复 v3 的“绝张不碰”口径。
+        if (not self.peng_gate_enabled and ctx.tile != BAI
+                and parse(list(ctx.conc)).count(ctx.tile) >= 2):
+            from hzbot.strategy.claim import left_unseen
+
+            if left_unseen(ctx.conc, ctx.visible, ctx.tile) <= 0:
+                return super().decide_claim(replace(ctx, v6=None))
+
+        # 消融锚点：三个 v6 副露开关全关时，整条开口决策退回 v3。
+        if (not self.open_same_enabled and not self.chi_best_enabled
+                and not self.peng_gate_enabled):
+            return super().decide_claim(replace(ctx, v6=None))
+
+        mg = ming_gang_claim(ctx)
+        if mg:
+            return mg
+        return value_claim_v6(ctx)
 
     def decide_gang(self, ctx):
         """自家杠：§4 早旬暗刻留手 / §7 七对捏（在 `value_gang` 内按 ctx.v6 生效）。"""
         from dataclasses import replace
 
         return value_gang(replace(ctx, v6=self))
+
+    def _v6_chase_discard(self, ctx, fallback):
+        """在等价追爆头弃张里保对子/刻子，并优先更宽的爆头摸张。"""
+        from hzbot.strategy.ev import baotou_tier, one_draw_to_any, win_any_draw
+
+        ids = list(ctx.conc14)
+        melds = list(ctx.melds)
+        visible = list(ctx.visible) if ctx.visible else [0] * 34
+        best = None
+        for d in sorted(set(x for x in ids if x != BAI)):
+            after = list(ids)
+            after.remove(d)
+            if _long_run_edge(d, after):
+                return d
+            if not (win_any_draw(after, melds)
+                    or one_draw_to_any(after, melds, visible)):
+                continue
+            _, draws = baotou_tier(after, melds, visible)
+            if _breaks_connection(d, after):
+                rank = 0       # 多块重叠处的冗余靠张，优先切
+            elif _breaks_pair(d, after) or _breaks_trip(d, after):
+                rank = 1       # 其次才是拆边对/刻
+            elif is_honor(d):
+                rank = 2
+            else:
+                rank = 3
+            key = (-rank, draws, blocks.cut_priority(d),
+                   _connection_score(after))
+            if best is None or key > best[0]:
+                best = (key, d)
+        return best[1] if best is not None else fallback
 
     def _k1_decision(self, ctx) -> bool:
         """§9 早旬弃胡追爆头（**默认关**）。
@@ -647,8 +710,33 @@ class SmartV6Policy(SmartV3Policy):
             return True                      # `HZ_K1=1` 的旧逃生门保留，别被 v6 覆盖掉
         if not self.early_chase_enabled:
             return False
-        return (getattr(ctx, "wall_remaining", 0) - getattr(ctx, "tail", 0)
-                >= self.early_chase_wall)
+        live = getattr(ctx, "wall_remaining", 0) - getattr(ctx, "tail", 0)
+        if live < self.early_chase_wall:
+            return False
+        if ctx.white_count < self.early_chase_min_white:
+            return False
+        if ctx.max_opp_melds > 1:
+            return False
+        if self.seven_enabled and not ctx.melds and seven_lock(list(ctx.conc14)):
+            # seven_lock 只是“有七对本钱”，不是“七对路线更优”。
+            # 普通形已听/更近时不让七对闸门误杀爆头追番。
+            ids13 = list(ctx.conc14)
+            if ctx.white_count:
+                ids13.remove(BAI)
+            sh = shanten(ids13, ctx.melds)
+            if sh.seven is not None and sh.seven < sh.normal:
+                return False
+        from hzbot.strategy.ev import baotou_tier
+
+        best_draws = 0
+        for d in sorted(set(x for x in ctx.conc14 if x != BAI)):
+            after = list(ctx.conc14)
+            after.remove(d)
+            tier, draws = baotou_tier(after, ctx.melds, ctx.visible)
+            if tier == 1:
+                best_draws = max(best_draws, draws)
+        return best_draws >= self.early_chase_min_draws
+        return True
 
 
 class SmartV6No1(SmartV6Policy):
@@ -670,6 +758,7 @@ class SmartV6No3(SmartV6Policy):
 
     name = "smart6n3"
     pair_w = 1.5
+    pair_wait_penalty = 0
 
 
 class SmartV6No4(SmartV6Policy):
@@ -706,6 +795,7 @@ class SmartV6No8(SmartV6Policy):
 
     name = "smart6n8"
     connect_w = 0.0
+    connect_wait_penalty = 0
 
 
 class SmartV6No9(SmartV6Policy):
@@ -1123,7 +1213,7 @@ def _narrow_cands(ids, melds, cands, shape=None):
 
 
 def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None, scorer=None,
-                     tenpai_key=None):
+                     tenpai_key=None, win_key=None):
     """(v3) 新版弃牌：去门控 + 存量化进张排序 + 搭子形状加成 + 5 搭收窄。
 
     return 要打出的牌 id（含刚摸的 14-3M 张手牌）。永不出财神。
@@ -1161,9 +1251,11 @@ def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None, scorer=No
         return cands[0]
     # 爆头/任意胡听优先（同张数内取最早命中）
     if best == 0:
-        for t, after in keep:
-            if win_any_draw(after, melds):
-                return t
+        wins = [(t, after) for t, after in keep if win_any_draw(after, melds)]
+        if wins:
+            if win_key is None:
+                return wins[0][0]
+            return max(wins, key=lambda kv: win_key(kv[0], kv[1]))[0]
     if best == 0:
         # 听牌：先比听牌张存量，再比形状（同为 4 张听口时留两面、切坎/边，保改良）
         key = tenpai_key or (lambda tt, aa: (
@@ -1281,6 +1373,49 @@ def _breaks_trip(t, after) -> bool:
     return False
 
 
+def _breaks_pair(t, after) -> bool:
+    """切 `t` 是否拆掉一个**独立对子块**（复合形里的对张不算）。"""
+    hand = after + [t]
+    for b in blocks.decompose(hand):
+        if t in b.tiles:
+            return b.kind == blocks.PAIR
+    return False
+
+
+def _breaks_connection(t, after) -> bool:
+    """切 `t` 是否从两面/坎张/边张/顺子里抽出一张。"""
+    hand = after + [t]
+    for b in blocks.decompose(hand):
+        if t in b.tiles:
+            return b.kind in (blocks.RYANMEN, blocks.KANCHAN,
+                              blocks.PENCHAN, blocks.FACE)
+    return False
+
+
+def _long_run_edge(t, after) -> bool:
+    """1/9 是否为至少 5 连长搭子的冗余外侧张。"""
+    s = suit_of(t)
+    if s is None:
+        return False
+    pos = t % 9
+    if pos == 0:
+        run = range(t + 1, t + 6)
+    elif pos == 8:
+        run = range(t - 5, t)
+    else:
+        return False
+    return all(x in after and suit_of(x) == s for x in run)
+
+
+def _overlap_bonus(t, after) -> int:
+    """复合形里同一张牌同时服务多个块时，切这张的冗余收益。"""
+    hand = after + [t]
+    overlap = sum(t in b.tiles for b in blocks.decompose(hand))
+    if overlap <= 1:
+        return 0
+    return 20 * overlap * (5 - blocks.cut_priority(t))
+
+
 def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None):
     """(v6) v3 弃牌骨架 + 七对分叉（§7）+ v6 主键（§3 对子 / §5 刻子 / §8 关联张）。
 
@@ -1310,15 +1445,49 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None):
         t, a, m, p, sh, pair_w=v6.pair_w, trip_loss=v6.trip_loss,
         connect_w=v6.connect_w))
     penalty = getattr(v6, "trip_wait_penalty", 0)
+    pair_penalty = getattr(v6, "pair_wait_penalty", 0)
+    connect_penalty = getattr(v6, "connect_wait_penalty", 0)
 
     def tenpai_key(t, after):
         wq = _wait_quality(after, melds, pub)
         if penalty and _breaks_trip(t, after):
             wq -= penalty                    # §5 听牌态：不为多几张胡牌拆刻子
-        return (wq, blocks.cut_priority(t), _struct_score(after, pub))
+        if pair_penalty and _breaks_pair(t, after):
+            wq -= pair_penalty               # §3 听牌态：对子可碰三家，先保对子
+        if connect_penalty and _breaks_connection(t, after):
+            wq -= connect_penalty           # §8 听牌态：保留有关联的靠张
+        overlap = _overlap_bonus(t, after) if v6.connect_w else 0
+        pair_stock = 0
+        if pair_penalty and _breaks_pair(t, after):
+            for b in blocks.decompose(after):
+                if b.kind != blocks.PAIR:
+                    continue
+                p = b.tiles[0]
+                pair_stock = max(pair_stock, 4 - pub[p] - after.count(p))
+        if not penalty and not pair_penalty and not connect_penalty and not v6.connect_w:
+            return (wq, blocks.cut_priority(t), _struct_score(after, pub))
+        if connect_penalty or v6.connect_w:
+            return (wq, pair_stock, overlap, _connection_score(after),
+                    blocks.cut_priority(t), _struct_score(after, pub))
+        return (wq, pair_stock, blocks.cut_priority(t), _struct_score(after, pub))
 
     return _pick_discard_v3(ids, melds, pub, hold, ctx, shape,
-                            scorer=scorer, tenpai_key=tenpai_key)
+                            scorer=scorer, tenpai_key=tenpai_key,
+                            win_key=tenpai_key)
+
+
+def _meld_cache_key(melds):
+    """把 meld dict 规范化成可哈希键；ukeire 只读 kind/tiles。"""
+    return tuple((m.get("kind", ""), tuple(m.get("tiles") or ()))
+                 for m in melds or ())
+
+
+@lru_cache(maxsize=4096)
+def _eff_total_cached(ids_key, meld_key, pub_key):
+    melds = [{"kind": k, "tiles": list(tiles)} for k, tiles in meld_key]
+    return sum(v["weight"] for v in ukeire(list(ids_key), melds,
+                                            visible=list(pub_key)).values()
+               if v["kind"] in ("win", "advance"))
 
 
 def _eff_total(ids13, melds, pub) -> float:
@@ -1327,8 +1496,8 @@ def _eff_total(ids13, melds, pub) -> float:
     与 white0dew getEffectiveTileInfo 的 copyCount 语义一致；v3 弃牌在同向听候选间
     取该值最大者（对拍验证：120 手 0 次劣于 v2）。
     """
-    return sum(v["weight"] for v in ukeire(ids13, melds, visible=pub).values()
-               if v["kind"] in ("win", "advance"))
+    visible = tuple(pub) if pub else tuple([0] * 34)
+    return _eff_total_cached(tuple(ids13), _meld_cache_key(melds), visible)
 
 
 def _struct_score_v2(ids) -> int:

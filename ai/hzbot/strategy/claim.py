@@ -401,7 +401,8 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
             # 碰掉它未必坏）。仅当碰后爆头潜力明确变好时才放行，否则维持 v3 的「绝张不碰」。
             if not (v6 is not None and getattr(v6, "peng_gate_enabled", False)
                     and h_a is not None
-                    and _tier_gain(conc_ids, melds, h_a, melds + [meld2])):
+                    and _tier_gain(conc_ids, melds, h_a, melds + [meld2],
+                                   ctx.visible)):
                 return None
         if h_a is not None and _accept_open(conc_ids, melds, ctx.visible,
                                             s_a, h_a, len(melds) + 1,
@@ -436,7 +437,8 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
                     allow_same_shanten=bool(
                         v6 is not None and getattr(v6, "open_same_enabled", False)
                         and s0 != 0
-                        and _open_worth_it(conc_ids, melds, h_a, melds + [meld2])),
+                        and _open_worth_it(conc_ids, melds, h_a, melds + [meld2],
+                                           ctx.visible)),
                     draw_chance=can_draw):
                 continue
             if v6 is None or not getattr(v6, "chi_best_enabled", False):
@@ -449,7 +451,144 @@ def value_claim(ctx: ClaimCtx) -> dict | None:
     return None
 
 
-def _tier_gain(conc_ids, melds, h_after, melds_after) -> bool:
+def _v6_candidate(ctx: ClaimCtx, act: dict, paid: list[int], meld: dict):
+    """评估一个 v6 吃/碰候选，返回 (action, 弃张code, 排序key) 或 None。"""
+    from hzbot.strategy.smart import (_breaks_pair, _breaks_trip,
+                                      _connection_score, _eff_total,
+                                      _pick_discard_v6)
+
+    ids = _ids(ctx.conc)
+    rem = list(ids)
+    for p in paid:
+        if p not in rem:
+            return None
+        rem.remove(p)
+    melds2 = list(ctx.melds) + [meld]
+    visible = list(ctx.visible) if ctx.visible else [0] * 34
+    d = _pick_discard_v6(rem, melds2, visible, v6=ctx.v6)
+    if d is None or d not in rem:
+        return None
+    after = list(rem)
+    after.remove(d)
+    dcode = ids2codes([d])[0]
+
+    # 白富余飘优先：副露后切一张白仍任意即胡。
+    if rem.count(BAI) > 0:
+        drift_hand = list(rem)
+        drift_hand.remove(BAI)
+        if win_any_draw(drift_hand, melds2):
+            return act, "白", (100, 0, 0, 0, 0)
+
+    sh1 = shanten(after, melds2).best
+    if win_any_draw(after, melds2):
+        return act, dcode, (99, 0, 0, 0, 0)
+    tier1, n1 = _baotou_tier_visible(after, melds2, visible)
+    eff1 = _eff_total(after, melds2, visible)
+    sh0 = shanten(ids, list(ctx.melds)).best
+    tier0, _ = _baotou_tier_visible(ids, list(ctx.melds), visible)
+    if (_breaks_pair(d, after) or _breaks_trip(d, after)) and not (
+            sh1 < sh0 or tier1 < tier0):
+        return None
+    if (left_unseen(ctx.conc, ctx.visible, ctx.tile) <= 0
+            and ctx.wall_remaining - ctx.tail < 32):
+        return None
+    key = (-sh1, -tier1, n1, eff1, _connection_score(after))
+    return act, dcode, key
+
+
+def _baotou_tier_visible(conc_ids, melds, visible):
+    from hzbot.strategy.ev import baotou_tier
+
+    return baotou_tier(conc_ids, melds, visible)
+
+
+def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
+    from hzbot.strategy.smart import _eff_total
+
+    ids = _ids(ctx.conc)
+    melds = list(ctx.melds)
+    visible = list(ctx.visible) if ctx.visible else [0] * 34
+    sh0 = shanten(ids, melds).best
+    sh1 = shanten(after, melds2).best
+    if sh1 > sh0:
+        return False
+    tier0, n0 = _baotou_tier_visible(ids, melds, visible)
+    tier1, n1 = _baotou_tier_visible(after, melds2, visible)
+    eff0 = _eff_total(ids, melds, visible)
+    eff1 = _eff_total(after, melds2, visible)
+    if sh1 < sh0:
+        return tier1 < tier0 or eff1 >= 0.5 * eff0
+    if tier1 < tier0:
+        return True
+    if tier1 == tier0:
+        if n1 > n0 or eff1 > eff0:
+            return True
+        if eff1 < eff0:
+            return False
+        return blocks.best_bonus(after) > blocks.best_bonus(ids)
+    return False
+
+
+def value_claim_v6(ctx: ClaimCtx) -> dict | None:
+    """smart6 的统一吃/碰入口：不再回落到 v3 的普通开口决策。"""
+    if ctx.tile == BAI or ctx.catch_play or len(ctx.melds) >= 4:
+        return None
+    if not has_draw_chance(ctx):
+        return None
+
+    conc_ids = _ids(ctx.conc)
+    melds = list(ctx.melds)
+    tile = ctx.tile
+    n = conc_ids.count(tile)
+    if n < 2 and not (ctx.up_player and ctx.chi_count < 2
+                      and suit_of(tile) is not None):
+        return None
+    if already_baotou(conc_ids, melds):
+        return None
+    sh0 = shanten(conc_ids, melds).best
+
+    candidates = []
+    if n >= 2:
+        act = {"action": "peng", "tile": _code(tile)}
+        meld = {"kind": "peng", "tiles": [_code(tile)] * 3}
+        candidates.append((act, [tile, tile], meld))
+    if (ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None
+            and getattr(ctx.v6, "enable_chi", True)):
+        for paid in chi_consumes(_code(tile), ctx.conc):
+            pay_ids = [parse([c])[0] for c in paid]
+            tiles3 = sorted([tile] + pay_ids)
+            meld = {"kind": "chi", "tiles": [_code(i) for i in tiles3]}
+            act = {"action": "chi", "tile": _code(tile),
+                   "consumes": [c for c in paid]}
+            candidates.append((act, pay_ids, meld))
+
+    best = None
+    for act, paid, meld in candidates:
+        cand = _v6_candidate(ctx, act, paid, meld)
+        if cand is None:
+            continue
+        _, dcode, key = cand
+        rem = list(conc_ids)
+        for p in paid:
+            rem.remove(p)
+        d = parse([dcode])[0]
+        if d not in rem:
+            continue
+        after = list(rem)
+        after.remove(d)
+        if (key[0] < 99 and shanten(after, melds + [meld]).best == sh0
+                and not getattr(ctx.v6, "open_same_enabled", True)):
+            continue
+        if key[0] >= 99 or _v6_candidate_accepted(ctx, after, melds + [meld]):
+            if best is None or key > best[0]:
+                best = (key, act, dcode)
+    if best is None:
+        return None
+    ctx.v6._forced_discard = best[2]
+    return best[1]
+
+
+def _tier_gain(conc_ids, melds, h_after, melds_after, visible=()) -> bool:
     """副露后「爆头潜力」是否变好（v6 §6 用）。
 
     比较 `ev.baotou_tier` 的 `(tier, 摸张数)`：tier 变小（更接近爆头），或 tier 相同而
@@ -457,12 +596,12 @@ def _tier_gain(conc_ids, melds, h_after, melds_after) -> bool:
     """
     from hzbot.strategy.ev import baotou_tier
 
-    t0, n0 = baotou_tier(conc_ids, melds)
-    t1, n1 = baotou_tier(h_after, melds_after)
+    t0, n0 = baotou_tier(conc_ids, melds, visible)
+    t1, n1 = baotou_tier(h_after, melds_after, visible)
     return t1 < t0 or (t1 == t0 and n1 > n0)
 
 
-def _open_worth_it(conc_ids, melds, h_after, melds_after) -> bool:
+def _open_worth_it(conc_ids, melds, h_after, melds_after, visible=()) -> bool:
     """§1 的「副露必要性」门：同向听副露只在**进张不亏**时才收。
 
     用户原话「往往也可以副露去改善形状，**但要注意副露的必要性**」。
@@ -474,7 +613,7 @@ def _open_worth_it(conc_ids, melds, h_after, melds_after) -> bool:
     """
     from hzbot.strategy.smart import _eff_total
 
-    return _eff_total(h_after, melds_after, None) >= _eff_total(conc_ids, melds, None)
+    return _eff_total(h_after, melds_after, visible) >= _eff_total(conc_ids, melds, visible)
 
 
 def _chi_key(h_after, melds_after, visible) -> tuple:
@@ -482,7 +621,7 @@ def _chi_key(h_after, melds_after, visible) -> tuple:
     from hzbot.strategy.ev import baotou_tier
 
     sh = shanten(h_after, melds_after).best
-    tier, n = baotou_tier(h_after, melds_after)
+    tier, n = baotou_tier(h_after, melds_after, visible)
     return (-sh, -tier, n, _wait_value(h_after, melds_after, visible))
 
 
@@ -611,7 +750,7 @@ def _best_discard_avoid(hand_ids: list[int], melds, avoid: int) -> tuple[int, li
     return best, best_h
 
 
-def protected_tiles(conc_codes, melds) -> set[int]:
+def protected_tiles(conc_codes, melds, protect_all_quads: bool = False) -> set[int]:
     """Smart 出牌侧保护集：本轮不该打的“捏着等杠/等窗口”的牌 id。
 
     仅在浅态（最佳向听 ≤1）保护：
@@ -635,7 +774,7 @@ def protected_tiles(conc_codes, melds) -> set[int]:
     for i, cnt in enumerate(c):
         if i != BAI and cnt >= 4:
             # 暗杠但决定捏（1~2 向听且拆了更差）→ 保护不拆
-            if best_pick != i:
+            if protect_all_quads or best_pick != i:
                 prot.add(i)
     return prot
 

@@ -245,10 +245,15 @@ def _win_conc(conc14_ids: list[int], melds: list[dict]) -> bool:
     return partition_ids(conc14_ids, 4 - m, True)
 
 
-def shanten(conc_ids, melds) -> Shanten:
-    """conc_ids: 13-3M 张暗牌（含财神）→ 向听。"""
-    ids = _conc_ids(conc_ids)
-    melds = list(melds or [])
+def _meld_cache_key(melds) -> tuple:
+    return tuple((m.get("kind") or "", tuple(m.get("tiles") or ()))
+                 for m in (melds or []))
+
+
+@functools.lru_cache(maxsize=1 << 18)
+def _shanten_cached(ids_key: tuple, meld_key: tuple) -> Shanten:
+    ids = list(ids_key)
+    melds = [{"kind": k, "tiles": list(tiles)} for k, tiles in meld_key]
     m = len(melds)
     if len(ids) != 13 - 3 * m:
         raise ValueError(f"conc 张数须为 13-3M，得 {len(ids)} (M={m})")
@@ -265,10 +270,18 @@ def shanten(conc_ids, melds) -> Shanten:
     return Shanten(normal=normal, seven=seven, best=best)
 
 
+def shanten(conc_ids, melds) -> Shanten:
+    """conc_ids: 13-3M 张暗牌（含财神）→ 向听。"""
+    return _shanten_cached(tuple(_conc_ids(conc_ids)), _meld_cache_key(melds))
+
+
 def _has_normal_wait(conc13_ids: list[int], melds: list[dict]) -> bool:
     """是否存在一张摸牌使普通胡（4-M 面子+将）成立（不判七对）。"""
     m = len(melds)
+    own = counts(conc13_ids)
     for t in range(34):
+        if not _is_advance_relevant(own, t):
+            continue
         if partition_ids(conc13_ids + [t], 4 - m, True):
             return True
     return False
@@ -276,18 +289,28 @@ def _has_normal_wait(conc13_ids: list[int], melds: list[dict]) -> bool:
 
 def _has_seven_wait(conc13_ids: list[int]) -> bool:
     """门清：是否存在一张摸牌使七对成立。"""
+    own = counts(conc13_ids)
     for t in range(34):
+        if t != BAI and own[t] == 0:
+            continue
         if is_chiitoi_ids(conc13_ids + [t]):
             return True
     return False
 
 
-def _win_waits(conc13_ids: list[int], melds: list[dict]) -> list[int]:
+@functools.lru_cache(maxsize=1 << 17)
+def _win_waits_cached(ids_key: tuple, meld_key: tuple) -> tuple:
     out = []
     for t in range(34):
-        if _win_conc(conc13_ids + [t], melds):
+        if _win_conc(list(ids_key) + [t],
+                     [{"kind": k, "tiles": list(tiles)}
+                      for k, tiles in meld_key]):
             out.append(t)
-    return out
+    return tuple(out)
+
+
+def _win_waits(conc13_ids: list[int], melds: list[dict]) -> list[int]:
+    return list(_win_waits_cached(tuple(conc13_ids), _meld_cache_key(melds)))
 
 
 def tenpai_waits(conc_ids, melds) -> list[int]:
@@ -320,6 +343,37 @@ def _is_advance_relevant(own: list[int], t: int) -> bool:
     return False
 
 
+def _discard_probe_rank(t: int, own: list[int], draw: int) -> tuple:
+    """只为提前命中降向听弃张排序；仍会遍历全部弃张，结果不变。"""
+    if t == BAI:
+        return (5, 0, 0, t)
+    s = suit_of(t)
+    if s is None:
+        return (0, 0, 0, t)
+    neighbors = sum(own[j] for j in (t - 2, t - 1, t + 1, t + 2)
+                    if 0 <= j < 34 and suit_of(j) == s)
+    single = 0 if own[t] == 1 else 1
+    return (single, neighbors, abs(t - draw), t)
+
+
+@functools.lru_cache(maxsize=1 << 18)
+def _after_draw_improves_cached(ids_key: tuple, draw: int,
+                                 meld_key: tuple, base: int) -> bool:
+    # 非听态多一张财神总能替代一张真牌并收紧结构；穷举验证未发现反例。
+    if draw == BAI and base > 0:
+        return True
+    ids = list(ids_key)
+    melds = [{"kind": k, "tiles": list(tiles)} for k, tiles in meld_key]
+    hand14 = ids + [draw]
+    own = counts(ids)
+    for d in sorted(set(hand14), key=lambda x: _discard_probe_rank(x, own, draw)):
+        h13 = hand14[:]
+        h13.remove(d)
+        if len(h13) == len(ids) and shanten(h13, melds).best < base:
+            return True
+    return False
+
+
 def ukeire(conc_ids, melds, visible=None) -> dict[int, dict]:
     """有效进张：{tile: {kind: win|advance, weight}}；weight=4-visible-自持，<=0 不进。
 
@@ -328,23 +382,13 @@ def ukeire(conc_ids, melds, visible=None) -> dict[int, dict]:
     """
     ids = _conc_ids(conc_ids)
     melds = list(melds or [])
+    meld_key = _meld_cache_key(melds)
     own = counts(ids)
     vis = visible or [0] * 34
-    waits = set(_win_waits(ids, melds))
     base = shanten(ids, melds).best
+    # 非听牌不可能有 win 张；跳过 34 次 partition，ukeire 结果不变。
+    waits = set(_win_waits(ids, melds)) if base == 0 else set()
     out: dict[int, dict] = {}
-
-    def _after_draw_best(draw: int) -> int:
-        hand14 = ids + [draw]
-        bestv = 8
-        for d in sorted(set(hand14)):
-            h13 = hand14[:]
-            h13.remove(d)
-            if len(h13) == len(ids):
-                s = shanten(h13, melds).best
-                if s < bestv:
-                    bestv = s
-        return bestv
 
     for t in range(34):
         w = 4 - vis[t] - own[t]
@@ -352,7 +396,8 @@ def ukeire(conc_ids, melds, visible=None) -> dict[int, dict]:
             continue
         if t in waits:
             out[t] = {"kind": "win", "weight": w}
-        elif _is_advance_relevant(own, t) and _after_draw_best(t) < base:
+        elif _is_advance_relevant(own, t) and _after_draw_improves_cached(
+                tuple(ids), t, meld_key, base):
             out[t] = {"kind": "advance", "weight": w}
     return out
 

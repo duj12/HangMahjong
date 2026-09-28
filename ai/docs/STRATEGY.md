@@ -700,12 +700,12 @@ pengcuo / qidui / qiecuo / qihu`）。
 | §1 | 非听牌同级副露（朝爆头/单骑靠） | `HZ_V6_OPEN_SAME` | 开 |
 | §2 | 吃法跨吃法比较（取最优） | `HZ_V6_CHI_BEST` | 开 |
 | §3 | 对子 > 边坎 | `HZ_V6_PAIR_W` | 2.5（v3 = 1.5） |
-| §4 | 早旬暗刻留手等摸白杠爆 | `HZ_V6_HOLD_TRIP` / `HZ_V6_HOLD_TRIP_WALL` | 开 / 40 |
-| §5 | 刻子不拆 | `HZ_V6_TRIP_LOSS` / `HZ_V6_TRIP_WAIT_PENALTY` | 60 / 2（v3 = 30 / 无） |
+| §4 | 早旬暗刻留手等摸白杠爆 | `HZ_V6_HOLD_TRIP` / `HZ_V6_HOLD_TRIP_WALL` | 开 / 32 |
+| §5 | 刻子不拆 | `HZ_V6_TRIP_LOSS` / `HZ_V6_TRIP_WAIT_PENALTY` | 60 / 4（v3 = 30 / 无） |
 | §6 | 碰的对错（绝张不硬拒） | `HZ_V6_PENG_GATE` | 开 |
 | §7 | 七对 / 豪华七对 | `HZ_V6_SEVEN` | 开 |
-| §8 | 保留有关联的牌 | `HZ_V6_CONNECT_W` | 1.0（v3 = 0） |
-| §9 | 早旬弃胡追爆头 | `HZ_V6_EARLY_CHASE` / `HZ_V6_EARLY_CHASE_WALL` | **关** / 50 |
+| §8 | 保留有关联的牌 | `HZ_V6_CONNECT_W` / `HZ_V6_CONNECT_WAIT_PENALTY` | 1.0 / 2（v3 = 0 / 无） |
+| §9 | 早旬弃胡追爆头 | `HZ_V6_EARLY_CHASE` / `HZ_V6_EARLY_CHASE_WALL` / `HZ_V6_EARLY_CHASE_WHITE` / `HZ_V6_EARLY_CHASE_DRAWS` | **开** / 32 / 1 / 5 |
 
 ⚠️ **全部类级读 env**（每桌重建走 `type(policy)()`，实例级设置会丢）。
 
@@ -736,6 +736,16 @@ return FACE_LOSS`）—— 它**分不清两者**。实测该手拆 `999b` 刻�
 `getattr(ctx, "v6", None)` —— 为 None 时全部 v6 分支关闭，**v3/v5 与引擎自建的 ctx
 逐字节不变**。§9 走 `_k1_decision` 钩子（沿用 v5 的模式）。
 
+**2026-09-27 全量修复批次**：
+
+- 墙深统一按 **活墙 = `wall_remaining - tail`** 判定；§4/§9 门槛均为 **32**。
+- §9 默认开，但要求 **白 >=1、至少 5 张爆头进张、对手最多 1 副露、非七对优先路线**，
+  且仍必须存在 `chase_baotou` 的真实 k1 路径；抓打圈/爆头圈保护不变。
+- `baotou_tier` / `one_draw_to_any` 均传入 `visible`，死张不再抬高爆头潜力。
+- v6 吃/碰统一走 `value_claim_v6`：枚举全部吃法与碰，模拟付张后用 v6 弃牌选择，
+  按 `(向听, 爆头tier, 爆头摸张, 进张, 结构)` 比较；直接爆头与白富余飘仍最高优先。
+- 听牌态补齐 **拆对罚 / 拆刻罚 / 拆关联张罚**，并保留对子存量破平。
+
 各条的实测翻转（`bugs/` 样例，v3 → v6）：
 
 | § | 样例 | v3 | v6 | = Astra |
@@ -745,7 +755,7 @@ return FACE_LOSS`）—— 它**分不清两者**。实测该手拆 `999b` 刻�
 | §5 | `67788w999b56t白`+吃345b | 弃 `9b`（拆刻子） | 弃 `7w` | ✅ |
 | §6 | `6788w999b56t白`+吃345b 打 `8w`（绝张） | 碰 | 过 | ✅ |
 | §8 | `2788w999b556t白` / `789w335599b12t` | 弃 `8w` / `3b` | 弃 `2w` / `1t` | ✅ |
-| §9 | `3355667w33378t白白` 摸 `3t` | 胡 | 弃胡（**默认关**） | ✅ |
+| §9 | `3355667w33378t白白` 摸 `3t` | 胡 | 弃胡 | ✅ |
 
 ⚠️ **§2 与 §7 在这批样例上方向相反**：`chicuo.txt` 的 `3355667w3378t白白` 打 `4w`，
 v3 吃 `3w/5w`（`chi_consumes` 首个通过项；另一吃法 `5w/6w` 的听口存量 34 更好却从没被算过
@@ -768,3 +778,7 @@ cd ai && python tools/replay_compare.py --name "Astra-0" --policy smart6 --rooms
 
 **验收底线**：v6 平均分不显著低于 v3；**胡率下降 ≤ 2pp**；爆头 / 杠花 / 豪七三项不下降。
 **性能**：平均 <150ms、p95 <300ms。
+
+⚠️ **2026-09-28 的离线 A/B 未达标**：300 场 × 8 局中 smart6 胡率约 20.0%、
+smart3 约 29.5%，smart6 均分也明显落后。当前 smart6 应视为**实验/回放研究臂**，
+不应作为正式参赛默认策略；默认主推仍是 smart3。

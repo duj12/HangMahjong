@@ -1,0 +1,223 @@
+"""smart6 全量修复回归：真实 bug 样例、§9 保护门与可见牌爆头口径。"""
+from __future__ import annotations
+
+import re
+import random
+import unittest
+import time
+from statistics import mean
+
+from hzbot.engine.tiles import ids2codes, parse
+from hzbot.strategy.base import HuCtx
+from hzbot.strategy.claim import ClaimCtx, GangCtx
+from hzbot.strategy.ev import baotou_tier, one_draw_to_any
+from hzbot.strategy.smart import SmartV3Policy, SmartV6No9, SmartV6Policy, _pick_discard_v6
+
+_Z = [0] * 34
+
+
+def L(s):
+    out = []
+    for m in re.finditer(r"(\d+)([wbt])", s):
+        out += [d + m.group(2) for d in m.group(1)]
+    out += [c for c in s if c in "东南西北中发白"]
+    return parse(out)
+
+
+def C(s):
+    return ids2codes(L(s))
+
+
+def M(spec):
+    kind, tiles = spec.split(":", 1)
+    return {"kind": kind, "tiles": C(tiles)}
+
+
+def claim(hand, tile, *, melds=(), visible=None, up=True, wall=64, tail=20,
+          chi_count=0):
+    return ClaimCtx(
+        conc=tuple(C(hand)), melds=tuple(melds), tile=parse([tile])[0],
+        visible=tuple(visible if visible is not None else _Z),
+        wall_remaining=wall, tail=tail, catch_play=False, up_player=up,
+        chi_count=chi_count)
+
+
+def hu(hand, *, wall=64, tail=20, dealer=False, opp=(0, 0, 0)):
+    return HuCtx(conc14=tuple(L(hand)), melds=(), pending_baotou=False,
+                 visible=tuple(_Z), wall_remaining=wall, tail=tail,
+                 is_dealer=dealer, opp_melds=tuple(opp))
+
+
+class Smart6WallAndChaseTest(unittest.TestCase):
+    def test_hold_trip_uses_live_wall_not_raw_wall(self):
+        ctx = GangCtx(conc=tuple(C("45555w234789b")),
+                      melds=tuple([M("peng:东东东")]), visible=tuple(_Z),
+                      wall_remaining=52, tail=20, catch_play=False,
+                      candidates=(("gang_an", "5w"),))
+        self.assertEqual(SmartV3Policy().decide_gang(ctx),
+                         {"kind": "gang_an", "tile": "5w"})
+        self.assertIsNone(SmartV6Policy().decide_gang(ctx))
+        self.assertEqual(ids2codes([_pick_discard_v6(
+            L("45555w234789b"), [M("peng:东东东")], list(_Z),
+            hold={parse(["5w"])[0]}, v6=SmartV6Policy())])[0], "4w")
+
+    def test_early_chase_default_and_live_wall_boundary(self):
+        hand = "3355667w33378t白白"
+        self.assertEqual(SmartV6Policy().decide_hu(
+            hu(hand, wall=52, tail=20, dealer=True))["action"], "pass")
+        self.assertEqual(SmartV6Policy().decide_hu(
+            hu(hand, wall=51, tail=20, dealer=True)), "hu")
+
+    def test_early_chase_needs_white(self):
+        hand = "123w456w789w123b44b"
+        self.assertEqual(SmartV6Policy().decide_hu(
+            hu(hand, wall=52, tail=20, dealer=True)), "hu")
+
+    def test_early_chase_blocks_two_opponent_melds(self):
+        hand = "3355667w33378t白白"
+        self.assertEqual(SmartV6Policy().decide_hu(
+            hu(hand, wall=52, tail=20, opp=(2, 0, 0))), "hu")
+
+    def test_early_chase_blocks_seven_lock(self):
+        p = SmartV6Policy()
+        ctx = hu("1w1w3w3w5w5w7w7w9w9w2t2t白白", wall=52, tail=20)
+        self.assertFalse(p._k1_decision(ctx))
+
+    def test_early_chase_env_off_arm(self):
+        self.assertFalse(SmartV6No9.early_chase_enabled)
+
+
+class Smart6VisibleBaotouTest(unittest.TestCase):
+    def test_dead_tile_is_not_counted_in_baotou_tier(self):
+        ids = L("3355667w3378t白白")
+        full = baotou_tier(ids, [], _Z)
+        dead = list(_Z)
+        dead[parse(["7w"])[0]] = 4
+        dead_result = baotou_tier(ids, [], dead)
+        self.assertEqual(full[0], 1)
+        self.assertLess(dead_result[1], full[1])
+
+    def test_dead_tile_cannot_create_k1_path(self):
+        ids = L("3355667w3378t白白")
+        self.assertTrue(one_draw_to_any(ids, [], _Z))
+        dead = list(_Z)
+        for tile in ("7w", "7t", "8t", "白"):
+            dead[parse([tile])[0]] = 4
+        self.assertFalse(one_draw_to_any(ids, [], dead))
+
+
+class Smart6ClaimFixTest(unittest.TestCase):
+    def test_non_tenpai_open_toward_baotou(self):
+        ctx = claim("6667w223356b78t白", "1b", up=True, wall=62)
+        self.assertEqual(SmartV6Policy().decide_claim(ctx),
+                         {"action": "chi", "tile": "1b", "consumes": ["2b", "3b"]})
+
+    def test_peng_9t_and_4t_toward_baotou(self):
+        p = SmartV6Policy()
+        self.assertEqual(p.decide_claim(claim("12368w68b2499t白白", "9t",
+                                               up=False, wall=59)),
+                         {"action": "peng", "tile": "9t"})
+        self.assertEqual(p.decide_claim(claim("1256w234b44t白", "4t",
+                                               melds=[M("chi:678b")], wall=51)),
+                         {"action": "peng", "tile": "4t"})
+
+    def test_wrong_peng_and_wrong_chi_are_blocked(self):
+        p = SmartV6Policy()
+        dead_peng = [2, 2, 1, 4, 3, 0, 1, 2, 3, 4, 1, 2, 2, 2, 2, 2,
+                     2, 0, 4, 2, 1, 1, 2, 2, 3, 0, 4, 3, 3, 3, 3, 3, 2, 0]
+        self.assertIsNone(p.decide_claim(claim(
+            "6788w999b56t白", "8w", melds=[M("chi:3b4b5b")],
+            visible=dead_peng, up=True, wall=37, chi_count=1)))
+        dead_chi = [0, 1, 1, 2, 1, 1, 0, 1, 2, 2, 3, 0, 0, 0, 0, 0,
+                    1, 1, 1, 2, 0, 1, 0, 3, 2, 1, 2, 3, 4, 2, 2, 2, 4, 0]
+        self.assertIsNone(p.decide_claim(claim(
+            "11w6b1233445t", "4t", melds=[M("chi:234w")],
+            visible=dead_chi, up=True, wall=51)))
+
+    def test_correct_deadish_peng_keeps_structured_discard(self):
+        p = SmartV6Policy()
+        pub = [1, 1, 0, 0, 0, 0, 2, 2, 2, 2, 1, 2, 0, 0, 0, 1,
+               0, 1, 2, 0, 1, 0, 0, 0, 0, 3, 3, 3, 4, 2, 2, 3, 3, 0]
+        act = p.decide_claim(claim("13w334b5667t白", "3b",
+                                   melds=[M("peng:888t")], visible=pub,
+                                   up=False, wall=58))
+        self.assertEqual(act, {"action": "peng", "tile": "3b"})
+        self.assertEqual(p._forced_discard, "4b")
+
+    def test_chi_choice_and_seven_guard(self):
+        p = SmartV6Policy()
+        self.assertIsNone(p.decide_claim(claim(
+            "3355667w3378t白白", "4w", up=True, wall=64)))
+        self.assertEqual(p.decide_claim(claim(
+            "46w89b34467t白", "2t", melds=[M("peng:发")], up=True, wall=76)),
+            {"action": "chi", "tile": "2t", "consumes": ["3t", "4t"]})
+
+
+class Smart6DiscardFixTest(unittest.TestCase):
+    def test_pair_over_edge_kanchan(self):
+        p = SmartV6Policy()
+        pub = list(_Z)
+        pub[parse(["5w"])[0]] = 1
+        cases = [
+            ("335567w333t白白", [M("chi:7t8t9t")], "5w"),
+            ("66789w688b22789t白", (), "6b"),
+            ("66789w88b122678t白", (), "1t"),
+            ("789w335599b12t", [M("chi:3t4t5t")], "1t"),
+            ("7799w45678b89t", [M("chi:5w6w7w")], "9t"),
+        ]
+        for hand, melds, want in cases:
+            self.assertEqual(ids2codes([_pick_discard_v6(
+                L(hand), melds, pub, v6=p)])[0], want, hand)
+
+    def test_keep_triplet(self):
+        pub = [1, 1, 1, 4, 2, 0, 0, 1, 3, 4, 1, 2, 2, 2, 1, 2,
+               2, 0, 4, 2, 1, 1, 2, 2, 2, 0, 4, 3, 3, 3, 3, 2, 2, 0]
+        self.assertEqual(ids2codes([_pick_discard_v6(
+            L("67788w999b56t白"), [M("chi:3b4b5b")], pub,
+            v6=SmartV6Policy())])[0], "7w")
+
+    def test_keep_connected_tile(self):
+        p = SmartV6Policy()
+        cases = [
+            ("2788w999b556t白", [M("chi:3b4b5b")], "2w"),
+            ("2336w68b1346t白", [M("chi:2b3b4b")], "6w"),
+            ("2237w459b79t白白", [M("peng:9b9b9b")], "7w"),
+            ("799w45678b389t", [M("chi:5w6w7w")], "3t"),
+        ]
+        for hand, melds, want in cases:
+            hold = {parse(["9b"])[0]} if hand == "2237w459b79t白白" else set()
+            self.assertEqual(ids2codes([_pick_discard_v6(
+                L(hand), melds, list(_Z), hold=hold, v6=p)])[0], want, hand)
+
+
+class Smart6HuFixTest(unittest.TestCase):
+    def test_qihu_samples(self):
+        p = SmartV6Policy()
+        cases = [
+            ("3355667w33378t白白", 63, "6w"),
+            ("12333w556788b北白白", 73, "8b"),
+            ("12344567w2344b南白", 69, "1w"),
+        ]
+        for hand, wall, want in cases:
+            r = p.decide_hu(hu(hand, wall=wall, tail=20, dealer=True,
+                               opp=(1, 0, 0)))
+            self.assertEqual(r["action"], "pass", hand)
+            self.assertEqual(ids2codes([r["discard"]])[0], want, hand)
+
+
+class Smart6PerformanceTest(unittest.TestCase):
+    def test_discard_latency_120_fixed_hands(self):
+        p = SmartV6Policy()
+        timings = []
+        for seed in range(120):
+            ids = sorted(random.Random(seed).sample(list(range(34)) * 4, 14))
+            start = time.perf_counter()
+            _pick_discard_v6(ids, [], list(_Z), v6=p)
+            timings.append((time.perf_counter() - start) * 1000)
+        timings.sort()
+        self.assertLess(mean(timings), 150)
+        self.assertLess(timings[114], 300)
+
+
+if __name__ == "__main__":
+    unittest.main()

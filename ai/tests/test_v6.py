@@ -102,6 +102,8 @@ class V6FallbackTest(unittest.TestCase):
         p.pair_w = 1.5            # v3 = blocks.PAIR_VALUE
         p.trip_loss = 30          # v3 = blocks.FACE_LOSS
         p.trip_wait_penalty = 0   # v3 听牌分支没有这一项
+        p.pair_wait_penalty = 0   # v3 听牌分支没有这一项
+        p.connect_wait_penalty = 0
         p.connect_w = 0.0         # v3 里 _connection_score 排在 tiebreak 末位
         p.seven_enabled = False
         return p
@@ -253,14 +255,16 @@ class V6TripLossTest(unittest.TestCase):
     def test_penalty_is_what_flips_it(self):
         """单独调 `trip_wait_penalty` 就能翻转 —— 隔离出 §5 的因果。
 
-        边界在 **2**：9b 的听口存量 18、7w 是 17，罚 1 张时两边打平（17 = 17），
-        随后按 v3 的 `cut_priority` 破平 —— `9b`(4) > `7w`(2) 所以仍是 9b。
-        要真正翻转需要罚到 `18 − p < 17`，即 p ≥ 2。
+        这里把 §3/§8 的听牌罚一并置 0，只隔离 §5：
+        9b 是 `18 − p`、7w 是 `17`，因此 p >= 2 即翻转。
         """
         ids = L(self._HAND)
         for penalty, want in ((0, "9b"), (1, "9b"), (2, "7w"), (5, "7w")):
             p = SmartV6Policy()
             p.trip_wait_penalty = penalty
+            p.pair_wait_penalty = 0
+            p.connect_wait_penalty = 0
+            p.connect_w = 0.0
             self.assertEqual(
                 ids2codes([_pick_discard_v6(list(ids), self._MELDS, list(_Z), v6=p)])[0],
                 want, f"penalty={penalty}")
@@ -402,7 +406,7 @@ class V6ClaimTest(unittest.TestCase):
         pub = list(_Z)
         pub[parse(["8w"])[0]] = 2
         ctx = _claim(C(hand), "8w", melds=_melds("chi:3b4b5b"), visible=pub,
-                     up=True, cc=1, wall=57)
+                     up=True, cc=1, wall=37)
         self.assertEqual(SmartV3Policy().decide_claim(ctx), {"action": "peng", "tile": "8w"})
         self.assertIsNone(SmartV6Policy().decide_claim(ctx))
         self.assertEqual(SmartV6No6().decide_claim(ctx), {"action": "peng", "tile": "8w"})
@@ -441,7 +445,7 @@ class V6GangTest(unittest.TestCase):
         """
         from hzbot.strategy.claim import GangCtx
         ctx = GangCtx(conc=tuple(C("45555w234789b")), melds=tuple(_melds("peng:东东东")),
-                      visible=tuple(_Z), wall_remaining=72, tail=20, catch_play=False,
+                      visible=tuple(_Z), wall_remaining=52, tail=20, catch_play=False,
                       candidates=(("gang_an", "5w"),))
         self.assertEqual(SmartV3Policy().decide_gang(ctx), {"kind": "gang_an", "tile": "5w"})
         self.assertIsNone(SmartV6Policy().decide_gang(ctx))
@@ -460,14 +464,14 @@ class V6GangTest(unittest.TestCase):
 class V6EarlyChaseTest(unittest.TestCase):
     """§9 早旬弃胡追爆头（`bugs/qihu.txt`）—— **默认关**。"""
 
-    def test_off_by_default(self):
-        self.assertFalse(SmartV6Policy().early_chase_enabled)
+    def test_on_by_default(self):
+        self.assertTrue(SmartV6Policy().early_chase_enabled)
 
     def test_early_chase_when_enabled(self):
         """`3355667w33378t白白` 摸 3t（活墙 63）：v3 胡；v6 开 §9 则弃胡。"""
-        ctx = _hu("3355667w33378t白白", wall=83, tail=20, is_dealer=True)
+        ctx = _hu("3355667w33378t白白", wall=63, tail=20, is_dealer=True)
         self.assertEqual(SmartV3Policy().decide_hu(ctx), "hu")
-        self.assertEqual(SmartV6Policy().decide_hu(ctx), "hu")     # 默认关 → 与 v3 同
+        self.assertEqual(SmartV6Policy().decide_hu(ctx)["action"], "pass")
         p = SmartV6Policy()
         p.early_chase_enabled = True
         self.assertEqual(p.decide_hu(ctx)["action"], "pass")
