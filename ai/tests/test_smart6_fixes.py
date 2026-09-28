@@ -65,14 +65,14 @@ class Smart6WallAndChaseTest(unittest.TestCase):
     def test_early_chase_default_and_live_wall_boundary(self):
         hand = "3355667w33378t白白"
         self.assertEqual(SmartV6Policy().decide_hu(
-            hu(hand, wall=52, tail=20, dealer=True))["action"], "pass")
+            hu(hand, wall=64, tail=20, dealer=True))["action"], "pass")
         self.assertEqual(SmartV6Policy().decide_hu(
-            hu(hand, wall=51, tail=20, dealer=True)), "hu")
+            hu(hand, wall=63, tail=20, dealer=True)), "hu")
 
     def test_early_chase_needs_white(self):
         hand = "123w456w789w123b44b"
         self.assertEqual(SmartV6Policy().decide_hu(
-            hu(hand, wall=52, tail=20, dealer=True)), "hu")
+            hu(hand, wall=64, tail=20, dealer=True)), "hu")
 
     def test_early_chase_blocks_two_opponent_melds(self):
         hand = "12344567w234b南南白"
@@ -91,7 +91,7 @@ class Smart6WallAndChaseTest(unittest.TestCase):
 
     def test_early_chase_blocks_seven_lock(self):
         p = SmartV6Policy()
-        ctx = hu("1w1w3w3w5w5w7w7w9w9w2t2t白白", wall=52, tail=20)
+        ctx = hu("1w1w3w3w5w5w7w7w9w9w2t2t白白", wall=64, tail=20)
         self.assertFalse(p._k1_decision(ctx))
 
     def test_early_chase_env_off_arm(self):
@@ -296,7 +296,7 @@ class Smart6HuFixTest(unittest.TestCase):
     def test_qihu_samples(self):
         p = SmartV6Policy()
         cases = [
-            ("3355667w33378t白白", 63, "6w"),
+            ("3355667w33378t白白", 64, "6w"),
             ("12333w556788b北白白", 73, "8b"),
             ("12344567w2344b南白", 69, "南"),
         ]

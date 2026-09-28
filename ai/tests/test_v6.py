@@ -14,7 +14,7 @@
 | §6 | 碰的对错 | `HZ_V6_PENG_GATE` |
 | §7 | 七对/豪七 | `HZ_V6_SEVEN` |
 | §8 | 保留有关联的牌 | `HZ_V6_CONNECT_W` |
-| §9 | 早旬弃胡追爆头 | `HZ_V6_EARLY_CHASE`（**默认关**） |
+| §9 | 早旬弃胡追爆头 | `HZ_V6_EARLY_CHASE`（**默认开，活墙 >= 44**） |
 
 九条**全部已接线**（2026-09-27 一次写完）。
 """
@@ -492,14 +492,14 @@ class V6GangTest(unittest.TestCase):
 
 
 class V6EarlyChaseTest(unittest.TestCase):
-    """§9 早旬弃胡追爆头（`bugs/qihu.txt`）—— **默认关**。"""
+    """§9 早旬弃胡追爆头（`bugs/qihu.txt`）—— 默认开，活墙 >= 44。"""
 
     def test_on_by_default(self):
         self.assertTrue(SmartV6Policy().early_chase_enabled)
 
     def test_early_chase_when_enabled(self):
-        """`3355667w33378t白白` 摸 3t（活墙 63）：v3 胡；v6 开 §9 则弃胡。"""
-        ctx = _hu("3355667w33378t白白", wall=63, tail=20, is_dealer=True)
+        """`3355667w33378t白白` 摸 3t（活墙 44）：v3 胡；v6 开 §9 则弃胡。"""
+        ctx = _hu("3355667w33378t白白", wall=64, tail=20, is_dealer=True)
         self.assertEqual(SmartV3Policy().decide_hu(ctx), "hu")
         self.assertEqual(SmartV6Policy().decide_hu(ctx)["action"], "pass")
         p = SmartV6Policy()

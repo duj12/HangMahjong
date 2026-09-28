@@ -705,7 +705,7 @@ pengcuo / qidui / qiecuo / qihu`）。
 | §6 | 碰的对错（绝张不硬拒） | `HZ_V6_PENG_GATE` | 开 |
 | §7 | 七对 / 豪华七对 | `HZ_V6_SEVEN` | 开 |
 | §8 | 保留有关联的牌 | `HZ_V6_CONNECT_W` / `HZ_V6_CONNECT_WAIT_PENALTY` | 0.1 / 2（v3 = 0 / 无） |
-| §9 | 早旬弃胡追爆头 | `HZ_V6_EARLY_CHASE` / `HZ_V6_EARLY_CHASE_WALL` / `HZ_V6_EARLY_CHASE_WHITE` / `HZ_V6_EARLY_CHASE_DRAWS` | **开** / 32 / 1 / 5 |
+| §9 | 早旬弃胡追爆头 | `HZ_V6_EARLY_CHASE` / `HZ_V6_EARLY_CHASE_WALL` / `HZ_V6_EARLY_CHASE_WHITE` / `HZ_V6_EARLY_CHASE_DRAWS` | **开** / 44 / 1 / 5 |
 
 ⚠️ **全部类级读 env**（每桌重建走 `type(policy)()`，实例级设置会丢）。
 
@@ -738,7 +738,8 @@ return FACE_LOSS`）—— 它**分不清两者**。实测该手拆 `999b` 刻�
 
 **2026-09-27 全量修复批次**：
 
-- 墙深统一按 **活墙 = `wall_remaining - tail`** 判定；§4/§9 门槛均为 **32**。
+- 墙深统一按 **活墙 = `wall_remaining - tail`** 判定；§4 暗刻留手门槛为 **32**，
+  §9 早旬追爆头门槛为 **44**。
 - §9 默认开，但要求 **白 >=1、至少 5 张爆头进张、非七对优先路线**，且仍必须存在
   `chase_baotou` 的真实 k1 路径；对手最多 1 副露的常规门在 **白 >=2 时放行**，
   抓打圈/爆头圈保护不变。

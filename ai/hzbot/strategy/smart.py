@@ -575,9 +575,9 @@ class SmartV6Policy(SmartV3Policy):
       `pick_discard_seven_v5` + 杠侧捏张。
     - **§8 保留有关联的牌**：`HZ_V6_CONNECT_W`（默认 1.0；v3 是 0）—— v3 的
       `_connection_score`（自持邻居）排在 tiebreak 末位、几乎不起作用，这里折进主键。
-    - **§9 早旬弃胡追爆头**：`HZ_V6_EARLY_CHASE`（默认关，**风险最高**）+
-      `HZ_V6_EARLY_CHASE_WALL`（默认 50）—— 与 v5 的 k1 同向，而 k1 真服净亏
-      −0.645 分/局（见 docs/STRATEGY §9.4）。**默认关，需真服正面证据才打开。**
+    - **§9 早旬弃胡追爆头**：`HZ_V6_EARLY_CHASE`（默认开，**风险最高**）+
+      `HZ_V6_EARLY_CHASE_WALL`（默认 44）—— 与 v5 的 k1 同向，而 k1 真服净亏
+      −0.645 分/局（见 docs/STRATEGY §9.4）。
 
     环境变量**全部类级读**：每桌重建走 `type(policy)()`，实例级设置会在重建后丢失
     （见 `SmartPolicy.enable_chi` 的注释）。
@@ -612,9 +612,9 @@ class SmartV6Policy(SmartV3Policy):
     connect_wait_penalty = _env_int("HZ_V6_CONNECT_WAIT_PENALTY", 2)
     # 切掉紧邻自然刻子的延伸张时加价，保护 6667 这类“刻子 + 关联张”。
     trip_extension_penalty = _env_int("HZ_V6_TRIP_EXTENSION", 300) / 100.0
-    # §9 早旬弃胡追爆头（保守开：白>=1 / 对手<=1副露 / 非七对，见 _k1_decision）
+    # §9 早旬弃胡追爆头（保守开：活墙>=44 / 白>=1 / 对手<=1副露 / 非七对）
     early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") != "0"
-    early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 32)
+    early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 44)
     early_chase_min_white = _env_int("HZ_V6_EARLY_CHASE_WHITE", 1)
     early_chase_min_draws = _env_int("HZ_V6_EARLY_CHASE_DRAWS", 5)
     _k1_min_white = 1
@@ -709,14 +709,14 @@ class SmartV6Policy(SmartV3Policy):
         return best[1] if best is not None else fallback
 
     def _k1_decision(self, ctx) -> bool:
-        """§9 早旬弃胡追爆头（**默认关**）。
+        """§9 早旬弃胡追爆头（**默认开**，活墙 >= 44）。
 
         v3 的 `_k1_decision` 是 `HZ_K1=="1" and not is_dealer`（默认 False）——
         即「非爆头的自摸直接胡掉」。v6 §9 在**早旬**（活墙 ≥ `early_chase_wall`）
         放开 k1：「弃一张 → 再摸一把就能收紧到爆头听」时弃胡。
 
         ⚠️ **风险最高的一条**：与 v5 的 k1 同一方向，而 k1 在真服净亏 −0.645 分/局、
-        拒胡是 v3 的 3.9 倍（见 STRATEGY §9.4）。故默认关，需真服正面证据才打开。
+        拒胡是 v3 的 3.9 倍（见 STRATEGY §9.4）。本策略只在活墙仍有 44 张时启用。
         两道保护仍由 `decide_hu` 把守：抓打圈必胡、爆头圈摸真牌必胡。
         """
         if super()._k1_decision(ctx):
