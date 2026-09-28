@@ -681,13 +681,24 @@ class SmartV6Policy(SmartV3Policy):
         for d in sorted(set(x for x in ids if x != BAI)):
             after = list(ids)
             after.remove(d)
-            if _long_run_edge(d, after):
-                return d
-            if not (win_any_draw(after, melds)
-                    or one_draw_to_any(after, melds, visible)):
+            if win_any_draw(after, melds):
+                k = 0
+            elif one_draw_to_any(after, melds, visible):
+                k = 1
+            else:
                 continue
-            _, draws = baotou_tier(after, melds, visible)
-            key = (_overlap_count(d, after),
+            tier, draws = baotou_tier(after, melds, visible)
+            redundant = max(0, _overlap_count(d, after) - 1)
+            if _long_run_edge(d, after):
+                rank = 4
+            elif redundant:
+                rank = 3
+            elif (_breaks_pair(d, after, self.shape_decomp)
+                  or _breaks_trip(d, after, self.shape_decomp)):
+                rank = 1
+            else:
+                rank = 0
+            key = (-k, -tier, rank,
                    blocks.shape_v6(after),
                    draws,
                    _eff_total(after, melds, visible),

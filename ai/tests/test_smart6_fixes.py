@@ -279,12 +279,26 @@ class Smart6DiscardFixTest(unittest.TestCase):
 
 
 class Smart6HuFixTest(unittest.TestCase):
+    def test_chase_discard_does_not_treat_pair_as_overlap(self):
+        pub = [0, 2, 3, 2, 2, 1, 1, 3, 3, 0, 1, 1, 0, 1, 0, 1,
+               2, 2, 2, 0, 2, 2, 1, 3, 1, 0, 1, 3, 3, 2, 0, 3, 2, 0]
+        ctx = HuCtx(
+            conc14=tuple(L("6b345t北北白白")),
+            melds=tuple([M("peng:东东东"), M("peng:666t")]),
+            pending_baotou=False, visible=tuple(pub), wall_remaining=45,
+            tail=20, catch_play=False, drawn_white=True, is_dealer=False,
+            opp_melds=(0, 1, 1),
+        )
+        r = SmartV6Policy().decide_hu(ctx)
+        self.assertEqual(r["action"], "pass")
+        self.assertEqual(ids2codes([r["discard"]])[0], "6b")
+
     def test_qihu_samples(self):
         p = SmartV6Policy()
         cases = [
             ("3355667w33378t白白", 63, "6w"),
             ("12333w556788b北白白", 73, "8b"),
-            ("12344567w2344b南白", 69, "1w"),
+            ("12344567w2344b南白", 69, "南"),
         ]
         for hand, wall, want in cases:
             r = p.decide_hu(hu(hand, wall=wall, tail=20, dealer=True,
