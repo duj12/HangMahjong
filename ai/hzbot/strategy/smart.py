@@ -1585,18 +1585,19 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
 
     def tenpai_key(t, after):
         wq = _wait_quality(after, melds, pub)
-        if penalty and _breaks_trip(t, after, shape_decomp):
+        # 听牌态沿用通用拆法的“对子 > 边坎/坎张”罚项；v6 的 XYY 重读
+        # 只用于非听态结构候选，否则切 8b 会被误当成切浮张。
+        if penalty and _breaks_trip(t, after, False):
             wq -= penalty                    # §5 听牌态：不为多几张胡牌拆刻子
-        if pair_penalty and _breaks_pair(t, after, shape_decomp):
+        if pair_penalty and _breaks_pair(t, after, False):
             wq -= pair_penalty               # §3 听牌态：对子可碰三家，先保对子
-        if connect_penalty and _breaks_connection(t, after, shape_decomp):
+        if connect_penalty and _breaks_connection(t, after, False):
             wq -= connect_penalty           # §8 听牌态：保留有关联的靠张
         overlap = (_overlap_bonus(t, after, shape_decomp)
                    if v6.connect_w else 0)
         pair_stock = 0
-        if pair_penalty and _breaks_pair(t, after, shape_decomp):
-            decomposition = (blocks.decompose_v6(after) if shape_decomp
-                             else blocks.decompose(after))
+        if pair_penalty and _breaks_pair(t, after, False):
+            decomposition = blocks.decompose(after)
             for b in decomposition:
                 if b.kind != blocks.PAIR:
                     continue
