@@ -1417,7 +1417,7 @@ def _overlap_bonus(t, after) -> int:
 
 
 def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None):
-    """(v6) v3 弃牌骨架 + 七对分叉（§7）+ v6 主键（§3 对子 / §5 刻子 / §8 关联张）。
+    """(v6) v3 弃牌骨架 + 七对同级破平（§7）+ v6 主键（§3/§5/§8）。
 
     与 v3 的分歧**全部经两个钩子**（`scorer` 管非听态、`tenpai_key` 管听牌态），
     候选枚举、向听分桶、爆头快捷分支与 v3 **逐字一致**；系数退化为 v3 值时
@@ -1429,18 +1429,14 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None):
     v3 弃 `9b`（拆 `999b` 刻子）只因它听口存量 18、`7w` 是 17 —— **只多 1 张就拆了刻子**。
     故 §5 在听牌态按「破刻子罚 `trip_wait_penalty` 张」实现。
 
+    §7 不做硬路线锁：先按普通 v6 选出最优弃张；仅当 v5 七对弃张的
+    `(向听, 精确有效进张)` 与其完全一致时，才采用 v5 七对弃张顺序。
+
     签名与 `_pick_discard_v3` 保持位置参数一致（`tools/shape_analyze.py`、
     `mortal/probe.py` 与 tests 都按位置调用）。``v6`` 为 None 时退化为纯 v3。
     """
     if v6 is None:
         return _pick_discard_v3(ids, melds, pub, hold, ctx, shape)
-    # §7 七对 / 豪七：门清 + 七对路线 → 存量优先弃牌（移植自 v5 §2）
-    if getattr(v6, "seven_enabled", False) and not melds and seven_lock(ids):
-        from hzbot.strategy.seven import pick_discard_seven_v5
-
-        t = pick_discard_seven_v5(ids, pub)
-        if t is not None and t not in set(hold or ()):
-            return t
     scorer = (lambda t, a, m, p, sh: _primary_score_v6(
         t, a, m, p, sh, pair_w=v6.pair_w, trip_loss=v6.trip_loss,
         connect_w=v6.connect_w))
@@ -1471,9 +1467,27 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None):
                     blocks.cut_priority(t), _struct_score(after, pub))
         return (wq, pair_stock, blocks.cut_priority(t), _struct_score(after, pub))
 
-    return _pick_discard_v3(ids, melds, pub, hold, ctx, shape,
-                            scorer=scorer, tenpai_key=tenpai_key,
-                            win_key=tenpai_key)
+    normal_t = _pick_discard_v3(ids, melds, pub, hold, ctx, shape,
+                                scorer=scorer, tenpai_key=tenpai_key,
+                                win_key=tenpai_key)
+    # §7 七对 / 豪七：牌效优先。七对只在“向听 + 精确进张”与普通最优完全一致时，
+    # 才用 v5 的存量优先顺序破平；否则服从普通 v6 弃牌。
+    if getattr(v6, "seven_enabled", False) and not melds and seven_lock(ids):
+        from hzbot.strategy.seven import pick_discard_seven_v5
+
+        seven_t = pick_discard_seven_v5(ids, pub)
+        if seven_t is not None and seven_t not in set(hold or ()):
+            if normal_t is None:
+                return seven_t
+
+            def efficiency_key(t):
+                after = ids[:]
+                after.remove(t)
+                return (shanten(after, melds).best, _eff_total(after, melds, pub))
+
+            if efficiency_key(seven_t) == efficiency_key(normal_t):
+                return seven_t
+    return normal_t
 
 
 def _meld_cache_key(melds):

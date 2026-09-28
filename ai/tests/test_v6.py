@@ -299,6 +299,32 @@ class V6PairWeightTest(unittest.TestCase):
             _primary_score(t, after, melds, list(_Z)), places=6)
 
 
+class V6SevenEfficiencyTest(unittest.TestCase):
+    """§7：七对只在普通牌效同级时接管；七对更慢则服从普通 v6。"""
+
+    def test_normal_route_wins_when_more_efficient(self):
+        from hzbot.strategy.seven import pick_discard_seven_v5, seven_lock
+
+        ids = L("6w5b6b55t66t77t中中中发白")
+        self.assertTrue(seven_lock(ids))
+        self.assertEqual(
+            ids2codes([pick_discard_seven_v5(ids, list(_Z))])[0], "5b")
+        self.assertEqual(
+            ids2codes([_pick_discard_v6(ids, [], list(_Z),
+                                        v6=SmartV6Policy())])[0], "发")
+
+    def test_v5_order_breaks_efficiency_tie(self):
+        from hzbot.strategy.seven import pick_discard_seven_v5, seven_lock
+
+        ids = L("1w9w1b1b2b3b4b4b8t8t西中中白")
+        seven_t = pick_discard_seven_v5(ids, list(_Z))
+        self.assertTrue(seven_lock(ids))
+        self.assertEqual(ids2codes([seven_t])[0], "3b")
+        self.assertEqual(
+            ids2codes([_pick_discard_v6(ids, [], list(_Z),
+                                        v6=SmartV6Policy())])[0], "3b")
+
+
 class V6ConnectTest(unittest.TestCase):
     """§8 保留有关联的牌（`bugs/qiecuo.txt`）。
 
