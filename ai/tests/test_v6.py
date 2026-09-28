@@ -105,6 +105,7 @@ class V6FallbackTest(unittest.TestCase):
         p.pair_wait_penalty = 0   # v3 听牌分支没有这一项
         p.connect_wait_penalty = 0
         p.connect_w = 0.0         # v3 里 _connection_score 排在 tiebreak 末位
+        p.trip_extension_penalty = 0.0
         p.seven_enabled = False
         return p
 
@@ -442,8 +443,8 @@ class V6ClaimTest(unittest.TestCase):
 
         这手值得说明：**Astra 是「过」**，而 v3 吃了 `3w/5w`（`chi_consumes` 的**首个通过项**；
         另一个吃法 `5w/6w` 的听口存量是 34 比它更好，却**从没被算过** —— 这就是 §2 要修的缺陷）。
-        v6 在这手上**也过**，但**是 §7 七对保护拦下来的**（`pair_units=4` 且有白 →
-        `seven_lock` 命中），顺带和 Astra 一致。
+        v6 在这手上也过。当前由“已听牌的小幅同级副露不值得开手”门拦住；
+        即使关闭 §7，也不会为了多 1~2 张进张吃这一手。
 
         所以本用例钉两件事：① v3 的「首个通过即返回」确实取了较差的吃法；
         ② v6 端到端结果 = Astra。§2 的跨吃法比较本身在 `claim_reform` 内生效
@@ -453,11 +454,11 @@ class V6ClaimTest(unittest.TestCase):
         ctx = _claim(C(hand), "4w", up=True, wall=64)
         v3_act = SmartV3Policy().decide_claim(ctx)
         self.assertEqual(v3_act["consumes"], ["3w", "5w"], "v3 取首个通过项")
-        self.assertIsNone(SmartV6Policy().decide_claim(ctx), "v6 = Astra 的过（§7 拦下）")
-        # 关掉 §7 后不再被七对闸门拦 → 回到「会吃」（此时走 §2 的跨吃法比较）
+        self.assertIsNone(SmartV6Policy().decide_claim(ctx), "v6 = Astra 的过")
+        # 关掉 §7 也一样；同级小增益仍不副露。
         off7 = SmartV6Policy()
         off7.seven_enabled = False
-        self.assertIsNotNone(off7.decide_claim(ctx))
+        self.assertIsNone(off7.decide_claim(ctx))
 
 
 class V6GangTest(unittest.TestCase):

@@ -605,9 +605,11 @@ class SmartV6Policy(SmartV3Policy):
     # §7 七对 / 豪七
     seven_enabled = os.environ.get("HZ_V6_SEVEN") != "0"
     # §8 自持关联张进主键（v3 = 0，排在 tiebreak 末位）
-    connect_w = _env_int("HZ_V6_CONNECT_W", 100) / 100.0
+    connect_w = _env_int("HZ_V6_CONNECT_W", 10) / 100.0
     # 听牌态拆两面/坎张/边张/顺子时，从听口存量里扣的关联张罚。
     connect_wait_penalty = _env_int("HZ_V6_CONNECT_WAIT_PENALTY", 2)
+    # 切掉紧邻自然刻子的延伸张时加价，保护 6667 这类“刻子 + 关联张”。
+    trip_extension_penalty = _env_int("HZ_V6_TRIP_EXTENSION", 300) / 100.0
     # §9 早旬弃胡追爆头（保守开：白>=1 / 对手<=1副露 / 非七对，见 _k1_decision）
     early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") != "0"
     early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 32)
@@ -715,7 +717,7 @@ class SmartV6Policy(SmartV3Policy):
             return False
         if ctx.white_count < self.early_chase_min_white:
             return False
-        if ctx.max_opp_melds > 1:
+        if ctx.max_opp_melds > 1 and ctx.white_count < 2:
             return False
         if self.seven_enabled and not ctx.melds and seven_lock(list(ctx.conc14)):
             # seven_lock 只是“有七对本钱”，不是“七对路线更优”。
@@ -774,6 +776,7 @@ class SmartV6No5(SmartV6Policy):
     name = "smart6n5"
     trip_loss = 30
     trip_wait_penalty = 0
+    trip_extension_penalty = 0.0
 
 
 class SmartV6No6(SmartV6Policy):
@@ -1132,8 +1135,36 @@ def _cut_loss_v6(t, after, melds, pub, trip_loss=None):
     return blocks.cut_loss(t, hand, pub)
 
 
+def _extends_trip(t, after) -> bool:
+    """`t` 是否紧邻同花色的自然刻子，例如 6667 中的 7。"""
+    if suit_of(t) is None:
+        return False
+    c = counts(after + [t])
+    return any(0 <= j < 34 and suit_of(j) == suit_of(t) and c[j] >= 3
+               for j in (t - 1, t + 1))
+
+
+def _has_trip_extension(ids) -> bool:
+    c = counts(ids)
+    for t in range(34):
+        if suit_of(t) is None or c[t] < 3:
+            continue
+        if any(0 <= j < 34 and suit_of(j) == suit_of(t) and c[j] > 0
+               for j in (t - 1, t + 1)):
+            return True
+    return False
+
+
+def _is_float_tile(t, after) -> bool:
+    for b in blocks.decompose(after + [t]):
+        if t in b.tiles:
+            return b.kind == blocks.FLOAT
+    return False
+
+
 def _primary_score_v6(t, after, melds, pub, shape_on=None, *,
-                      pair_w=None, trip_loss=None, connect_w=0.0):
+                      pair_w=None, trip_loss=None, connect_w=0.0,
+                      trip_extension_penalty=0.0):
     """v6 主键：v3 的三项 + 对子权重（§3）、刻子加价（§5）、自持关联张进主键（§8）。
 
     用户三条口径（`bugs/`）：
@@ -1155,6 +1186,11 @@ def _primary_score_v6(t, after, melds, pub, shape_on=None, *,
         score -= BLOCK_LOSS_W * _cut_loss_v6(t, after, melds, pub, trip_loss)
         if connect_w:
             score += connect_w * _connection_score(after)
+        if trip_extension_penalty and _has_trip_extension(hand):
+            if _extends_trip(t, after):
+                score -= trip_extension_penalty
+            if _is_float_tile(t, after):
+                score += trip_extension_penalty
     return score
 
 
@@ -1213,7 +1249,8 @@ def _narrow_cands(ids, melds, cands, shape=None):
 
 
 def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None, scorer=None,
-                     tenpai_key=None, win_key=None):
+                     tenpai_key=None, win_key=None, tiebreak_key=None,
+                     score_tolerance=0.0):
     """(v3) 新版弃牌：去门控 + 存量化进张排序 + 搭子形状加成 + 5 搭收窄。
 
     return 要打出的牌 id（含刚摸的 14-3M 张手牌）。永不出财神。
@@ -1268,10 +1305,11 @@ def _pick_discard_v3(ids, melds, pub, hold=None, ctx=None, shape=None, scorer=No
     # 2026-09-13 实测 80ms → 220ms）；两级写法语义完全等价而代价≈0。
     scored = [(scorer(t, a, melds, pub, shape), (t, a)) for t, a in keep]
     top = max(s for s, _ in scored)
-    tied = [kv for s, kv in scored if s == top]
+    tied = [kv for s, kv in scored if s >= top - score_tolerance]
     if len(tied) == 1:
         return tied[0][0]
-    return max(tied, key=lambda kv: _tiebreak_key(kv[0], kv[1], melds, pub, shape))[0]
+    key_fn = tiebreak_key or _tiebreak_key
+    return max(tied, key=lambda kv: key_fn(kv[0], kv[1], melds, pub, shape))[0]
 
 
 def _pick_discard_v4(ids, melds, pub, hold=None, ctx=None, shape=None):
@@ -1416,7 +1454,8 @@ def _overlap_bonus(t, after) -> int:
     return 20 * overlap * (5 - blocks.cut_priority(t))
 
 
-def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None):
+def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
+                     claim_tiebreak=False):
     """(v6) v3 弃牌骨架 + 七对同级破平（§7）+ v6 主键（§3/§5/§8）。
 
     与 v3 的分歧**全部经两个钩子**（`scorer` 管非听态、`tenpai_key` 管听牌态），
@@ -1439,7 +1478,8 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None):
         return _pick_discard_v3(ids, melds, pub, hold, ctx, shape)
     scorer = (lambda t, a, m, p, sh: _primary_score_v6(
         t, a, m, p, sh, pair_w=v6.pair_w, trip_loss=v6.trip_loss,
-        connect_w=v6.connect_w))
+        connect_w=v6.connect_w,
+        trip_extension_penalty=v6.trip_extension_penalty))
     penalty = getattr(v6, "trip_wait_penalty", 0)
     pair_penalty = getattr(v6, "pair_wait_penalty", 0)
     connect_penalty = getattr(v6, "connect_wait_penalty", 0)
@@ -1467,9 +1507,22 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None):
                     blocks.cut_priority(t), _struct_score(after, pub))
         return (wq, pair_stock, blocks.cut_priority(t), _struct_score(after, pub))
 
+    def v6_tiebreak(t, after, m, p, sh):
+        # 近似平手时，优先切剩余张更少的牌，保留墙里更多的相关牌。
+        kept_stock = max(0, 4 - p[t] - after.count(t))
+        return (-kept_stock,) + _tiebreak_key(t, after, m, p, sh)
+
+    shaped = (
+        v6.pair_w != PAIR_W
+        or v6.trip_loss != blocks.FACE_LOSS
+        or v6.connect_w
+        or v6.trip_extension_penalty
+    )
+    extra = ({"tiebreak_key": v6_tiebreak, "score_tolerance": 0.25}
+             if shaped and claim_tiebreak else {})
     normal_t = _pick_discard_v3(ids, melds, pub, hold, ctx, shape,
                                 scorer=scorer, tenpai_key=tenpai_key,
-                                win_key=tenpai_key)
+                                win_key=tenpai_key, **extra)
     # §7 七对 / 豪七：牌效优先。七对只在“向听 + 精确进张”与普通最优完全一致时，
     # 才用 v5 的存量优先顺序破平；否则服从普通 v6 弃牌。
     if getattr(v6, "seven_enabled", False) and not melds and seven_lock(ids):

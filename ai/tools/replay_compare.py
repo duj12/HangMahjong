@@ -459,6 +459,32 @@ def v3_decide(rec, policy):
     return (act, forced)
 
 
+def _discard_within_shanten(rec, max_shanten):
+    """摸牌后手牌是否存在一个弃张，使弃后向听 <= max_shanten。"""
+    hand = parse(list(rec.get("hand") or []))
+    melds = list(rec.get("melds") or [])
+    want = 13 - 3 * len(melds)
+    for d in sorted(set(x for x in hand if x != BAI)):
+        after = list(hand)
+        after.remove(d)
+        if len(after) == want and shanten(after, melds).best <= max_shanten:
+            return True
+    return False
+
+
+def _in_decision_scope(rec, max_shanten):
+    """仅限制摸牌后弃牌；副露、杠、判胡全部保留。"""
+    if max_shanten is None:
+        return True
+    if rec.get("kind") in ("claim", "pass"):
+        return True
+    if rec.get("kind") == "draw":
+        if rec.get("win") or rec.get("gangs"):
+            return True
+        return _discard_within_shanten(rec, max_shanten)
+    return True
+
+
 def _gang_cands(hand_codes, seat_melds, catch):
     """自家回合的合法杠候选（暗杠：手里 4 张；补杠：已有碰且持第 4 张）。抓打圈内只许暗杠。
 
@@ -490,7 +516,10 @@ _HONORS = ("东", "南", "西", "北", "中", "发")
 
 
 def fmt_tiles(codes):
-    """牌码列表 → `123w456b456789t东南白`（万→筒→条→字牌→白，同类只写一个字母在末尾）。"""
+    """牌码列表 → `123w456b456789t东南北北白白`（万→筒→条→字牌→白）。
+
+    字牌保留实际张数，不做去重，避免把两张北显示成一张。
+    """
     num = {"w": [], "b": [], "t": []}
     honors, whites = [], 0
     for c in codes:
@@ -501,7 +530,7 @@ def fmt_tiles(codes):
         else:
             honors.append(c)
     out = "".join("".join(sorted(num[k])) + k for k in ("w", "b", "t") if num[k])
-    out += "".join(h for h in _HONORS if h in honors)
+    out += "".join(h for h in _HONORS for _ in range(honors.count(h)))
     return out + "白" * whites
 
 
@@ -677,6 +706,8 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, default=6, help="取牌谱并发")
     ap.add_argument("--all", action="store_true", help="连一致的手也打印")
     ap.add_argument("--hands", action="store_true", help="额外显示四家暗牌（仅复盘可得）")
+    ap.add_argument("--max-shanten", type=int, default=None,
+                    help="摸牌后弃牌仅保留弃后向听 <= N 的决策；副露/杠/判胡不受限")
     args = ap.parse_args(argv)
 
     rooms = ([r.strip() for r in args.rooms.split(",") if r.strip()]
@@ -731,6 +762,11 @@ def main(argv=None):
                     recs.append(rec)
             games_hit += 1
 
+    if args.max_shanten is not None:
+        before = len(recs)
+        recs = [r for r in recs if _in_decision_scope(r, args.max_shanten)]
+        print(f"向听过滤：仅摸牌后弃牌限制为 <= {args.max_shanten} 向听；"
+              f"副露/杠/判胡全保留（{before} → {len(recs)} 个决策点）")
     print(f"命中 {games_hit} 局，{len(recs)} 个决策点\n")
     if not recs:
         return 0

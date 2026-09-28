@@ -465,7 +465,8 @@ def _v6_candidate(ctx: ClaimCtx, act: dict, paid: list[int], meld: dict):
         rem.remove(p)
     melds2 = list(ctx.melds) + [meld]
     visible = list(ctx.visible) if ctx.visible else [0] * 34
-    d = _pick_discard_v6(rem, melds2, visible, v6=ctx.v6)
+    d = _pick_discard_v6(rem, melds2, visible, v6=ctx.v6,
+                         claim_tiebreak=True)
     if d is None or d not in rem:
         return None
     after = list(rem)
@@ -518,6 +519,12 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
     eff1 = _eff_total(after, melds2, visible)
     if sh1 < sh0:
         return True
+    if sh0 == 0:
+        if tier1 < tier0:
+            return True
+        if tier1 > tier0:
+            return False
+        return n1 >= n0 + 2 and eff1 >= eff0 + 2
     if tier1 < tier0:
         return True
     if tier1 == tier0:
