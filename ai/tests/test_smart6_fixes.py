@@ -1,6 +1,7 @@
 """smart6 全量修复回归：真实 bug 样例、§9 保护门与可见牌爆头口径。"""
 from __future__ import annotations
 
+import os
 import re
 import random
 import unittest
@@ -96,6 +97,19 @@ class Smart6WallAndChaseTest(unittest.TestCase):
 
     def test_early_chase_env_off_arm(self):
         self.assertFalse(SmartV6No9.early_chase_enabled)
+
+    def test_legacy_k1_env_cannot_bypass_v6_wall(self):
+        old = os.environ.get("HZ_K1")
+        os.environ["HZ_K1"] = "1"
+        try:
+            p = SmartV6Policy()
+            ctx = hu("3355667w33378t白白", wall=63, tail=20)
+            self.assertFalse(p._k1_decision(ctx))
+        finally:
+            if old is None:
+                os.environ.pop("HZ_K1", None)
+            else:
+                os.environ["HZ_K1"] = old
 
 
 class Smart6VisibleBaotouTest(unittest.TestCase):

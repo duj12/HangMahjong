@@ -719,8 +719,6 @@ class SmartV6Policy(SmartV3Policy):
         拒胡是 v3 的 3.9 倍（见 STRATEGY §9.4）。本策略只在活墙仍有 44 张时启用。
         两道保护仍由 `decide_hu` 把守：抓打圈必胡、爆头圈摸真牌必胡。
         """
-        if super()._k1_decision(ctx):
-            return True                      # `HZ_K1=1` 的旧逃生门保留，别被 v6 覆盖掉
         if not self.early_chase_enabled:
             return False
         live = getattr(ctx, "wall_remaining", 0) - getattr(ctx, "tail", 0)
