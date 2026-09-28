@@ -2,6 +2,7 @@
 token.txt
 STOP
 logs/
+bugs/
 *.log
 ai/tokens.json
 ai/tokens_m10.json
