@@ -204,6 +204,11 @@ def decompose_v6(conc_ids) -> list[Block]:
     return list(_dfs_v6(_counts33(conc_ids))[1])
 
 
+def shape_v6(conc_ids) -> tuple[int, ...]:
+    """v6 拆法的结构向量，供弃牌候选直接按面子/搭子/对子比较。"""
+    return _v6_shape(decompose_v6(conc_ids))
+
+
 def rank_sum(blocks) -> float:
     """选读法用的目标函数值（调试/测试用）。"""
     return sum(RANK[b.kind] for b in blocks)

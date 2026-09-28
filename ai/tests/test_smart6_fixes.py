@@ -86,8 +86,8 @@ class Smart6WallAndChaseTest(unittest.TestCase):
             hu("12333w56788b北北白白", wall=73, tail=20,
                dealer=True, opp=(2, 0, 0), visible=pub))
         self.assertEqual(r["action"], "pass")
-        # 两白时以爆头摸张优先：弃 1w 后 Tier 1 有 6 张，弃 8b 只有 5 张。
-        self.assertEqual(ids2codes([r["discard"]])[0], "1w")
+        # 同样处于 Tier 1 时，按 v6 结构键保留 12w 搭子，先弃 88b 的多余张。
+        self.assertEqual(ids2codes([r["discard"]])[0], "8b")
 
     def test_early_chase_blocks_seven_lock(self):
         p = SmartV6Policy()

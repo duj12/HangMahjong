@@ -672,6 +672,8 @@ class SmartV6Policy(SmartV3Policy):
         """在等价追爆头弃张里保对子/刻子，并优先更宽的爆头摸张。"""
         from hzbot.strategy.ev import baotou_tier, one_draw_to_any, win_any_draw
 
+        if not self.shape_decomp:
+            return fallback
         ids = list(ctx.conc14)
         melds = list(ctx.melds)
         visible = list(ctx.visible) if ctx.visible else [0] * 34
@@ -685,16 +687,11 @@ class SmartV6Policy(SmartV3Policy):
                     or one_draw_to_any(after, melds, visible)):
                 continue
             _, draws = baotou_tier(after, melds, visible)
-            if _breaks_connection(d, after, self.shape_decomp):
-                rank = 0       # 多块重叠处的冗余靠张，优先切
-            elif (_breaks_pair(d, after, self.shape_decomp)
-                  or _breaks_trip(d, after, self.shape_decomp)):
-                rank = 1       # 其次才是拆边对/刻
-            elif is_honor(d):
-                rank = 2
-            else:
-                rank = 3
-            key = (-rank, draws, blocks.cut_priority(d),
+            key = (_overlap_count(d, after),
+                   blocks.shape_v6(after),
+                   draws,
+                   _eff_total(after, melds, visible),
+                   blocks.cut_priority(d),
                    _connection_score(after))
             if best is None or key > best[0]:
                 best = (key, d)
@@ -1518,6 +1515,13 @@ def _overlap_bonus(t, after, v6_decomp=False) -> int:
     if overlap <= 1:
         return 0
     return 20 * overlap * (5 - blocks.cut_priority(t))
+
+
+def _overlap_count(t, after, v6_decomp=True) -> int:
+    """`t` 在当前拆法里同时服务多少个非浮张块。"""
+    decomposition = (blocks.decompose_v6(after + [t]) if v6_decomp
+                     else blocks.decompose(after + [t]))
+    return sum(t in b.tiles and b.kind != blocks.FLOAT for b in decomposition)
 
 
 def _v6_shape_key(t, before, after, v6_decomp=True):
