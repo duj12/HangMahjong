@@ -13,6 +13,9 @@
 #     只有 SIGKILL 能立刻掐断（`kill -9` / `pkill -9`）——**请别这么干**：
 #     掐断 = 该桌剩下几局由服务端摸切代打，直接损害平台分数且不可挽回。
 #
+#   ★ 定轮数跑批用 `MAX_ROUNDS=50`：跑满 50 轮后**在轮边界**停（和 STOP 同一条路径），
+#     同样不碰正在跑的那一轮。
+#
 # 三层保护：
 #   1) 开局前探 /api/me —— 不通就指数退避（30→600s 封顶），**不烧轮次**；
 #      令牌无效(401/403) 直接退出，不空转整夜。
@@ -37,6 +40,7 @@ LOG="$D/run.log"
 STOP="$D/STOP"
 
 MAX_HOURS="${MAX_HOURS:-12}"          # 兜底上限，防止忘了停
+MAX_ROUNDS="${MAX_ROUNDS:-0}"         # 轮数上限（0=不限）。到点**在轮边界**停，不碰会话进程
 MAX_FAIL="${MAX_FAIL:-30}"            # 连续失败上限（网络长时间不通就放弃）
 MIN_ROUND_SEC="${MIN_ROUND_SEC:-90}"  # 单轮最短有效时长
 STALL_SECS="${STALL_SECS:-180}"       # 看门狗：日志多久无增长算卡死
@@ -111,6 +115,9 @@ echo "================ 连续对战启动 $(date '+%F %T') · commit=$(git -C "$
 
 while :; do
   [ -f "$STOP" ] && { echo "================ 检测到 STOP：不再开新轮（已完成 $round 轮）$(date '+%F %T') ================" >> "$LOG"; break; }
+  if [ "$MAX_ROUNDS" -gt 0 ] && [ "$round" -ge "$MAX_ROUNDS" ]; then
+    echo "================ 已达 ${MAX_ROUNDS} 轮上限，收工（已完成 $round 轮）$(date '+%F %T') ================" >> "$LOG"; break
+  fi
   if [ $(( ($(date +%s) - START_TS) / 3600 )) -ge "$MAX_HOURS" ]; then
     echo "================ 已达 ${MAX_HOURS}h 上限，收工（已完成 $round 轮）$(date '+%F %T') ================" >> "$LOG"; break
   fi
