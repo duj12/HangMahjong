@@ -246,6 +246,23 @@ def _wait_value(conc_ids: list[int], melds, visible: tuple) -> int:
                for w in tenpai_waits(conc_ids, melds))
 
 
+def _env_int(name: str, default: int) -> int:
+    """读整型 env 覆盖（坏值回落默认，不让一个笔误掀桌）。"""
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _retune_loss_budget() -> int:
+    """v6 听牌态副露允许的**听口枚数损失上限**（用户 2026-09-30 口径，默认 2）。
+
+    0 = v3 `_retune_ok` 的严格口径（一枚都不许掉）；调大 = 允许拿更多听口宽度
+    去换爆头 tier / 单骑转化。见 `_v6_candidate_accepted` 里那段注释。
+    """
+    return _env_int("HZ_V6_RETUNE_LOSS", 2)
+
+
 def _open_hand(conc_ids: list[int], melds, paid: list[int],
                meld: dict) -> tuple[int, list[int] | None]:
     """在 13-3M 手 open paid 付张成 meld，返回 _best_after_meld 结果。"""
@@ -524,7 +541,15 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
         return True
     if sh0 == 0:
         if tier1 < tier0:
-            return True
+            # ⚠️ 光有 tier 改善不够：v6 换掉 `claim_reform` 之后丢了 v3 的 `_retune_ok`
+            # （`w_new >= w_old`，见下方 `_retune_ok`），于是「宽听被碰成单骑」也照收 ——
+            # 实测 2026-09-29 那轮 490 局里 103 手，那些小局我方胡率 7.8%（听牌局基线 34%）。
+            # 用户 2026-09-30 口径：**听口枚数损失 ≤ RETUNE_LOSS_BUDGET（默认 2）才准碰**。
+            # 枚数含财神通道、且按 `ukeire` 的成胡判定（`555t+6t` 摸 `4t/7t` 会重读成
+            # `456t/567t + 55t`，不能用「单骑那一张」当听口 —— 那是错的，踩过）。
+            loss = (_wait_value(ids, melds, visible)
+                    - _wait_value(after, melds2, visible))
+            return loss <= _retune_loss_budget()
         # 已听牌时，同级改听必须直接改善爆头 tier；仅多几张普通听口不值得副露。
         return False
     if tier1 < tier0:

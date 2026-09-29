@@ -336,5 +336,54 @@ class Smart6PerformanceTest(unittest.TestCase):
         self.assertLess(timings[114], 350)
 
 
+class RetuneLossBudgetTest(unittest.TestCase):
+    """v6 听牌态副露的**听口枚数损失上限**（用户 2026-09-30 口径）。
+
+    v6 的 `value_claim_v6` 换掉了 v3 的 `claim_reform`，连带把 v3 的 `_retune_ok`
+    （`w_new >= w_old`，只拦变窄）一起丢了 —— `_v6_candidate_accepted` 的 `sh0 == 0`
+    分支当时**只要求爆头 tier 改善**，于是「宽听被碰成单骑」也照收。
+
+    真服实测（2026-09-29 那轮 490 局）：v6 发生 103 手，v3 只有 15 手；
+    那些小局我方胡率 7.8%，而听牌态基线是 34%。
+
+    修法 = 听口枚数损失 ≤ `HZ_V6_RETUNE_LOSS`（默认 2，含财神通道）。
+    下面两例取自那批真服牌谱（`logs/_scratch/`）。
+    """
+
+    def test_宽听被碰成单骑_被拦(self):
+        # 损失 12：原听口 15 张 → 碰后 3 张。修复前会被放行。
+        ctx = claim("7b7t9b3t4t6t6b5t9b8b", "9b", melds=[M("chi:2w3w4w")])
+        self.assertIsNone(SmartV6Policy().decide_claim(ctx))
+
+    def test_听口不变窄的碰_仍放行(self):
+        # 原听口 7 张 → 碰后 14 张（变宽）：不属于本门该拦的，必须放行。
+        ctx = claim("2w1w2b8b6t5t6t5t8b3w1b5t3b", "8b")
+        act = SmartV6Policy().decide_claim(ctx)
+        self.assertEqual(act, {"action": "peng", "tile": "8b"})
+
+    def test_预算可调回_v3_严格口径(self):
+        # HZ_V6_RETUNE_LOSS=0 → 一枚都不许掉（= v3 `_retune_ok`）。
+        import os
+        from hzbot.strategy.claim import _retune_loss_budget
+        old = os.environ.get("HZ_V6_RETUNE_LOSS")
+        try:
+            os.environ["HZ_V6_RETUNE_LOSS"] = "0"
+            self.assertEqual(_retune_loss_budget(), 0)
+            os.environ["HZ_V6_RETUNE_LOSS"] = "9"
+            self.assertEqual(_retune_loss_budget(), 9)
+        finally:
+            if old is None:
+                os.environ.pop("HZ_V6_RETUNE_LOSS", None)
+            else:
+                os.environ["HZ_V6_RETUNE_LOSS"] = old
+
+    def test_财神通道要算进听口枚数(self):
+        # `555t+6t` 摸 `4t/7t` 会重读成 `456t/567t + 55t`，摸 `白` 亦然 ——
+        # 听口不能只数「单骑那一张」，否则会把损失算大（踩过这个坑）。
+        ids, melds2 = parse(C("2w1w2b5t6t5t3w1b5t3b")), [M("peng:8b8b8b")]
+        from hzbot.strategy.claim import _wait_value
+        self.assertEqual(_wait_value(ids, melds2, _Z), 15)
+
+
 if __name__ == "__main__":
     unittest.main()
