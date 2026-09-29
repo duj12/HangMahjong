@@ -639,9 +639,16 @@ def _actual_act(rec):
     if rec["kind"] == "hu":
         return "胡" if rec["actual_discard"] is None else "弃胡"
     if rec["kind"] == "draw":
-        if rec.get("claim"):                      # 这一步它真杠了
-            return {"action": "gang", "kind": rec["claim"].get("kind"),
-                    "tile": rec["claim"].get("tile")}
+        # ⚠️ 这里必须读 `actual_action`：`_record()` 把 claim 存进的是 `actual_action`，
+        # 而摸牌后的杠记录**没有** `claim` 键 —— 早先读 `rec.get("claim")` 会让
+        # 「暗杠/补杠」一路落到下面 `actual_discard is None` 分支被读成「胡」，
+        # 于是**双方都杠**的那些手被算成分歧（实测 `补杠 8t` 对 `补杠 8t` 报成
+        # 「实际打法 : 胡」，全量对拍里 76 个杠决策点全是假分歧）。
+        # 另注：明杠（吃碰窗口内杠别家弃牌）不会建 rec，该分支本就到不了 —— 已知缺口。
+        if rec.get("actual_action"):              # 这一步它真杠了
+            aa = rec["actual_action"]
+            return {"action": "gang", "kind": aa.get("kind"),
+                    "tile": aa.get("tile")}
         if rec["actual_discard"] is None:
             return "胡"
         if rec.get("win"):                        # 成胡却打了牌
