@@ -883,6 +883,7 @@ GET_bucket / GET_conc / GET_net   令牌桶等待 / 并发槽排队 / 实际网�
 
 | 日期          | commit                   | 内容与关键结论                                                                                                                                                                                                                                                                                                                                                                     |
 | ------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-10-01    | *(本轮)*               | **四方对拍 v3/v5/v6/v7（一机一位 × 6 种环序 × 100 场 × 16 局 = 600 场）**：**顺序效应压倒棋力** —— 换环序（= 换"谁是谁上家"）冠军就在 v3/v6/v7 之间换，各 bot 跨环序摆幅 **11.5~22.6 分/场**，是四家均衡后总分差（7.07）的 **1.6~3.2 倍** ⇒ **四方对比单臂（哪怕 200 场）不可用，必须多环序平均**。顺序均衡后：**smart6 +4.95/场（CI +0.27~+9.62，唯一不含 0）、smart5 −1.37、smart7 −1.45、smart3 −2.12（三家互相分不出）**。指纹：v6 番型路线（爆头 36.5%/均番 1.54/≥4番 6.4% 全场最高）、v3 速度路线（胡率 25.6% 最高、均番 1.39 最低）、v5 七对 4.1% 最突出、v7 居中。**待办**：`sim/game._resolve_claims` 的"下家优先"仲裁口径与真服对拍（多家同时碰同一张时）—— 摆幅里可能有一部分是 sim 近似。详见 `logs/_scratch/bench_4way_v3v5v6v7_100x16_summary.md`（合并工具 `tools/order_matrix.py` + `tools/pool_bench.py`） |
 | 2026-10-01    | *(本轮)*               | **smart7 移植臂（别人的杭麻 bot 照搬进本仓）**：`strategy/smart7.py` = `mahjong-refs/Hangzhou-Mahjong` 的规则口径（`hzmj/hu.py`：缺口数/判胡/七对/爆头/进张）+ 策略（`hzmj/bots.py::RuleBot`：向听+加权进张弃牌、爆头切换、财飘、副露收益、杠），**只换状态来源**（他的 `game` → 内部 `_G` 由我们的 ctx 填）。移植保真**逐位对拍**：规则 28,849 手 / 策略 18,921 次决策 **0 分歧**（`tools/verify_smart7_port.py`）。**100 桌×16 局 2v2（2×smart7 + 2×smart3）**：相邻座位 **+5.05/场（CI −8.93~+19.03，打平）**、对角座位 **+20.32/场（CI +7.29~+33.35，他领先）**；两臂合计 200 桌 **+12.69/场（CI +3.07~+22.30）** → **他与 smart3 同档**（爆头率 27~31% vs 26~27%、均番 1.42~1.51 vs 1.38~1.40，即"拿速度换番型"）。**方法论收获：2v2 对拍对座位几何敏感，`--seats A A B B` 只覆盖 4 种相邻配对，必须再跑 `--seats A B A B`（2 种对角）**。单测 548 绿 |
 | 2026-09-22    | *(本轮)*               | **三测赛前准备**：令牌 `d3ad2a42…` 绑 `t_069a55e84b26`（开赛 09-23 20:00 / M10 / **Rounds16** / OnlineConfirm）；策略定 smart3；入场走 **crontab**（并撤掉先前手起的 `run_comp_at.sh` —— 两套并存会在同点起两个 bot 抢同一令牌）。单测 455 绿 |
 | 2026-09-12    | *(本轮)*               | **M10 碰窗专项**：① 亚秒探针（`poll_gap`/`apply`/`[claim-probe]` 分位数）；② **流水线重武装**——用本批水位**先挂下一次长轮询、再处理本批事件**，消除"处理+ jitter" 期间的盲窗；③ 429/断网退避 `sleep 1.5s` → `0.2s`（不再把这桌多瞎 1.5s）。背景：碰成率 **71.9%** vs 吃 **91.9%**（10 房一致）——吃有权威信号、碰没有，只能抢 1s 窗 |
@@ -981,6 +982,15 @@ python -m hzbot.eval.bench --n 200 --seats smart2 smart3 smart2 smart3 --dealer-
 python -m hzbot.eval.bench --n 100 --rounds 16 --seats smart7 smart7 smart3 smart3 --dealer-rule winner --jobs 8
 python -m hzbot.eval.bench --n 100 --rounds 16 --seats smart7 smart3 smart7 smart3 --dealer-rule winner --jobs 8
 python tools/verify_smart7_port.py    # 移植保真核对（需参考仓在场；smart7 本身不依赖它）
+
+# 四方对拍（一机一位）：4 家不同策略的**环序有 6 种**（v3 固定首位、后三位全排列），
+#   每种各跑一臂再等权合并 —— 单环序的排名测的是"谁是谁上家"而不是棋力
+#   （2026-10-01 实测：跨环序摆幅 11~23 分/场，是四家总分差的 1.6~3.2 倍）
+python -m hzbot.eval.bench --n 100 --rounds 16 --seats smart3 smart5 smart6 smart7 --dealer-rule winner --jobs 8
+python -m hzbot.eval.bench --n 100 --rounds 16 --seats smart3 smart5 smart7 smart6 --dealer-rule winner --jobs 8
+#   …共 6 种；合并出表：
+python tools/order_matrix.py logs/_scratch/bench_4way_ord_*_100x16.txt   # 矩阵 + 顺序均衡
+python tools/pool_bench.py <若干臂的 txt...>                              # 任意几臂等权合并（含场级 CI）
 
 # 消融开关（进程级 env，见 STRATEGY §4B/§4D/§3）
 HZ_CLAIM_LIMITS=1 python -m hzbot.eval.bench ...   # 回旧副露门控
