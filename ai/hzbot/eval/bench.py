@@ -29,6 +29,7 @@ from hzbot.strategy.smart import (SmartPolicy, SmartPolicyControl, SmartV3NoShap
                                   SmartV6No1, SmartV6No2, SmartV6No3, SmartV6No4,
                                   SmartV6No5, SmartV6No6, SmartV6No7, SmartV6No8,
                                   SmartV6No9, SmartV6Policy)
+from hzbot.strategy.smart7 import SmartV7Policy
 
 REGISTRY = {
     # 统一命名：smart1(原 hz)/smart2(原 smart)/smart3/smart4(+mortal)；旧名 hz/smart 为别名
@@ -60,6 +61,9 @@ REGISTRY = {
     "smart6n8": SmartV6No8,           # 关 §8 自持关联张（消融对照）
     "smart6n9": SmartV6No9,           # 关 §9 早旬弃胡（消融对照）
     "mc": MCPolicy,                   # P4 触发态蒙特卡罗（已听/将听+墙浅），慢、仅供消融
+    # smart7：别人的杭麻 bot（mahjong-refs/Hangzhou-Mahjong）照搬进的移植臂 ——
+    # **自带第二套规则口径**（缺口数/判胡/爆头/进张走他的 hzmj），只服务对拍，别处勿引用。
+    "smart7": SmartV7Policy,
     "baseline": BaselinePolicy,
     "random": RandomPolicy,
 }

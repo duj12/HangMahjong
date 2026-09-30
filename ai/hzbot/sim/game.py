@@ -389,7 +389,9 @@ class _Game:
             is_dealer=(seat_idx == self.dealer),
             # v5 §4：其余三家的副露副数（补杠不另计一副，见 net 侧同款计数）
             opp_melds=tuple(len(s.melds) for i, s in enumerate(self.seats)
-                            if i != seat_idx))
+                            if i != seat_idx),
+            # 本座累计飘数（smart7 移植臂要喂给他的 `piao`；旧策略不读该字段）
+            drift=seat.drift)
 
     def _ask_hu(self, seat_idx: int) -> str:
         """摸后可胡：问策略要"hu"还是弃胡追番(pass)。返回 "win"|"action"|"discarded"。

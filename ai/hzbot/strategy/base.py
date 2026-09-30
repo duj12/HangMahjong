@@ -37,6 +37,10 @@ class HuCtx:
     # 补杠不算新的一副（它是把已有的碰升格）。空 = 未知 → `max_opp_melds` 取 0（不拦）。
     # 用途：v5 §4 的 k1 追爆头门 —— 有人三副露及以上就别投机了（见 strategy/smart.py）。
     opp_melds: tuple = ()
+    # 本座**累计飘数**（判胡点弃胡打白 / 普通打白，只要切后仍"摸任意即胡"就记一次）。
+    # 用途：smart7 移植臂要把它喂给他的 `piao`（= 平台 `god.piao`）。
+    # 默认 0 → 旧策略（未填该字段）行为逐字节不变。
+    drift: int = 0
 
     @property
     def max_opp_melds(self) -> int:

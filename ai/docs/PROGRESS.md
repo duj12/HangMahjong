@@ -872,7 +872,7 @@ GET_bucket / GET_conc / GET_net   令牌桶等待 / 并发槽排队 / 实际网�
 
 ### 关键文件清单
 
-`strategy/claim.py`(副露/杠) · `strategy/ev.py`(判胡追番) · `strategy/smart.py`(弃牌三档+策略族) ·
+`strategy/claim.py`(副露/杠) · `strategy/ev.py`(判胡追番) · `strategy/smart.py`(弃牌三档+策略族) · `strategy/smart7.py`(别人 bot 的移植臂) ·
 `sim/game.py`(离线整局引擎) · `eval/bench.py`(A/B) · `net/game_loop.py`(真服事件/窗口/限频韧性) ·
 `net/http.py`(令牌桶/并发闸) · `main_free.py`(自由对战) · `tools/probe_live.py`+`probe_ratelimit.py`(限频探测) ·
 `engine/state.py`(手牌/副露记账单一实现) · `engine/scoring.py`(番型得点)
@@ -883,6 +883,7 @@ GET_bucket / GET_conc / GET_net   令牌桶等待 / 并发槽排队 / 实际网�
 
 | 日期          | commit                   | 内容与关键结论                                                                                                                                                                                                                                                                                                                                                                     |
 | ------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-10-01    | *(本轮)*               | **smart7 移植臂（别人的杭麻 bot 照搬进本仓）**：`strategy/smart7.py` = `mahjong-refs/Hangzhou-Mahjong` 的规则口径（`hzmj/hu.py`：缺口数/判胡/七对/爆头/进张）+ 策略（`hzmj/bots.py::RuleBot`：向听+加权进张弃牌、爆头切换、财飘、副露收益、杠），**只换状态来源**（他的 `game` → 内部 `_G` 由我们的 ctx 填）。移植保真**逐位对拍**：规则 28,849 手 / 策略 18,921 次决策 **0 分歧**（`tools/verify_smart7_port.py`）。**100 桌×16 局 2v2（2×smart7 + 2×smart3）**：相邻座位 **+5.05/场（CI −8.93~+19.03，打平）**、对角座位 **+20.32/场（CI +7.29~+33.35，他领先）**；两臂合计 200 桌 **+12.69/场（CI +3.07~+22.30）** → **他与 smart3 同档**（爆头率 27~31% vs 26~27%、均番 1.42~1.51 vs 1.38~1.40，即"拿速度换番型"）。**方法论收获：2v2 对拍对座位几何敏感，`--seats A A B B` 只覆盖 4 种相邻配对，必须再跑 `--seats A B A B`（2 种对角）**。单测 548 绿 |
 | 2026-09-22    | *(本轮)*               | **三测赛前准备**：令牌 `d3ad2a42…` 绑 `t_069a55e84b26`（开赛 09-23 20:00 / M10 / **Rounds16** / OnlineConfirm）；策略定 smart3；入场走 **crontab**（并撤掉先前手起的 `run_comp_at.sh` —— 两套并存会在同点起两个 bot 抢同一令牌）。单测 455 绿 |
 | 2026-09-12    | *(本轮)*               | **M10 碰窗专项**：① 亚秒探针（`poll_gap`/`apply`/`[claim-probe]` 分位数）；② **流水线重武装**——用本批水位**先挂下一次长轮询、再处理本批事件**，消除"处理+ jitter" 期间的盲窗；③ 429/断网退避 `sleep 1.5s` → `0.2s`（不再把这桌多瞎 1.5s）。背景：碰成率 **71.9%** vs 吃 **91.9%**（10 房一致）——吃有权威信号、碰没有，只能抢 1s 窗 |
 | 2026-09-12    | `fe6616d`              | **局间改挂长轮询**：修 SSE 引入的「新局第一手必晚 → 开局代打摸切」（notify 推帧不含"发牌"，只能等满 5s 兜底）。**实测验证：开局代打 7→0、碰成率 81%→90%**                                                                                                                                                                                                           |
@@ -966,7 +967,7 @@ GET_bucket / GET_conc / GET_net   令牌桶等待 / 并发槽排队 / 实际网�
 ## 跑法速查（在 `ai/` 下，conda env `hzbot`）
 
 ```bash
-# 单测（267）
+# 单测（548）
 python -m unittest discover -s tests
 
 # 单局 A/B（n = 局数）
@@ -974,6 +975,12 @@ python -m hzbot.eval.bench --n 1000 --rounds 1 --seats smart3 smart2 smart2 smar
 
 # 连庄整场 A/B（--rounds 默认 8 → 此时 --n 是【场数】，每场 8 局）
 python -m hzbot.eval.bench --n 200 --seats smart2 smart3 smart2 smart3 --dealer-rule winner
+
+# smart7（别人 bot 的移植臂）对拍：2v2 的**两个座位序都要跑**
+#   —— 座位几何影响很大（相邻打平、对角领先 20 分/场），只跑一个会看错结论
+python -m hzbot.eval.bench --n 100 --rounds 16 --seats smart7 smart7 smart3 smart3 --dealer-rule winner --jobs 8
+python -m hzbot.eval.bench --n 100 --rounds 16 --seats smart7 smart3 smart7 smart3 --dealer-rule winner --jobs 8
+python tools/verify_smart7_port.py    # 移植保真核对（需参考仓在场；smart7 本身不依赖它）
 
 # 消融开关（进程级 env，见 STRATEGY §4B/§4D/§3）
 HZ_CLAIM_LIMITS=1 python -m hzbot.eval.bench ...   # 回旧副露门控
@@ -1000,6 +1007,9 @@ curl -sk https://10.240.169.190:18080/portal/api/guide
 - `majiang/` = white0dew/majiang（TS，癞子向听/进张思路）
 - `majiang_algorithm/` = esrrhs（判胡/听牌）
 - `Hangzhou-Mahjong-AI/` = CommitHu（RL 工程范式；其 fan 模型无 爆头/杠上花/财飘，口径与平台不同）
+- `Hangzhou-Mahjong/` = 别人的杭麻平台 bot（**已照搬进本仓为 smart7**，见 2026-10-01 里程碑；
+  其 `hzmj` 只作移植对拍用，smart7 本身**不依赖**该路径）。注意：该仓**无 LICENSE**（默认保留所有权利），
+  自己内部对拍/改进没问题，若要公开本仓需单独处理出处与授权。
 - `mortal_models/` `Akagi/` `MahjongCopilot/` `mjai-manue/` `mjx/` `q_algorithm/` 等（立直 AI / mjai 生态）
 
 ## 未决 / 悬置
