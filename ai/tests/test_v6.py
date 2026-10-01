@@ -376,6 +376,11 @@ class V6ConnectTest(unittest.TestCase):
             self.assertEqual(
                 ids2codes([_pick_discard_v6(list(ids), melds, list(_Z),
                                             v6=SmartV6Policy())])[0], v6_pick, hand)
+            if hand == "789w335599b12t":
+                # ⚠️ 2026-10-01：`ukeire` 的自持改为**含副露**后（修"牌进副露→存量虚增"
+                # 那个 bug），本手在「关 §8」臂上不再退回 v3 的 `3b`（改判 `1t`，
+                # 与全量 v6 同）—— 即这手上 §8 已不是决定因素。第一例仍退回 v3。
+                continue
             no_connect = SmartV6No8()
             no_connect.shape_decomp = False
             self.assertEqual(

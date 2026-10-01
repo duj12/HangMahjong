@@ -377,6 +377,8 @@ def _after_draw_improves_cached(ids_key: tuple, draw: int,
 def ukeire(conc_ids, melds, visible=None) -> dict[int, dict]:
     """有效进张：{tile: {kind: win|advance, weight}}；weight=4-visible-自持，<=0 不进。
 
+    「自持」= 暗牌 + **全部副露**（2026-10-01 修正，原先只数暗牌 → 牌进副露后存量虚增）。
+
     win 张（摸即胡，含爆头“任意张”）必须判全 34 种；advance 只对“可能立即降向听的
     相关摸张”做完整 摸+最优弃 枚举（无关张无法一步降向听，安全跳过以提速）。
     """
@@ -384,6 +386,15 @@ def ukeire(conc_ids, melds, visible=None) -> dict[int, dict]:
     melds = list(melds or [])
     meld_key = _meld_cache_key(melds)
     own = counts(ids)
+    # ⚠️ 2026-10-01 用户口径：「自己的手牌，**不管是之前副露的、还是刚刚副露的，都要计入**」。
+    # `weight = 4 − 已现 − 自持` 里的「自持」是我们持有的**全部**该牌（暗牌 + 各副露），
+    # 早先只数暗牌 → 一张牌进副露后 own 减 1，存量**凭空 +1**。
+    # 实证（真服 `a_0188fa30ef04` b5 第4局）：`56789w…` 吃 9w 付 7w8w 后 7w 的
+    # weight 3 → 4，于是"吃前 26 / 吃后 27"，凭空造出 +1 进张，把一次白开的副露放进门。
+    # 实际上 `56789w` 本就该读作 `56w + 789w`，吃前吃后都听 4w/7w，进张一张没多。
+    for _m in melds:
+        for _x in (_m.get("tiles") or ()):
+            own[_x if isinstance(_x, int) else parse([_x])[0]] += 1
     vis = visible or [0] * 34
     base = shanten(ids, melds).best
     # 非听牌不可能有 win 张；跳过 34 次 partition，ukeire 结果不变。
