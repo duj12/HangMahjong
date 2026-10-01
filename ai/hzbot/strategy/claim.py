@@ -754,9 +754,23 @@ def value_gang(ctx: GangCtx) -> dict | None:
         # 与 v5 §2「刻子是豪七本钱」同源，但这里守的是**杠爆** —— 杠后补摸必胡（杠上花+爆头）。
         # v3 的原口径是「已听(s_keep==0) 就直接杠」，这条把它按墙深挡回去。
         if v6 is not None and getattr(v6, "hold_trip_enabled", False):
+            # 用户 2026-10-01：留杠的判据是**杠完是不是单骑听牌**（不是墙深）——
+            # 「主要是要等摸到白板的杠爆机会：**不是单骑听牌可以直接杠，是单骑听牌就要
+            # 等到摸白板的杠爆机会**」。
+            # 真服/Astra `5555w2346789b`+碰东：暗杠 5w 后 `2346789b` = `234b + 678b + 9b`
+            # → **单骑 9b** → 该捏着。
+            # ⚠️ 暗杠会**新增**一副，单骑判据要把新杠算进 melds，否则 `need` 差 1。
+            # ⚠️ 两条口径取**交集**（缺一不可）：
+            #   ① 早旬（活墙 ≥ `hold_trip_wall`）—— 2026-09-27「早旬暗刻留手」；
+            #   ② **杠完是单骑听牌** —— 2026-10-01「是单骑听牌就要等到摸白板的杠爆机会；
+            #      不是单骑听牌可以直接杠」。
+            # 非单骑 → 直接杠；晚旬的单骑也等不到，退回 v3 的「已听就杠」。
+            # ⚠️ 暗杠会**新增**一副，单骑判据要把新杠算进 melds，否则 `need` 差 1。
             live = ctx.wall_remaining - ctx.tail
             if live >= getattr(v6, "hold_trip_wall", 40):
-                return None                 # 牌墙还深 → 捏着等摸白杠爆（杠爆先杠已在上游处理）
+                _rest = _remove(conc_ids, tile, 4)
+                if _tanki_wait(_rest, melds + [{"kind": "gang", "tiles": [code] * 4}]) is not None:
+                    return None
         # 捏着 quad、弃一张非 quad 的最优 13-手（评估七对/爆头用）
         _, h_keep = _best_discard_avoid(conc_ids, melds, tile)
         if h_keep is not None:
@@ -781,13 +795,15 @@ def value_gang(ctx: GangCtx) -> dict | None:
     # gang_bu：等窗口（已听才补杠博杠上花）
     if ctx.catch_play or ctx.wall_remaining <= ctx.tail:
         return None
-    # §4 v6 补杠同样要「早旬留杠」——原先**只有暗杠**接了这条墙深门，补杠没有，
-    # 于是"已听就补"照旧，和 `bugs/gang.txt` 的原意（牌墙还深时捏着等摸白杠爆）不符。
-    # 真服 `a_0188fa30ef04` b5 第8局 `1w234789b8t`+碰中碰888t（活墙 **61**）：
-    # v6 补杠 8t 去博杠上花，Astra 捏着第 4 张、弃 1w。
+    # §4 v6 补杠的留杠判据是**听牌形状**，不是墙深（用户 2026-10-01）：
+    # 「这个杠主要是要等摸到白板的杠爆机会 —— **不是单骑听牌可以直接杠，
+    #   是单骑听牌就要等到摸白板的杠爆机会**」。
+    # 真服 `a_0188fa30ef04` b5 第8局 `1w234789b8t`+碰中碰888t：补杠 8t 会变成
+    # **单骑 1w** → 该捏着（Astra 弃 1w）；v6 原先「已听就补」照补了。
     if v6 is not None and getattr(v6, "hold_trip_enabled", False):
-        if ctx.wall_remaining - ctx.tail >= getattr(v6, "hold_trip_wall", 40):
-            return None
+        if (ctx.wall_remaining - ctx.tail) >= getattr(v6, "hold_trip_wall", 40):
+            if _tanki_wait(_remove(conc_ids, tile, 1), melds) is not None:
+                return None             # 早旬 + 单骑 → 捏着等摸白杠爆
     s_keep, _ = _best_after_discard(conc_ids, melds)
     if s_keep != 0:
         return None
