@@ -110,9 +110,9 @@ class SmartPolicy(Policy):
         melds = list(board.my_melds)
         pub = _pub_counts(board)
         hold = (protected_tiles(hand, melds, protect_all_quads=(
-                    getattr(self, "efficiency", "") == "v6"))
+                    self._discard_eff() == "v6"))
                 if getattr(self, "hold_quad", True) else set())
-        eff = getattr(self, "efficiency", "v2")
+        eff = self._discard_eff()
         fn = {"v2": _pick_discard_v2, "v3": _pick_discard_v3, "v4": _pick_discard_v4,
               "v5": _pick_discard_v5, "v6": _pick_discard_v6}[eff]
         t = fn(ids, melds, pub, hold, ctx=self._mortal_pick(board),
@@ -120,6 +120,16 @@ class SmartPolicy(Policy):
         if t is None:
             return {"action": "discard", "tile": hand[-1]}
         return {"action": "discard", "tile": ids2codes([t])[0]}
+
+    def _discard_eff(self) -> str:
+        """选哪套弃牌实现 —— 默认取类属性 `efficiency`。
+
+        `SmartV6Policy` 覆盖为：所有 v6 旋钮都退回 v3 口径时给 `"v3"`。
+        光把系数调回 v3 值不够 —— v6 还有几处**不受开关管**的差异
+        （`rank_key=_v6_shape_key` 的硬筛、`win_key=tenpai_key`、
+        `_v6_chase_discard`、`protect_all_quads`），必须整体换实现才真等价。
+        """
+        return getattr(self, "efficiency", "v2")
 
     def _discard_kwargs(self, board=None) -> dict:
         """给弃牌函数注入实例级配置（默认无）。smart5 覆盖为 ``{"v5": self, ...}``——
@@ -586,7 +596,10 @@ class SmartV6Policy(SmartV3Policy):
     name = "smart6"
     efficiency = "v6"
     # 通用块拆法：先完整面子、再搭子，最后才对子/浮张。
-    shape_decomp = True
+    # 2026-10-01 补开关：它原先是个裸类属性，没有任何旋钮能关 —— 于是「九条全关」也
+    # 回不到 v3（实测仍差 7.75% 的决策点）。它同时驱动 `_pick_discard_v6` 的 `rank_key`
+    # （`_v6_shape_key` 硬筛，优先于主键）、`_cut_loss_v6` 的拆法、`_v6_chase_discard`。
+    shape_decomp = os.environ.get("HZ_V6_SHAPE_DECOMP", "1") != "0"
     # §1 非听牌同级副露（朝爆头/单骑靠）
     open_same_enabled = os.environ.get("HZ_V6_OPEN_SAME") != "0"
     # §2 吃法跨吃法比较，取最优
@@ -617,10 +630,40 @@ class SmartV6Policy(SmartV3Policy):
     early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 44)
     early_chase_min_white = _env_int("HZ_V6_EARLY_CHASE_WHITE", 1)
     early_chase_min_draws = _env_int("HZ_V6_EARLY_CHASE_DRAWS", 5)
+
+    @property
+    def v3_equivalent(self) -> bool:
+        """所有 v6 旋钮都退回 v3 口径 → 本策略应**逐字节等价** `SmartV3Policy`。
+
+        2026-10-01：原先「九条全关」回不到 v3（实测 5874 个决策点仍差 7.75%），
+        因为 v6 还有几处不受开关管的差异。现在把判定收成一条，由各入口点整体回退：
+        - `_discard_eff()` → `"v3"`（弃牌走 `_pick_discard_v3`）
+        - `_discard_kwargs()` → `{}`（不注入 `v6=self`）
+        - `decide_gang()` → `value_gang(ctx)`（v6=None）
+        - `_v6_chase_discard()` 内部已有 `if not shape_decomp: return fallback`
+        - `decide_claim()` 原有的三开关锚点也包含在本条件里
+
+        判定用**值**而不是开关名：`HZ_V6_PAIR_W=150` 这类"把值调回 v3"也能被认到。
+        """
+        return (not self.open_same_enabled and not self.chi_best_enabled
+                and not self.peng_gate_enabled and not self.seven_enabled
+                and not self.hold_trip_enabled and not self.early_chase_enabled
+                and not self.shape_decomp
+                and self.pair_w == PAIR_W
+                and self.trip_loss == blocks.FACE_LOSS
+                and not self.connect_w
+                and not self.trip_extension_penalty
+                and not self.trip_wait_penalty
+                and not self.pair_wait_penalty
+                and not self.connect_wait_penalty)
+
+    def _discard_eff(self) -> str:
+        return "v3" if self.v3_equivalent else "v6"
+
     _k1_min_white = 1
 
     def _discard_kwargs(self, board=None):
-        return {"v6": self}
+        return {} if self.v3_equivalent else {"v6": self}
 
     def decide_claim(self, ctx):
         """副露窗口：§7 七对硬闸 → 明杠 → v6 统一吃碰评分。
@@ -666,6 +709,8 @@ class SmartV6Policy(SmartV3Policy):
         """自家杠：§4 早旬暗刻留手 / §7 七对捏（在 `value_gang` 内按 ctx.v6 生效）。"""
         from dataclasses import replace
 
+        if self.v3_equivalent:                  # v3 锚点：不注入 v6 配置
+            return value_gang(ctx)
         return value_gang(replace(ctx, v6=self))
 
     def _v6_chase_discard(self, ctx, fallback):
