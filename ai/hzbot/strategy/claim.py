@@ -577,7 +577,13 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
     if tier1 < tier0:
         return True
     if tier1 == tier0:
-        if n1 > n0 or eff1 > eff0:
+        # ⚠️ 2026-10-01：**进张只多 1 张不算改善** —— 副露要付门清 + 一次摸牌机会，
+        # 门槛与听牌态换听同源（`HZ_V6_RETUNE_LOSS` = 2）。
+        # 用户：「不进向听、也没改善进张枚数，就不该吃」。
+        # 真服 `a_0188fa30ef04` b5 第4局 `56789w335b3478t白` 打 9w：
+        # 吃 9w 付 7w8w 后向听仍 1、进张 25→26（+1）→ 旧门放行，实际等于白开一次副露
+        # （吃掉 9w 又把手里那张 9w 打回去）。
+        if n1 > n0 or eff1 >= eff0 + _retune_loss_budget():
             return True
         if eff1 < eff0:
             return False
