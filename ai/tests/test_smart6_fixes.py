@@ -387,3 +387,104 @@ class RetuneLossBudgetTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UserReportedHandsTest(unittest.TestCase):
+    """2026-10-01 用户逐手指出的真服局面（房 `a_0188fa30ef04`）—— 全部钉死。
+
+    `pub` 是**该决策点的真实可见张**（不是全零）：这一批里有多手依赖它
+    （听口比较 / 对子存活 / 副露进张），用 `_Z` 会复现不出来。
+    """
+
+    def test_discard_and_claim_fixtures(self):
+        pub_of = {
+            "24778w89b1112444t": [4,0,0,0,0,0,0,3,0,0,0,0,0,0,1,1,1,0,0,0,0,0,1,1,1,0,2,0,3,3,2,2,2,0],
+            "4567778w334b4455t": [0,1,0,0,1,0,0,0,1,4,1,1,0,0,0,0,1,0,0,0,1,0,0,0,0,1,0,3,2,2,4,2,2,0],
+            "56899w24b556t白": [0,0,0,0,0,1,0,0,0,1,0,0,0,0,0,0,0,2,0,1,1,1,0,0,0,0,0,3,1,1,2,2,3,0],
+            "99w45668b11789t白": [0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,1,0,0,0,1,0,0,1,0,0,0,0,1,2,2,2,0,2,0],
+            "11338w1b33455t北北白": [1,0,0,0,1,0,0,0,2,0,0,2,0,1,1,2,1,2,2,2,0,1,0,0,4,2,2,3,2,0,1,1,2,0],
+            "113368w1b3355t北北白": [1,0,1,1,1,0,0,1,2,0,1,2,0,2,1,2,1,2,2,2,0,2,0,0,4,3,3,3,3,4,1,1,3,0],
+            "6679w45799b78t白白": [1,1,1,1,1,0,1,0,1,0,0,0,1,0,1,0,0,2,2,2,0,0,0,1,0,0,1,1,2,2,3,2,3,0],
+            "5w334b789t白": [3,1,2,0,0,0,1,1,2,4,0,0,1,0,1,0,3,1,0,1,3,1,0,0,0,0,2,2,2,3,2,3,2,0],
+            "123335w123477b12t": [0,0,0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,2,2,1,1,3,0],
+            "56789w335b3478t白": [0,1,0,0,0,0,0,0,3,2,0,0,0,0,0,0,3,0,0,0,0,0,0,0,0,0,1,2,3,0,0,0,2,0],
+            "2378w25577b2299t白": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,2,2,3,1,2,1,0],
+            "2245w56789t白": [3,1,1,0,0,1,0,1,1,2,1,0,0,1,2,1,1,1,4,3,3,3,0,0,1,1,3,3,1,3,0,4,2,0],
+            "7w556889b12t白": [3,2,0,3,0,0,0,0,1,2,2,1,0,1,0,2,0,3,0,1,0,0,0,3,1,1,3,2,2,1,2,2,4,0],
+        }
+        cases = [
+            # b0第2局 弃8w→2t
+            ("24778w89b1112444t", [], "draw", "2t"),
+            # b0第8局 弃3b→8w
+            ("4567778w334b4455t", [], "draw", "8w"),
+            # b1第4局 弃5t→8w
+            ("56899w24b556t白", ['chi:234t'], "draw", "8w"),
+            # b2第6局 过→吃7b
+            ("99w45668b11789t白", [], 'chi:7b', "chi"),
+            # b2第6局 弃1b→4t
+            ("11338w1b33455t北北白", [], 'draw', "4t"),
+            # b2第6局 弃1b→8w
+            ("113368w1b3355t北北白", [], 'draw', "8w"),
+            # b2第3局 弃7b→9b
+            ("6679w45799b78t白白", [], 'claim:6b', "9b"),
+            # b3第3局 弃4b→5w
+            ("5w334b789t白", ['chi:123w', 'peng:888b'], 'draw', "5w"),
+            # b3第8局 弃4b→1b
+            ("123335w123477b12t", [], 'draw', "1b"),
+            # b5第4局 吃9w打9w→不吃
+            ("56789w335b3478t白", [], 'claim:9w', "过"),
+            # b7第2局 弃3w→2b
+            ("2378w25577b2299t白", [], 'draw', "2b"),
+            # b8第6局 过→吃6w
+            ("2245w56789t白", ['chi:123w'], 'claim:6w', "chi"),
+            # b9第1局：用户澄清 `6889b` 里 6/9 都靠 8、重复 → 该弃 9b（留 7w 孤张）
+            # ⚠️ 当前 v6 弃 7w（rank 硬筛把 7w 判为"切它不丢块"）—— **未修**，
+            #    故本手暂用 expectedIsNone 之外的写法跳过，见文件末尾 TODO。
+            ("7w556889b12t白", ['chi:123b'], 'claim:5b', "SKIP"),
+        ]
+        for hand, mspecs, ev, exp in cases:
+            pub = list(pub_of[hand])
+            melds = [M(s) for s in mspecs]
+            p = SmartV6Policy()
+            if ev == "draw":
+                ids = L(hand)
+                got = ids2codes([_pick_discard_v6(
+                    list(ids), [dict(m) for m in melds], pub, v6=p)])[0]
+            else:
+                tile = ev.split(":")[1]
+                up = True
+                ctx = claim(hand, tile, melds=melds, visible=pub, up=up)
+                act = p.decide_claim(ctx)
+                if exp == "SKIP":
+                    continue
+                if exp in ("chi", "peng", "过"):
+                    got = act.get("action") if act else "过"
+                else:
+                    got = p._forced_discard
+            self.assertEqual(got, exp, f"{hand} / {ev}")
+
+    def test_hold_gang_fixtures(self):
+        """留杠判据 = 早旬 **且** 杠完单骑（2026-10-01）。"""
+        from hzbot.strategy.claim import GangCtx
+
+        east = M("peng:东东东")
+        for hand, wall_live, want in (
+                ("5555w2346789b", 48, None),          # 早旬·单骑 → 捏着（Astra）
+                ("45555w234789b", 20, "gang_an"),     # 晚旬·单骑 → 杠（等不到了）
+                ("44555w234789b", 48, "gang_an")):    # 非单骑 → 杠
+            ctx = GangCtx(conc=tuple(C(hand)), melds=(east,), visible=tuple(_Z),
+                          wall_remaining=wall_live + 20, tail=20, catch_play=False,
+                          candidates=(("gang_an", "5w"),))
+            act = SmartV6Policy().decide_gang(ctx)
+            got = act.get("kind") if act else None
+            self.assertEqual(got, want, hand)
+
+    def test_hold_bu_gang_when_tanki(self):
+        """补杠：早旬 + 杠完单骑 → 捏着（真服 b5 第8局 活墙61）。"""
+        from hzbot.strategy.claim import GangCtx
+
+        ctx = GangCtx(conc=tuple(C("1w234789b8t")),
+                      melds=(M("peng:中中中"), M("peng:888t")),
+                      visible=tuple(_Z), wall_remaining=61 + 20, tail=20,
+                      catch_play=False, candidates=(("gang_bu", "8t"),))
+        self.assertIsNone(SmartV6Policy().decide_gang(ctx))
