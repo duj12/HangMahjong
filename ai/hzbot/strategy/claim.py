@@ -781,6 +781,13 @@ def value_gang(ctx: GangCtx) -> dict | None:
     # gang_bu：等窗口（已听才补杠博杠上花）
     if ctx.catch_play or ctx.wall_remaining <= ctx.tail:
         return None
+    # §4 v6 补杠同样要「早旬留杠」——原先**只有暗杠**接了这条墙深门，补杠没有，
+    # 于是"已听就补"照旧，和 `bugs/gang.txt` 的原意（牌墙还深时捏着等摸白杠爆）不符。
+    # 真服 `a_0188fa30ef04` b5 第8局 `1w234789b8t`+碰中碰888t（活墙 **61**）：
+    # v6 补杠 8t 去博杠上花，Astra 捏着第 4 张、弃 1w。
+    if v6 is not None and getattr(v6, "hold_trip_enabled", False):
+        if ctx.wall_remaining - ctx.tail >= getattr(v6, "hold_trip_wall", 40):
+            return None
     s_keep, _ = _best_after_discard(conc_ids, melds)
     if s_keep != 0:
         return None
