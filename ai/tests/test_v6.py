@@ -254,6 +254,7 @@ class V6TripLossTest(unittest.TestCase):
         # 它同样会把 9b 挡下 —— 本用例要隔离的是 §5，故两边都关上。
         p5 = SmartV6No5()
         p5.break_face_w = False
+        p5.tenpai_baotou = False      # 本用例隔离 §5：关掉「爆头潜力」项（2026-10-01 新增）
         self.assertEqual(
             ids2codes([_pick_discard_v6(list(ids), self._MELDS, list(_Z),
                                         v6=p5)])[0], "9b")
@@ -272,6 +273,7 @@ class V6TripLossTest(unittest.TestCase):
             p.connect_wait_penalty = 0
             p.connect_w = 0.0
             p.break_face_w = False        # 隔离 §5：关掉「不拆干净面子」（见上个用例）
+            p.tenpai_baotou = False       # 隔离 §5：关掉「爆头潜力」项
             self.assertEqual(
                 ids2codes([_pick_discard_v6(list(ids), self._MELDS, list(_Z), v6=p)])[0],
                 want, f"penalty={penalty}")

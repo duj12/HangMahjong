@@ -644,6 +644,10 @@ class SmartV6Policy(SmartV3Policy):
     # rank 硬筛的两项修正（见 `_pick_discard_v6` 里那段注释）：
     #   ① 面子优先（铁律）；② `lost_non_float` 只在候选含孤张时参与（§8 本意）。
     rank_faces_only = os.environ.get("HZ_V6_RANK_FACES", "1") != "0"
+    # 听牌态弃牌把**爆头潜力**（tier / 爆头摸张）排在听口之前（用户 2026-10-01）。
+    # 真服 `a_0188fa30ef04` b3 第3局 `5w334b789t白`+吃123w碰888b：
+    # 弃 5w 听口 18/**爆头摸张 13**，弃 4b 听口 21/**爆头摸张 5** → 该弃 5w（Astra）。
+    tenpai_baotou = os.environ.get("HZ_V6_TENPAI_BAOTOU", "1") != "0"
     # §9 早旬弃胡追爆头（保守开：活墙>=44 / 白>=1 / 对手<=1副露 / 非七对）
     early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") != "0"
     early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 44)
@@ -1793,9 +1797,19 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
     pair_live_only = getattr(v6, "pair_live_only", False)
 
     def tenpai_key(t, after):
-        # 最优先：**不拆已完成面子**（用户 2026-10-01）。听牌态原先只看 wq/罚项，
-        # 会把 `789t` 这样的面子拆掉去保对子 —— `_v6_shape_key` 的同类判据在听牌态
-        # 走不到（`_pick_discard_v3` 在 `best==0` 时早退）。
+        # ⚠️ 2026-10-01：听牌态新增**爆头潜力**两项，排在听口之前。
+        # 用户：「同样听牌的情况下，副露后能爆头的几率，留下 334 的几率比留一张单张 5w
+        # 爆头的概率高很多 …… 要考虑爆头一向听的情况下，有机会到爆头听牌的枚数」。
+        # 真服 `a_0188fa30ef04` b3 第3局 `5w334b789t白`+吃123w碰888b：
+        #   弃 5w → 听口 18 张，**爆头摸张 13**
+        #   弃 4b → 听口 21 张，**爆头摸张 5**
+        # 只看听口会选 4b（v6 旧行为），看爆头潜力才选 5w（Astra）。
+        # 与 `_v6_candidate`（认领侧 `(-sh, -tier, n, eff, …)`）同一口径。
+        if v6.tenpai_baotou:
+            from hzbot.strategy.ev import baotou_tier as _bt_fn
+            _bt, _bn = _bt_fn(after, melds, pub)
+        else:
+            _bt, _bn = 0, 0
         face_pen = -int(_reduces_faces(t, after, shape_decomp)) if v6.break_face_w else 0
         wq = _wait_quality(after, melds, pub)
         # 听牌态沿用通用拆法的“对子 > 边坎/坎张”罚项；v6 的 XYY 重读
@@ -1819,11 +1833,12 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
                 p = b.tiles[0]
                 pair_stock = max(pair_stock, 4 - pub[p] - after.count(p))
         if not penalty and not pair_penalty and not connect_penalty and not v6.connect_w:
-            return (face_pen, wq, blocks.cut_priority(t), _struct_score(after, pub))
+            return (-_bt, _bn, face_pen, wq, blocks.cut_priority(t), _struct_score(after, pub))
         if connect_penalty or v6.connect_w:
-            return (face_pen, wq, pair_stock, overlap, _connection_score(after),
-                    blocks.cut_priority(t), _struct_score(after, pub))
-        return (face_pen, wq, pair_stock, blocks.cut_priority(t), _struct_score(after, pub))
+            return (-_bt, _bn, face_pen, wq, pair_stock, overlap,
+                    _connection_score(after), blocks.cut_priority(t), _struct_score(after, pub))
+        return (-_bt, _bn, face_pen, wq, pair_stock,
+                blocks.cut_priority(t), _struct_score(after, pub))
 
     def v6_tiebreak(t, after, m, p, sh):
         # 近似平手时，优先切剩余张更少的牌，保留墙里更多的相关牌。
