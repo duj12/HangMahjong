@@ -648,6 +648,9 @@ class SmartV6Policy(SmartV3Policy):
     # 真服 `a_0188fa30ef04` b3 第3局 `5w334b789t白`+吃123w碰888b：
     # 弃 5w 听口 18/**爆头摸张 13**，弃 4b 听口 21/**爆头摸张 5** → 该弃 5w（Astra）。
     tenpai_baotou = os.environ.get("HZ_V6_TENPAI_BAOTOU", "1") != "0"
+    # 听牌态「转单骑」两路（弃牌侧的破刻子/破对/破关联罚 + 副露侧的爆头升级）
+    # **只在手里有白时**才做（用户 2026-10-01）；无白时按听口数量切。
+    tanki_needs_white = os.environ.get("HZ_V6_TANKI_NEEDS_WHITE", "1") != "0"
     # §9 早旬弃胡追爆头（保守开：活墙>=44 / 白>=1 / 对手<=1副露 / 非七对）
     early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") != "0"
     early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 44)
@@ -1816,6 +1819,13 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
     pair_penalty = getattr(v6, "pair_wait_penalty", 0)
     connect_penalty = getattr(v6, "connect_wait_penalty", 0)
     pair_live_only = getattr(v6, "pair_live_only", False)
+    # ⚠️ 2026-10-01 用户口径：这三个罚项会「保刻子/对子/关联张」→ 逼着拆两面去听**单骑**。
+    # 单骑只有**摸到白**才能接着爆头；手里没白时，这一路是**纯损进张**。
+    # 故手里**没有白**时三项一律不生效 —— 直接按听口数量切。
+    # `HZ_V6_TANKI_NEEDS_WHITE=0` 回旧口径（无白也照保刻子/对子）。
+    _needs_white = getattr(v6, "tanki_needs_white", False)
+    if _needs_white and counts(ids)[BAI] == 0:
+        penalty = pair_penalty = connect_penalty = 0
 
     def tenpai_key(t, after):
         # ⚠️ 2026-10-01：听牌态新增**爆头潜力**两项，排在听口之前。

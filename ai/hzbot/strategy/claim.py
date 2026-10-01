@@ -267,6 +267,8 @@ def _tenpai_retune_enabled() -> bool:
     # 默认开（2026-10-01）。门槛 = 听口至少多 `HZ_V6_RETUNE_LOSS`(=2) 张：
     #   +5 / +7 张的换听放行（真服实证）；+1 张的小幅同级仍拦。
     # `HZ_V6_TENPAI_RETUNE=0` 回旧口径（听牌态只认爆头 tier 改善）。
+
+    # `HZ_V6_TANKI_NEEDS_WHITE`（默认开）：无白时不做「副露转单骑」，按听口切。
     return os.environ.get("HZ_V6_TENPAI_RETUNE", "1") != "0"
 
 
@@ -563,8 +565,11 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
         # `456t/567t + 55t`，不能用「单骑那一张」当听口 —— 那是错的，踩过）。
         loss = (_wait_value(ids, melds, visible)
                 - _wait_value(after, melds2, visible))
-        if tier1 < tier0:
-            # 用户 2026-10-01：「**追爆头，别人打出自己的胡牌，一定要副露**」。
+        if tier1 < tier0 and (not getattr(ctx.v6, "tanki_needs_white", False)
+                              or counts(_ids(ctx.conc))[BAI] > 0):
+            # ⚠️ 2026-10-01：**无白时不走"副露后转单骑"这一路**（单骑只有摸到白才能爆头，
+            # 没白就是纯损进张）→ 落到下面的听口检查。
+            # 有白时才按「追爆头，别人打出自己的胡牌，一定要副露」。
             # 爆头 tier 降 **且摸张变多** = 实打实的爆头升级 → 不为听口损失设限。
             # 真服 `a_0188fa30ef04` b8 第6局：`2245w56789t白`+吃123w（已听 3w/6w/4t/7t/白，
             # 存量 17、爆头 tier2/摸张0），上家打 **6w（正是听张）** → 吃 6w 付 4w5w、
