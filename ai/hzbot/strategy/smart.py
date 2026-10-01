@@ -1810,6 +1810,10 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
             _bt, _bn = _bt_fn(after, melds, pub)
         else:
             _bt, _bn = 0, 0
+        # ⚠️ 2026-10-01 用户澄清：「不切面子是**在听牌之前**，不是真正的铁律 …… 我的意思
+        # 是在**有效进张差不多**的情况，不要拆面子」。故听牌态它只作 `wq`（听口）之后的
+        # 破平项 —— 听口明显更好时可以拆面子（真服 `11338w1b33455t北北白` 真人弃 4t
+        # 拆 `3t4t5t` 换 +1 听口）。未听牌态仍由 `_v6_shape_key` 的 `lost_faces` 优先。
         face_pen = -int(_reduces_faces(t, after, shape_decomp)) if v6.break_face_w else 0
         wq = _wait_quality(after, melds, pub)
         # 听牌态沿用通用拆法的“对子 > 边坎/坎张”罚项；v6 的 XYY 重读
@@ -1833,11 +1837,11 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
                 p = b.tiles[0]
                 pair_stock = max(pair_stock, 4 - pub[p] - after.count(p))
         if not penalty and not pair_penalty and not connect_penalty and not v6.connect_w:
-            return (-_bt, _bn, face_pen, wq, blocks.cut_priority(t), _struct_score(after, pub))
+            return (-_bt, _bn, wq, face_pen, blocks.cut_priority(t), _struct_score(after, pub))
         if connect_penalty or v6.connect_w:
-            return (-_bt, _bn, face_pen, wq, pair_stock, overlap,
+            return (-_bt, _bn, wq, face_pen, pair_stock, overlap,
                     _connection_score(after), blocks.cut_priority(t), _struct_score(after, pub))
-        return (-_bt, _bn, face_pen, wq, pair_stock,
+        return (-_bt, _bn, wq, face_pen, pair_stock,
                 blocks.cut_priority(t), _struct_score(after, pub))
 
     def v6_tiebreak(t, after, m, p, sh):
