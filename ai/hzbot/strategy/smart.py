@@ -1223,7 +1223,20 @@ def _cut_loss_v6(t, after, melds, pub, trip_loss=None, v6_decomp=False):
     for b in decomposition:
         if t not in b.tiles:
             continue
-        if b.kind == blocks.FACE and len(set(b.tiles)) == 1:
+        if b.kind == blocks.FACE and not _reduces_faces(t, after, v6_decomp):
+            # 面子切完还在（如 `123477b` 切 1b → `234b`）→ 不收面子价，
+            # 按「拆一搭」计价（见下 else 分支的口径）。
+            own = counts(hand)
+            vis = list(pub) if pub else [0] * blocks.N_KINDS
+            cost = 0.0
+            rest = list(hand)
+            rest.remove(t)
+            for w in blocks._waits_of(b):
+                if (0 <= w < blocks.N_KINDS
+                        and suit_of(w) == suit_of(b.tiles[0])):
+                    cost += max(0, 4 - vis[w] - own[w])
+            cost *= blocks.FLOAT_LOSS_SCALE
+        elif b.kind == blocks.FACE and len(set(b.tiles)) == 1:
             cost = float(blocks.FACE_LOSS if trip_loss is None else trip_loss)
         elif b.kind == blocks.FACE:
             cost = float(blocks.FACE_LOSS)
@@ -1349,6 +1362,12 @@ def _is_isolated(t, ids) -> bool:
     return True
 
 
+def _faces_after(ids, v6_decomp=False) -> int:
+    """`ids`（13-3M 张）里**完整面子（顺子/刻子）的块数** —— 「拆面子」的单一真源。"""
+    dec = (blocks.decompose_v6(ids) if v6_decomp else blocks.decompose(ids))
+    return sum(1 for b in dec if b.kind == blocks.FACE)
+
+
 def _reduces_faces(t, after, v6_decomp=False) -> bool:
     """切 `t` 是否**让完整面子的块数减少**（用户 2026-10-01 铁律）。
 
@@ -1367,11 +1386,7 @@ def _reduces_faces(t, after, v6_decomp=False) -> bool:
     | `999b` 切 9b | 1 | 0 | ❌ §5 要保刻子 |
     | `99w456b1t1t789t白` 切 9t | 2（456b+789t） | 1 | ❌ |
     """
-    def n_face(ids):
-        dec = (blocks.decompose_v6(ids) if v6_decomp
-               else blocks.decompose(ids))
-        return sum(1 for b in dec if b.kind == blocks.FACE)
-    return n_face(after) < n_face(list(after) + [t])
+    return _faces_after(after, v6_decomp) < _faces_after(list(after) + [t], v6_decomp)
 
 
 def _is_float_tile(t, after, v6_decomp=False) -> bool:
@@ -1747,8 +1762,14 @@ def _v6_shape_key(t, before, after, v6_decomp=True, ext_needs_blocks=False,
             for i in range(34):
                 left[i] -= need[i]
             continue
+        # ⚠️ 2026-10-01：`123477b` 切 1b 后 `234b` **仍是面子** —— 这种"面子换了个
+        # 位置"不该算丢块/拆面子（用户：「拆掉 9，还有一个 678」就不算拆）。
+        # 判据统一到 `_reduces_faces`（切后完整面子块数是否真的减少）。
+        if b.kind == blocks.FACE and not _reduces_faces(t, after, v6_decomp):
+            continue
         lost_non_float += 1
-        lost_faces += b.kind == blocks.FACE
+        if b.kind == blocks.FACE:
+            lost_faces += 1
     # 6667 的 7 不是普通浮张，而是刻子的延伸张；切它会丢掉杠爆/单骑的改良。
     # 同上：手牌**不缺块**时延伸张保护不生效（否则它会硬筛掉真搭子的候选）。
     lost_extensions = int(_extends_trip(t, after)
