@@ -639,6 +639,8 @@ class SmartV6Policy(SmartV3Policy):
     ext_needs_blocks = os.environ.get("HZ_V6_EXT_NEEDS_BLOCKS", "1") != "0"
     # 听牌态弃牌：**不拆已完成面子**优先于保对子（用户 2026-10-01「切雀头不切面子」）。
     break_face_w = os.environ.get("HZ_V6_BREAK_FACE", "1") != "0"
+    # §3 对子权/拆对罚只在**对子还有剩张**时才生效（用户 2026-10-01）。死对子不护。
+    pair_live_only = os.environ.get("HZ_V6_PAIR_LIVE", "1") != "0"
     # §9 早旬弃胡追爆头（保守开：活墙>=44 / 白>=1 / 对手<=1副露 / 非七对）
     early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") != "0"
     early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 44)
@@ -1297,6 +1299,29 @@ def _short_of_blocks(hand_ids, melds, v6_decomp=True) -> bool:
     return n < 5 - len(melds or [])
 
 
+def _live_pairs(ids, pub) -> int:
+    """手里**还有牌可摸/可碰**的对子数（`4 − 已现 − 自持 > 0`）。
+
+    用户 2026-10-01：「现在保对子有 bug，无脑保对子。这个 9b 都没有了，还在硬保」——
+    真服 `a_0188fa30ef04` b2 第3局：吃 6b 后弃 7b（保死对子 `99b`）而不弃 9b，
+    可 9b 已现 2 张 + 自持 2 张 = **剩 0 张**；弃 9b 的听口反而更好（16 vs 14）。
+    死对子既不能碰、也不能摸成刻，§3 的对子权/拆对罚都不该护它。
+    """
+    c = counts(ids)
+    n = 0
+    for i in range(34):
+        if i == BAI or c[i] != 2:
+            continue
+        if 4 - pub[i] - c[i] > 0:
+            n += 1
+    return n
+
+
+def _pair_has_stock(p, ids, pub) -> bool:
+    """对子 `p` 是否还有剩张（自持 2 张时：`4 − 已现 − 2 > 0`）。"""
+    return 4 - pub[p] - counts(ids)[p] > 0
+
+
 def _reduces_faces(t, after, v6_decomp=False) -> bool:
     """切 `t` 是否**让完整面子的块数减少**（用户 2026-10-01 铁律）。
 
@@ -1336,7 +1361,8 @@ def _is_float_tile(t, after, v6_decomp=False) -> bool:
 def _primary_score_v6(t, after, melds, pub, shape_on=None, *,
                       pair_w=None, trip_loss=None, connect_w=0.0,
                       trip_extension_penalty=0.0, v6_decomp=False,
-                      ext_needs_blocks=False, melds_for_blocks=None):
+                      ext_needs_blocks=False, melds_for_blocks=None,
+                      pair_live_only=False):
     """v6 主键：v3 的三项 + 对子权重（§3）、刻子加价（§5）、自持关联张进主键（§8）。
 
     用户三条口径（`bugs/`）：
@@ -1354,7 +1380,10 @@ def _primary_score_v6(t, after, melds, pub, shape_on=None, *,
     score = _eff_total(after, melds, pub)
     if on:
         hand = after + [t]
-        score += (PAIR_W if pair_w is None else pair_w) * blocks.pair_count(after)
+        if pair_live_only:
+            score += (PAIR_W if pair_w is None else pair_w) * _live_pairs(after, pub)
+        else:
+            score += (PAIR_W if pair_w is None else pair_w) * blocks.pair_count(after)
         score -= BLOCK_LOSS_W * _cut_loss_v6(
             t, after, melds, pub, trip_loss, v6_decomp)
         if connect_w:
@@ -1729,10 +1758,12 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
         connect_w=v6.connect_w,
         trip_extension_penalty=v6.trip_extension_penalty,
         ext_needs_blocks=getattr(v6, "ext_needs_blocks", False),
+        pair_live_only=getattr(v6, "pair_live_only", False),
         v6_decomp=shape_decomp))
     penalty = getattr(v6, "trip_wait_penalty", 0)
     pair_penalty = getattr(v6, "pair_wait_penalty", 0)
     connect_penalty = getattr(v6, "connect_wait_penalty", 0)
+    pair_live_only = getattr(v6, "pair_live_only", False)
 
     def tenpai_key(t, after):
         # 最优先：**不拆已完成面子**（用户 2026-10-01）。听牌态原先只看 wq/罚项，
@@ -1744,14 +1775,16 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
         # 只用于非听态结构候选，否则切 8b 会被误当成切浮张。
         if penalty and _breaks_trip(t, after, False):
             wq -= penalty                    # §5 听牌态：不为多几张胡牌拆刻子
-        if pair_penalty and _breaks_pair(t, after, False):
-            wq -= pair_penalty               # §3 听牌态：对子可碰三家，先保对子
+        if (pair_penalty and _breaks_pair(t, after, False)
+                and (not pair_live_only or _pair_has_stock(t, after + [t], pub))):
+            wq -= pair_penalty               # §3 听牌态：对子可碰三家，先保对子（死对子不护）
         if connect_penalty and _breaks_connection(t, after, False):
             wq -= connect_penalty           # §8 听牌态：保留有关联的靠张
         overlap = (_overlap_bonus(t, after, shape_decomp)
                    if v6.connect_w else 0)
         pair_stock = 0
-        if pair_penalty and _breaks_pair(t, after, False):
+        if (pair_penalty and _breaks_pair(t, after, False)
+                and (not pair_live_only or _pair_has_stock(t, after + [t], pub))):
             decomposition = blocks.decompose(after)
             for b in decomposition:
                 if b.kind != blocks.PAIR:
