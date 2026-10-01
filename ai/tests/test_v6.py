@@ -307,7 +307,7 @@ class V6PairWeightTest(unittest.TestCase):
 
 
 class V6SevenEfficiencyTest(unittest.TestCase):
-    """§7：七对只在普通牌效同级时接管；七对更慢则服从普通 v6。"""
+    """§7：七对只在普通牌效同级时接管；**打平时还要按「由内向外」破平**（2026-10-01）。"""
 
     def test_normal_route_wins_when_more_efficient(self):
         from hzbot.strategy.seven import pick_discard_seven_v5, seven_lock
@@ -327,9 +327,13 @@ class V6SevenEfficiencyTest(unittest.TestCase):
         seven_t = pick_discard_seven_v5(ids, list(_Z))
         self.assertTrue(seven_lock(ids))
         self.assertEqual(ids2codes([seven_t])[0], "3b")
+        # ⚠️ 2026-10-01 口径变更：`(向听, 进张)` 打平时**不再无条件让七对接管** ——
+        # 用户「保七对的时候也要看牌效 …… 进张平的情况，再按照**由内向外**的顺序」。
+        # 「由内向外 / 筋牌留靠里」由 `blocks.cut_priority` 表达（字牌 > 1/9 > 2/8 > …）。
+        # 本手向听1/进张15 的一组是 `1w 9w 2b 3b 西`，`西` 是最外侧 → 改弃 `西`。
         self.assertEqual(
             ids2codes([_pick_discard_v6(ids, [], list(_Z),
-                                        v6=SmartV6Policy())])[0], "3b")
+                                        v6=SmartV6Policy())])[0], "西")
 
 
 class V6ConnectTest(unittest.TestCase):

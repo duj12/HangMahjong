@@ -1886,7 +1886,20 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
                 after.remove(t)
                 return (shanten(after, melds).best, _eff_total(after, melds, pub))
 
-            if efficiency_key(seven_t) == efficiency_key(normal_t):
+            # ⚠️ 2026-10-01 试过「打平时改由『孤张 vs 关联张』破平」（用户对
+            # `1133w79b23358t北北白` 的口径：5t 有 3t 靠张，该留 5t 切纯孤张 8t）——
+            # 能修好那手，但**与 §8 记录的原话冲突**（`V6ConnectTest`：
+            # 「孤张和关联张二择时，**拆掉有关联的牌、留下纯孤张**，因为孤张周边靠张
+            # 在墙里枚数更多」），并挂 `test_v5_order_breaks_efficiency_tie`。
+            # **待用户定以哪条为准**，暂不改。
+            # ⚠️ 2026-10-01：`(向听, 进张)` 打平时**不能无条件让七对路线接管** ——
+            # 用户：「保七对的时候，也要看牌效，因为有时候七对子也是会有回面子手
+            # （不能完全做七对）的情况的」+「进张平的情况，再按照**由内向外**的顺序」。
+            # 「由内向外 / 筋牌留靠里」本来就由 `blocks.cut_priority` 表达
+            # （docstring：一组筋「留靠中间的、切外侧」；5t=0 < 8t=3）。七对只在
+            # **弃张不比普通路线更靠里**时才接管。
+            if (efficiency_key(seven_t) == efficiency_key(normal_t)
+                    and blocks.cut_priority(seven_t) >= blocks.cut_priority(normal_t)):
                 return seven_t
     return normal_t
 
