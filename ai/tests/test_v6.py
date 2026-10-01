@@ -466,7 +466,13 @@ class V6ClaimTest(unittest.TestCase):
         # 关掉 §7 也一样；同级小增益仍不副露。
         off7 = SmartV6Policy()
         off7.seven_enabled = False
-        self.assertIsNone(off7.decide_claim(ctx))
+        # ⚠️ 2026-10-01 口径变更：听牌态副露新增「换听」门（听口至少多
+        # `HZ_V6_RETUNE_LOSS`=2 张即可，见 `claim._tenpai_retune_enabled`）。
+        # 本手实测：过 = 听 9 种/存量 27；吃后 = 听 10 种/**存量 34（+7）** ——
+        # 远超门槛，属该吃。开着 §7 时仍过（上一行，与 Astra 一致）；此处钉的是
+        # 关 §7 后的行为：吃，且取 §2 比较出的吃法。
+        act7 = off7.decide_claim(ctx)
+        self.assertEqual(act7, {"action": "chi", "tile": "4w", "consumes": ["3w", "5w"]})
 
 
 class V6GangTest(unittest.TestCase):

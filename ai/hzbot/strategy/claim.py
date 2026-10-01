@@ -264,12 +264,10 @@ def _tenpai_retune_enabled() -> bool:
 
     `HZ_V6_TENPAI_RETUNE=0` 回旧口径。
     """
-    # ⚠️ 默认**关**（2026-10-01）：它会让 `decide_claim` 多接受一批"换听"型副露，
-    # 与两个旧测试的期望冲突（`test_small_same_shanten_chi_is_blocked_when_tenpai`、
-    # `test_chi_best_compares_consumes` —— 两者都断言"听牌态同级吃 = 过"）。
-    # 真服实证支持打开（`a_0188fa30ef04` b2 第2局：吃 7b 把 4 面听换成 5 面听、
-    # 存量 10→15）；等那两个期望定了再默认开。
-    return os.environ.get("HZ_V6_TENPAI_RETUNE", "0") != "0"
+    # 默认开（2026-10-01）。门槛 = 听口至少多 `HZ_V6_RETUNE_LOSS`(=2) 张：
+    #   +5 / +7 张的换听放行（真服实证）；+1 张的小幅同级仍拦。
+    # `HZ_V6_TENPAI_RETUNE=0` 回旧口径（听牌态只认爆头 tier 改善）。
+    return os.environ.get("HZ_V6_TENPAI_RETUNE", "1") != "0"
 
 
 def _retune_loss_budget() -> int:
@@ -568,7 +566,12 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
         if tier1 < tier0:
             return loss <= _retune_loss_budget()      # ① 拿一点听口换爆头 tier
         if _tenpai_retune_enabled():
-            return loss < 0                           # ② 听口**确有变宽**才换听
+            # ② 换听：听口要**多出至少 `RETUNE_LOSS_BUDGET` 张**才值得开手清。
+            # 门槛 2 的来由（三例真服/回归手）：
+            #   +7 张（`3355667w3378t白白` 打 4w）→ 吃；
+            #   +5 张（`a_0188fa30ef04` b2 4 面听→5 面听）→ 吃；
+            #   +1 张（`12333w5678b北北白白` 打 4w）→ **仍拦**（小幅同级不值得开）。
+            return loss <= -_retune_loss_budget()
         # 旧口径：已听牌时同级改听必须直接改善爆头 tier；仅多几张普通听口不值得副露。
         return False
     if tier1 < tier0:
