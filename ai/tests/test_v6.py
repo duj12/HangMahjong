@@ -250,9 +250,13 @@ class V6TripLossTest(unittest.TestCase):
             ids2codes([_pick_discard_v6(list(ids), self._MELDS, list(_Z),
                                         v6=SmartV6Policy())])[0], "7w")
         # 关掉 §5 必须退回 v3 的选择
+        # ⚠️ 2026-10-01：`smart6n5` 之外还有「不拆干净面子」那条（默认开），
+        # 它同样会把 9b 挡下 —— 本用例要隔离的是 §5，故两边都关上。
+        p5 = SmartV6No5()
+        p5.break_face_w = False
         self.assertEqual(
             ids2codes([_pick_discard_v6(list(ids), self._MELDS, list(_Z),
-                                        v6=SmartV6No5())])[0], "9b")
+                                        v6=p5)])[0], "9b")
 
     def test_penalty_is_what_flips_it(self):
         """单独调 `trip_wait_penalty` 就能翻转 —— 隔离出 §5 的因果。
@@ -267,6 +271,7 @@ class V6TripLossTest(unittest.TestCase):
             p.pair_wait_penalty = 0
             p.connect_wait_penalty = 0
             p.connect_w = 0.0
+            p.break_face_w = False        # 隔离 §5：关掉「不拆干净面子」（见上个用例）
             self.assertEqual(
                 ids2codes([_pick_discard_v6(list(ids), self._MELDS, list(_Z), v6=p)])[0],
                 want, f"penalty={penalty}")

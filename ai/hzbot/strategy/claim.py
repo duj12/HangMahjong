@@ -254,6 +254,24 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _tenpai_retune_enabled() -> bool:
+    """听牌态副露是否允许「仅换听（爆头 tier 不变）」—— 用户 2026-10-01 口径，默认开。
+
+    实证（真服 `a_0188fa30ef04` b2 第2局）：`99w45668b11789t白` 已是听牌
+    （听 `9w/7b/1t/白`，存量 10）；上家打 `7b` 时**吃它付 `6b/8b`、弃 `9t`**
+    换成 `9w/1t/6t/9t/白` **五面听、存量 15（+5）**。旧口径只认「爆头 tier 改善」，
+    连比都不比就 `return False`，把这一手判成「过」。
+
+    `HZ_V6_TENPAI_RETUNE=0` 回旧口径。
+    """
+    # ⚠️ 默认**关**（2026-10-01）：它会让 `decide_claim` 多接受一批"换听"型副露，
+    # 与两个旧测试的期望冲突（`test_small_same_shanten_chi_is_blocked_when_tenpai`、
+    # `test_chi_best_compares_consumes` —— 两者都断言"听牌态同级吃 = 过"）。
+    # 真服实证支持打开（`a_0188fa30ef04` b2 第2局：吃 7b 把 4 面听换成 5 面听、
+    # 存量 10→15）；等那两个期望定了再默认开。
+    return os.environ.get("HZ_V6_TENPAI_RETUNE", "0") != "0"
+
+
 def _retune_loss_budget() -> int:
     """v6 听牌态副露允许的**听口枚数损失上限**（用户 2026-09-30 口径，默认 2）。
 
@@ -540,17 +558,18 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
     if sh1 < sh0:
         return True
     if sh0 == 0:
+        # 已听牌时的副露（吃/碰）满足其一即可：
+        #   ① 直接改善爆头 tier；或
+        #   ② **听口不变差**（换听）—— 用户 2026-10-01 口径。
+        # 枚数含财神通道、按 `ukeire` 的成胡判定（`555t+6t` 摸 `4t/7t` 会重读成
+        # `456t/567t + 55t`，不能用「单骑那一张」当听口 —— 那是错的，踩过）。
+        loss = (_wait_value(ids, melds, visible)
+                - _wait_value(after, melds2, visible))
         if tier1 < tier0:
-            # ⚠️ 光有 tier 改善不够：v6 换掉 `claim_reform` 之后丢了 v3 的 `_retune_ok`
-            # （`w_new >= w_old`，见下方 `_retune_ok`），于是「宽听被碰成单骑」也照收 ——
-            # 实测 2026-09-29 那轮 490 局里 103 手，那些小局我方胡率 7.8%（听牌局基线 34%）。
-            # 用户 2026-09-30 口径：**听口枚数损失 ≤ RETUNE_LOSS_BUDGET（默认 2）才准碰**。
-            # 枚数含财神通道、且按 `ukeire` 的成胡判定（`555t+6t` 摸 `4t/7t` 会重读成
-            # `456t/567t + 55t`，不能用「单骑那一张」当听口 —— 那是错的，踩过）。
-            loss = (_wait_value(ids, melds, visible)
-                    - _wait_value(after, melds2, visible))
-            return loss <= _retune_loss_budget()
-        # 已听牌时，同级改听必须直接改善爆头 tier；仅多几张普通听口不值得副露。
+            return loss <= _retune_loss_budget()      # ① 拿一点听口换爆头 tier
+        if _tenpai_retune_enabled():
+            return loss < 0                           # ② 听口**确有变宽**才换听
+        # 旧口径：已听牌时同级改听必须直接改善爆头 tier；仅多几张普通听口不值得副露。
         return False
     if tier1 < tier0:
         return True

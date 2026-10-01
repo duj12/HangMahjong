@@ -637,6 +637,8 @@ class SmartV6Policy(SmartV3Policy):
     # 实测 `4567778w334b4455t` 因此弃 3b（进张 23→15）、`24778w89b1112444t` 弃 8w。
     # `HZ_V6_EXT_NEEDS_BLOCKS=0` 回旧口径（无条件保护）。
     ext_needs_blocks = os.environ.get("HZ_V6_EXT_NEEDS_BLOCKS", "1") != "0"
+    # 听牌态弃牌：**不拆已完成面子**优先于保对子（用户 2026-10-01「切雀头不切面子」）。
+    break_face_w = os.environ.get("HZ_V6_BREAK_FACE", "1") != "0"
     # §9 早旬弃胡追爆头（保守开：活墙>=44 / 白>=1 / 对手<=1副露 / 非七对）
     early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") != "0"
     early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 44)
@@ -1295,6 +1297,31 @@ def _short_of_blocks(hand_ids, melds, v6_decomp=True) -> bool:
     return n < 5 - len(melds or [])
 
 
+def _reduces_faces(t, after, v6_decomp=False) -> bool:
+    """切 `t` 是否**让完整面子的块数减少**（用户 2026-10-01 铁律）。
+
+    口径（用户原话）：「怎么拆，都不能拆成型的面子」——
+    判据不是「t 属不属于某个 face 块」（那太粗：`67788w` 里的 7 属于 face[678w]，
+    但同时被 ryanmen[78w] 用着；`66789w` 里的 9 属于 face[789w]，拆了还剩 `678w + 6w`），
+    而是**拆完之后手里的完整面子还剩几个**。
+
+    实测六例（`decompose_v6` 数 face 块）：
+
+    | 手 / 切张 | 切前 | 切后 | 允许 |
+    |---|---|---|---|
+    | `66789w` 切 9w | 1（789w） | 1（678w） | ✅ 面子还在 |
+    | `67788w` 切 7w | 2 | 2 | ✅ |
+    | `335567w` 切 5w | 2 | 2 | ✅ |
+    | `999b` 切 9b | 1 | 0 | ❌ §5 要保刻子 |
+    | `99w456b1t1t789t白` 切 9t | 2（456b+789t） | 1 | ❌ |
+    """
+    def n_face(ids):
+        dec = (blocks.decompose_v6(ids) if v6_decomp
+               else blocks.decompose(ids))
+        return sum(1 for b in dec if b.kind == blocks.FACE)
+    return n_face(after) < n_face(list(after) + [t])
+
+
 def _is_float_tile(t, after, v6_decomp=False) -> bool:
     decomposition = (blocks.decompose_v6(after + [t]) if v6_decomp
                      else blocks.decompose(after + [t]))
@@ -1708,6 +1735,10 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
     connect_penalty = getattr(v6, "connect_wait_penalty", 0)
 
     def tenpai_key(t, after):
+        # 最优先：**不拆已完成面子**（用户 2026-10-01）。听牌态原先只看 wq/罚项，
+        # 会把 `789t` 这样的面子拆掉去保对子 —— `_v6_shape_key` 的同类判据在听牌态
+        # 走不到（`_pick_discard_v3` 在 `best==0` 时早退）。
+        face_pen = -int(_reduces_faces(t, after, shape_decomp)) if v6.break_face_w else 0
         wq = _wait_quality(after, melds, pub)
         # 听牌态沿用通用拆法的“对子 > 边坎/坎张”罚项；v6 的 XYY 重读
         # 只用于非听态结构候选，否则切 8b 会被误当成切浮张。
@@ -1728,11 +1759,11 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
                 p = b.tiles[0]
                 pair_stock = max(pair_stock, 4 - pub[p] - after.count(p))
         if not penalty and not pair_penalty and not connect_penalty and not v6.connect_w:
-            return (wq, blocks.cut_priority(t), _struct_score(after, pub))
+            return (face_pen, wq, blocks.cut_priority(t), _struct_score(after, pub))
         if connect_penalty or v6.connect_w:
-            return (wq, pair_stock, overlap, _connection_score(after),
+            return (face_pen, wq, pair_stock, overlap, _connection_score(after),
                     blocks.cut_priority(t), _struct_score(after, pub))
-        return (wq, pair_stock, blocks.cut_priority(t), _struct_score(after, pub))
+        return (face_pen, wq, pair_stock, blocks.cut_priority(t), _struct_score(after, pub))
 
     def v6_tiebreak(t, after, m, p, sh):
         # 近似平手时，优先切剩余张更少的牌，保留墙里更多的相关牌。
