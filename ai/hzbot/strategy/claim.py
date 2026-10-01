@@ -564,6 +564,16 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
         loss = (_wait_value(ids, melds, visible)
                 - _wait_value(after, melds2, visible))
         if tier1 < tier0:
+            # 用户 2026-10-01：「**追爆头，别人打出自己的胡牌，一定要副露**」。
+            # 爆头 tier 降 **且摸张变多** = 实打实的爆头升级 → 不为听口损失设限。
+            # 真服 `a_0188fa30ef04` b8 第6局：`2245w56789t白`+吃123w（已听 3w/6w/4t/7t/白，
+            # 存量 17、爆头 tier2/摸张0），上家打 **6w（正是听张）** → 吃 6w 付 4w5w、
+            # 弃 2w → 听 2w/4t/7t/白（存量 13，−4）但 **tier1/摸张 10** —— ±2 的门把它拦了。
+            # 交换率：**爆头摸张的增量 ≥ 听口损失** 才收（两例定的界）：
+            #   吃 6w（该吃）：损失 4 / 爆头摸张 +10 → 10 ≥ 4 ✓
+            #   宽听被碰成单骑（该拦）：损失 5 / 爆头摸张 +4 → 4 < 5 ✗
+            if (n1 - n0) >= loss:
+                return True
             return loss <= _retune_loss_budget()      # ① 拿一点听口换爆头 tier
         if _tenpai_retune_enabled():
             # ② 换听：听口要**多出至少 `RETUNE_LOSS_BUDGET` 张**才值得开手清。
