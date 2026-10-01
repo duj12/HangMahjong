@@ -1158,6 +1158,8 @@ def _struct_score(ids, pub=None) -> int:
 #   字牌靠张恒 0（"发财只有自己"），多出的中张有邻牌靠着（`6788` 的多余 8 有 6/7/9），
 #   所以先切靠张少的。实测 29 例判定 24/29，且 10 例字牌翻切全对。
 SHAPE_KEY_ENABLED = os.environ.get("HZ_SHAPE_KEY") != "0"
+# 块数已够时**浮张的拆形代价归零**（用户 2026-10-01 口径，默认开；`HZ_V6_FLOAT_FREE=0` 关）
+FLOAT_FREE_WHEN_ENOUGH = os.environ.get("HZ_V6_FLOAT_FREE", "1") != "0"
 # 拆形代价权重（单位＝张）：见 blocks.cut_loss（按拆分逐块计价）
 BLOCK_LOSS_W = 0.5
 # 对子权（单位＝张）：杭麻「碰了再杠」的收益。**必须留**——原始 H1/H2/H5 那类
@@ -1244,7 +1246,15 @@ def _cut_loss_v6(t, after, melds, pub, trip_loss=None, v6_decomp=False):
         elif b.kind == blocks.FACE:
             cost = float(blocks.FACE_LOSS)
         elif b.kind == blocks.FLOAT:
-            cost = blocks.FLOAT_LOSS_SCALE * blocks.cut_connectivity(t, hand, pub)
+            # **块数已够时浮张是废牌，切它零代价**（用户 2026-10-01 口径）。
+            # 依据：块够了之后，浮张再怎么靠也只能凑出**多余的搭子**，永远用不上。
+            # 典型 `578t` —— 5 不能算 78 的关联牌（`6t` 是 `78t` 在等的、`7t` 已属于
+            # `78t`），5 没有「自己的」关联 ⇒ 直接切它。
+            # 缺块时方向相反（浮张的靠张能补搭子），故用 `_short_of_blocks` 把守。
+            if FLOAT_FREE_WHEN_ENOUGH and not _short_of_blocks(hand, melds, v6_decomp):
+                cost = 0.0
+            else:
+                cost = blocks.FLOAT_LOSS_SCALE * blocks.cut_connectivity(t, hand, pub)
         else:
             own = counts(hand)
             vis = list(pub) if pub else [0] * blocks.N_KINDS
