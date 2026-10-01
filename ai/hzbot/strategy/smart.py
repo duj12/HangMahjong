@@ -620,16 +620,34 @@ class SmartV6Policy(SmartV3Policy):
     # §7 七对 / 豪七
     seven_enabled = os.environ.get("HZ_V6_SEVEN") != "0"
     # §8 自持关联张进主键（v3 = 0，排在 tiebreak 末位）
+    # ⚠️ 2026-10-01 实测（真服 22 房 / 39150 个向听1候选）：`_connection_score` 中位 **332**、
+    # `_eff_total`（进张）中位 **19** —— **原始尺度差 17.5 倍**，与注释里"缩放到与进张同量级、
+    # 避免压过有效进张"的意图不符（×0.1 后中位仍 1.75×，尾部长到 6×）。且它有 ~83% 来自
+    # 对子/刻子项（`24n²`/`60n²`）—— 那部分已由 §3 对子权、§5 拆形代价计过，属**重复计价**。
+    # **但把默认值从 10 调到 5 会挂 `test_chi_tiebreak_prefers_less_live_discard`**
+    # （`6667w223356b78t白` 吃 1b 后的强制弃张从 2b 变 6b），且修不好目标那手 —— 说明它的
+    # 量级与 `rank_key` / 延伸罚纠缠在一起，不能单方面改。要动得先拆开那两项。
     connect_w = _env_int("HZ_V6_CONNECT_W", 10) / 100.0
     # 听牌态拆两面/坎张/边张/顺子时，从听口存量里扣的关联张罚。
     connect_wait_penalty = _env_int("HZ_V6_CONNECT_WAIT_PENALTY", 2)
     # 切掉紧邻自然刻子的延伸张时加价，保护 6667 这类“刻子 + 关联张”。
     trip_extension_penalty = _env_int("HZ_V6_TRIP_EXTENSION", 300) / 100.0
+    # 「刻子延伸张」保护只在手牌**缺块或缺将**时才生效（用户 2026-10-01 口径）。
+    # 缺块 → 能多凑一块；缺将 → 能补一个将。两者都不缺时它只会硬筛掉真搭子的候选 ——
+    # 实测 `4567778w334b4455t` 因此弃 3b（进张 23→15）、`24778w89b1112444t` 弃 8w。
+    # `HZ_V6_EXT_NEEDS_BLOCKS=0` 回旧口径（无条件保护）。
+    ext_needs_blocks = os.environ.get("HZ_V6_EXT_NEEDS_BLOCKS", "1") != "0"
     # §9 早旬弃胡追爆头（保守开：活墙>=44 / 白>=1 / 对手<=1副露 / 非七对）
     early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") != "0"
     early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 44)
     early_chase_min_white = _env_int("HZ_V6_EARLY_CHASE_WHITE", 1)
     early_chase_min_draws = _env_int("HZ_V6_EARLY_CHASE_DRAWS", 5)
+    # 形状键是否作为**硬筛**（rank_key）参与弃牌。默认开（= 现状）。
+    # ⚠️ 2026-10-01 实测：**关掉它会挂两个 §8 自己的回归测试**
+    # （`test_keep_connected_tile`、`test_middle_pair_gap_keeps_355_structure`）——
+    # 即「`rank_key` 是 §8 保留关联张的**执行机制**」，不是意外绕过 `score_tolerance`。
+    # 故本开关只作诊断用，**不是安全的调节杠杆**。
+    shape_rank_enabled = os.environ.get("HZ_V6_SHAPE_RANK", "1") != "0"
 
     @property
     def v3_equivalent(self) -> bool:
@@ -1235,6 +1253,48 @@ def _has_trip_extension(ids) -> bool:
     return False
 
 
+def _lacks_pair(hand_ids, t) -> bool:
+    """手牌里除 `t` 与**它所依附的那个刻子**外，是否一个对子都没有（= 缺将）。
+
+    延伸张的核心价值是「刻子拆成顺子 + 对子」→ **补一个将**。所以缺将时最该保护它。
+    """
+    c = counts(hand_ids)
+    skip = {t}
+    suit = suit_of(t)
+    if suit is not None:
+        for j in (t - 1, t + 1):
+            if 0 <= j < 34 and suit_of(j) == suit and c[j] >= 3:
+                skip.add(j)
+    return not any(n >= 2 and j not in skip and j != BAI for j, n in enumerate(c))
+
+
+def _ext_worthy(hand_ids, melds, t, v6_decomp=True) -> bool:
+    """「刻子延伸张」保护该不该生效（用户 2026-10-01 口径）：**缺块 或 缺将**。
+
+    缺块 → 延伸张能多凑一块；缺将 → 延伸张能补一个将。两者都不缺时，它的保护只会
+    硬筛掉真搭子的候选（实测 `4567778w334b4455t` 弃 3b、`24778w89b1112444t` 弃 8w）。
+    """
+    return _short_of_blocks(hand_ids, melds, v6_decomp) or _lacks_pair(hand_ids, t)
+
+
+def _short_of_blocks(hand_ids, melds, v6_decomp=True) -> bool:
+    """手牌是否**缺块**：14−3M 张的手要凑齐 5−M 块（面子/搭子/对子都算一块）。
+
+    「刻子延伸张」保护（§5 的 `trip_extension_penalty` + `_v6_shape_key` 的
+    `lost_extensions`）只在**缺块**时才有意义 —— 手牌已经五块齐全（4 面子 + 1 将的
+    骨架都搭好了）时，再去为"保住某张浮张的延伸改良"而拆/切真搭子就是错的。
+
+    用户 2026-10-01 口径，三个真服实例：
+    - `24778w89b1112444t`（缺块？否，5 块）→ 该切浮张 `2t`（延伸张是 `2t`）
+    - `4567778w334b4455t`（否，5 块）→ 该切浮张 `8w`（延伸张是 `8w`）
+    - `36667w23356b578t白`（**是**，4 块）→ 该保 `7w`、切 `3w`（回归测试的期望）
+    """
+    dec = (blocks.decompose_v6(hand_ids) if v6_decomp
+           else blocks.decompose(hand_ids))
+    n = sum(1 for b in dec if b.kind != blocks.FLOAT)
+    return n < 5 - len(melds or [])
+
+
 def _is_float_tile(t, after, v6_decomp=False) -> bool:
     decomposition = (blocks.decompose_v6(after + [t]) if v6_decomp
                      else blocks.decompose(after + [t]))
@@ -1248,7 +1308,8 @@ def _is_float_tile(t, after, v6_decomp=False) -> bool:
 
 def _primary_score_v6(t, after, melds, pub, shape_on=None, *,
                       pair_w=None, trip_loss=None, connect_w=0.0,
-                      trip_extension_penalty=0.0, v6_decomp=False):
+                      trip_extension_penalty=0.0, v6_decomp=False,
+                      ext_needs_blocks=False, melds_for_blocks=None):
     """v6 主键：v3 的三项 + 对子权重（§3）、刻子加价（§5）、自持关联张进主键（§8）。
 
     用户三条口径（`bugs/`）：
@@ -1271,7 +1332,11 @@ def _primary_score_v6(t, after, melds, pub, shape_on=None, *,
             t, after, melds, pub, trip_loss, v6_decomp)
         if connect_w:
             score += connect_w * _connection_score(after)
-        if trip_extension_penalty and _has_trip_extension(hand):
+        # `ext_needs_blocks=True`（用户 2026-10-01 口径）：手牌不缺块时，延伸张保护整体
+        # 不生效 —— 块数已够，再为浮张的延伸潜力拆/切真搭子就是错的。
+        _mb = melds if melds_for_blocks is None else melds_for_blocks
+        if (trip_extension_penalty and _has_trip_extension(hand)
+                and not (ext_needs_blocks and not _ext_worthy(hand, _mb, t, v6_decomp))):
             if _extends_trip(t, after):
                 score -= trip_extension_penalty
             elif _is_float_tile(t, after, v6_decomp):
@@ -1578,12 +1643,13 @@ def _overlap_count(t, after, v6_decomp=True) -> int:
     return sum(t in b.tiles and b.kind != blocks.FLOAT for b in decomposition)
 
 
-def _v6_shape_key(t, before, after, v6_decomp=True):
+def _v6_shape_key(t, before, after, v6_decomp=True, ext_needs_blocks=False,
+                  melds=None):
     """按 v6 拆法保留已有块：先不拆面子，再尽量保留非浮张块。
 
     块损失总数打平后仍走正常进张/对子/靠张评分，因此不会把“搭子 > 对子”
     无条件全局化；它只保护当前拆法已经识别出的关联块。
-    """
+"""
     decomposition = (blocks.decompose_v6(before) if v6_decomp
                      else blocks.decompose(before))
     left = counts(after)
@@ -1601,7 +1667,10 @@ def _v6_shape_key(t, before, after, v6_decomp=True):
         lost_non_float += 1
         lost_faces += b.kind == blocks.FACE
     # 6667 的 7 不是普通浮张，而是刻子的延伸张；切它会丢掉杠爆/单骑的改良。
-    lost_extensions = int(_extends_trip(t, after))
+    # 同上：手牌**不缺块**时延伸张保护不生效（否则它会硬筛掉真搭子的候选）。
+    lost_extensions = int(_extends_trip(t, after)
+                          and not (ext_needs_blocks
+                                   and not _ext_worthy(before, melds, t, v6_decomp)))
     return -lost_faces, -lost_extensions, -lost_non_float
 
 
@@ -1632,6 +1701,7 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
         t, a, m, p, sh, pair_w=v6.pair_w, trip_loss=v6.trip_loss,
         connect_w=v6.connect_w,
         trip_extension_penalty=v6.trip_extension_penalty,
+        ext_needs_blocks=getattr(v6, "ext_needs_blocks", False),
         v6_decomp=shape_decomp))
     penalty = getattr(v6, "trip_wait_penalty", 0)
     pair_penalty = getattr(v6, "pair_wait_penalty", 0)
@@ -1677,9 +1747,13 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
     )
     extra = ({"tiebreak_key": v6_tiebreak, "score_tolerance": 0.25}
              if shaped and claim_tiebreak else {})
-    if shape_decomp:
+    if shape_decomp and getattr(v6, "shape_rank_enabled", True):
+        # `HZ_V6_SHAPE_RANK=0` 时不把形状键当**硬筛**（rank_key），退回「主键 + 容差」。
+        # 见 `_v6_shape_key`：它作硬筛会**绕过 `score_tolerance`**，于是能在主键差 2.5
+        # 的手上翻盘（真服 `24778w89b1112444t`：主键偏好弃 2t，却被判去弃 8w）。
+        _enb = getattr(v6, "ext_needs_blocks", False)
         extra["rank_key"] = (lambda t, after:
-                             _v6_shape_key(t, ids, after, True))
+                             _v6_shape_key(t, ids, after, True, _enb, melds))
     normal_t = _pick_discard_v3(ids, melds, pub, hold, ctx, shape,
                                 scorer=scorer, tenpai_key=tenpai_key,
                                 win_key=tenpai_key, **extra)
