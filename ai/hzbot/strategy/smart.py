@@ -641,6 +641,9 @@ class SmartV6Policy(SmartV3Policy):
     break_face_w = os.environ.get("HZ_V6_BREAK_FACE", "1") != "0"
     # §3 对子权/拆对罚只在**对子还有剩张**时才生效（用户 2026-10-01）。死对子不护。
     pair_live_only = os.environ.get("HZ_V6_PAIR_LIVE", "1") != "0"
+    # rank 硬筛的两项修正（见 `_pick_discard_v6` 里那段注释）：
+    #   ① 面子优先（铁律）；② `lost_non_float` 只在候选含孤张时参与（§8 本意）。
+    rank_faces_only = os.environ.get("HZ_V6_RANK_FACES", "1") != "0"
     # §9 早旬弃胡追爆头（保守开：活墙>=44 / 白>=1 / 对手<=1副露 / 非七对）
     early_chase_enabled = os.environ.get("HZ_V6_EARLY_CHASE") != "0"
     early_chase_wall = _env_int("HZ_V6_EARLY_CHASE_WALL", 44)
@@ -1322,6 +1325,26 @@ def _pair_has_stock(p, ids, pub) -> bool:
     return 4 - pub[p] - counts(ids)[p] > 0
 
 
+def _is_isolated(t, ids) -> bool:
+    """`t` 是否**孤张**：同花色 ±2 内没有任何别的牌。
+
+    用于 §8「保留关联张」的**正确口径**（用户 2026-10-01）：
+    「8 的本意是进张差别不大的时候保留关联张 …… 之前的情况都是因为**别的牌是孤张**，
+    所以要保留关联张」。即它是「孤张 vs 关联张」的取舍，不是对关联张的无条件保护 ——
+    **两个候选都是关联张时该比进张**（`56899w24b556t白` 的 `556t`-5t 与 `889w`-8w）。
+    """
+    suit = suit_of(t)
+    if suit is None:
+        return counts(ids)[t] < 2
+    base = suit * 9
+    c = counts(ids)
+    for d in (-2, -1, 1, 2):
+        j = t + d
+        if base <= j < base + 9 and c[j] > 0:
+            return False
+    return True
+
+
 def _reduces_faces(t, after, v6_decomp=False) -> bool:
     """切 `t` 是否**让完整面子的块数减少**（用户 2026-10-01 铁律）。
 
@@ -1727,6 +1750,10 @@ def _v6_shape_key(t, before, after, v6_decomp=True, ext_needs_blocks=False,
     lost_extensions = int(_extends_trip(t, after)
                           and not (ext_needs_blocks
                                    and not _ext_worthy(before, melds, t, v6_decomp)))
+    # ⚠️ 试过「搭子保护（`lost_non_float`）也按缺块门控」—— 能修好
+    # `56899w24b556t白`+吃234t（弃 8w 进张 27 最好却被淘汰），但会挂 §8 的两个回归
+    # （`test_keep_connected_tile` / `test_middle_pair_gap_keeps_355_structure`）：
+    # `lost_non_float` 正是 §8「保留有关联的牌」的执行机制。**待用户定 §8 去留。**
     return -lost_faces, -lost_extensions, -lost_non_float
 
 
@@ -1816,8 +1843,31 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
         # 见 `_v6_shape_key`：它作硬筛会**绕过 `score_tolerance`**，于是能在主键差 2.5
         # 的手上翻盘（真服 `24778w89b1112444t`：主键偏好弃 2t，却被判去弃 8w）。
         _enb = getattr(v6, "ext_needs_blocks", False)
-        extra["rank_key"] = (lambda t, after:
-                             _v6_shape_key(t, ids, after, True, _enb, melds))
+        _v6k = lambda t, after: _v6_shape_key(t, ids, after, True, _enb, melds)
+        # `HZ_V6_RANK_FACES=1`：rank 硬筛**只按「面子」那一维**（用户 2026-10-01 铁律
+        # 只保护面子 —— `-lost_non_float` 保护的「搭子/对子」不该有一票否决权）。
+        # 反例（真服 `a_0188fa30ef04` b1 第4局）：`56899w24b556t白`+吃234t，
+        # 弃 8w 进张 **27（全场最好）**，却因 8w 属 `penchan[8w,9w]` 被淘汰，
+        # 改弃进张 23 的 5t。
+        # `HZ_V6_RANK_FACES=1`：rank 硬筛改成「**面子 → 孤张**」两级（用户 2026-10-01）：
+        #   ① 面子优先（铁律：怎么拆都不能拆成型面子）；
+        #   ② 再看这张是不是**孤张** —— §8「保留关联张」的本意只是「孤张 vs 关联张」的取舍
+        #      （用户：「之前的情况都是因为别的牌是孤张」）；
+        #   ③ 两个候选**都是关联张**时两级都打平 → 交给主键比进张。
+        # 反例（真服 `a_0188fa30ef04` b1 第4局）：`56899w24b556t白`+吃234t，`556t` 的 5t
+        # 与 `889w` 的 8w 都是关联张；弃 8w 进张 **27（全场最好）**，旧口径却因 8w 属
+        # `penchan[8w,9w]`（`lost_non_float`）把它一票否决。
+        # 收窄版：`lost_non_float`（保搭子）**只在候选里存在孤张时才参与 rank**
+        # —— 它的职责本来就是把"孤张 vs 关联张"排序（§8 本意）；
+        # 全是关联张时它没有区分意义，却会一票否决进张更好的候选。
+        _any_iso = any(_is_isolated(t, ids) for t in sorted(set(ids)) if t != BAI)
+
+        def _v6_rank(t, after):
+            f, e, nf = _v6k(t, after)
+            return (f, e, nf if _any_iso else 0)
+
+        extra["rank_key"] = (_v6_rank if getattr(v6, "rank_faces_only", False)
+                             else _v6k)
     normal_t = _pick_discard_v3(ids, melds, pub, hold, ctx, shape,
                                 scorer=scorer, tenpai_key=tenpai_key,
                                 win_key=tenpai_key, **extra)
