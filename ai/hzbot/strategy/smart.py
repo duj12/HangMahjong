@@ -678,8 +678,13 @@ class SmartV6Policy(SmartV3Policy):
     hu_align = os.environ.get("HZ_V6_HU_ALIGN", "1") != "0"
     # 已在爆头態时，**白 ≥ 这个值 且 活墙 ≥ `hu_align_wall`** 才弃胡（等财飘）；
     # 否则直接胡。阈值在 652 手真服靶子上扫过（`tools/xuanwu_hu_fixture.py`）。
-    hu_align_white = _env_int("HZ_V6_HU_ALIGN_WHITE", 2)
+    # 爆头態下按**手里白数**分档的「弃胡等财飘」活墙门槛（用户 2026-10-02：
+    # 「有 2 张白的单独拟合，有 3 张白的单独一个分支，有 4 张白的再单独一个」）。
+    # 真服 217 手按白数的最优门槛：白=1 → ≥50（≈一律胡）/ 白=2 → ≥40 / 白≥3 → ≥30。
+    # 白越多越值得等（白是爆头態的载体，多了切白要么进财飘、要么等着摸第 4 张）。
+    hu_align_wall1 = _env_int("HZ_V6_HU_ALIGN_WALL1", 99)
     hu_align_wall = _env_int("HZ_V6_HU_ALIGN_WALL", 40)
+    hu_align_wall3 = _env_int("HZ_V6_HU_ALIGN_WALL3", 30)
     # 不在爆头態、且只能「再摸一张才进爆头听」(k=1) 时，**爆头摸张 ≥ 这个值**才弃胡追。
     # 真服 339 手里只有 20 手爆头摸张 ≥16（其中 55% 弃胡），其余档弃胡率 2–8%。
     # 默认 16；配合 `hu_align_early_wall=44`（见 `decide_hu` 里的那张表）。
@@ -879,11 +884,22 @@ class SmartV6Policy(SmartV3Policy):
             return r                                     # 财飘优先（原口径）
 
         if getattr(ctx, "pending_baotou", False):
-            # **已在爆头態**：真服 210 手里 162 手直接胡、48 手弃胡。弃胡那 48 手的
-            # 白数分布 {1:3, 2:31, 3:13, 4:1}、活墙中位 42（比胡那组高）。
-            # 阈值扫描（652 手靶子）最优 = **白≥2 且 活墙≥40**（错 30/210）。
-            if (ctx.white_count >= getattr(self, "hu_align_white", 2)
-                    and ctx.wall_remaining - ctx.tail >= getattr(self, "hu_align_wall", 40)):
+            # **已在爆头態**：真服 217 手按手里白数**分成三条分支**（2026-10-02 用户要求
+            # 「白=2 / 白=3 / 白=4 各自拟合」）—— 弃胡率与最优活墙门槛都随白数变：
+
+            #   | 白 | n  | 弃胡 | 弃胡率 | 弃胡的活墙中位 | **最优门槛** | 错 |
+            #   | 1  | 97 | 3   | 3%    | 52            | **≥50（≈一律胡）** | 2/97 |
+            #   | 2  | 100| 31  | 31%   | 42            | **≥40**           | 20/100 |
+            #   | ≥3 | 20 | 14  | 70%   | 37            | **≥30**           | 3/20 |
+            #
+            # ⇒ **白越多越值得等**（门槛越低）；白=1 时几乎一律直接胡。
+            #   合计错 26/217（旧的「白≥2 且 活墙≥40」一刀切 = 30）。
+            w = ctx.white_count
+            live = ctx.wall_remaining - ctx.tail          # 引擎口径活墙
+            thr = getattr(self, "hu_align_wall1", 99) if w <= 1 else (
+                getattr(self, "hu_align_wall", 40) if w == 2
+                else getattr(self, "hu_align_wall3", 30))
+            if live >= thr:
                 return {"action": "pass",
                         "discard": self._v6_chase_discard(ctx, ctx.conc14[-1])}
             return "hu"
