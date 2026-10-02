@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 from hzbot.engine import _shanten_ref
 from hzbot.engine.hu import is_chiitoi_ids, partition_ids
-from hzbot.engine.tiles import BAI, counts, parse, suit_of
+from hzbot.engine.tiles import BAI, SUIT_OF_34, counts, parse, suit_of
 
 
 @dataclass(frozen=True)
@@ -118,47 +118,47 @@ def _regular_wild(c_key: tuple, j: int, m: int) -> int:
                     bv = v
         return bv
 
-    def _low(i: int) -> int:
-        while i < 33 and c[i] == 0:
-            i += 1
-        return i
-
     def dfs(i: int, M: int, T: int, P: int, b: int) -> int:
         if M > need:
             return 99
-        i = _low(i)
+        while i < 33 and c[i] == 0:          # 原函数 `...low(...)` 内联（本函数内 1.9e7 次）
+            i += 1
         if i >= 33:
             return _leaf(M, T, P, b)
         key = (tuple(c), M, T, P, b)
-        if key in memo:
-            return memo[key]
-        s = suit_of(i)
+        hit = memo.get(key)                  # 单次查找（原 `in` + `[]` = 两次哈希）
+        if hit is not None:
+            return hit
+        s = SUIT_OF_34[i]                    # 查表取代 suit_of() 调用
         n = c[i]
         bestv = 99
 
-        def _upd(v: int) -> None:
-            nonlocal bestv
-            if v < bestv:
-                bestv = v
-
         # 1) 本张真牌 1 张作孤张（浮张；可与后续 1 白补成对/刻）
         c[i] -= 1
-        _upd(dfs(i, M, T, P, b))
+        v = dfs(i, M, T, P, b)
+        if v < bestv:
+            bestv = v
         c[i] += 1
         # 2) 头对（2 真）
         if n >= 2 and P == 0:
             c[i] -= 2
-            _upd(dfs(i, M, T, P + 1, b))
+            v = dfs(i, M, T, P + 1, b)
+            if v < bestv:
+                bestv = v
             c[i] += 2
         # 3) 一对当作“搭子料”（还差 1 张成刻）
         if n >= 2:
             c[i] -= 2
-            _upd(dfs(i, M, T + 1, P, b))
+            v = dfs(i, M, T + 1, P, b)
+            if v < bestv:
+                bestv = v
             c[i] += 2
         # 4) 刻子（3 真）
         if n >= 3:
             c[i] -= 3
-            _upd(dfs(i, M + 1, T, P, b))
+            v = dfs(i, M + 1, T, P, b)
+            if v < bestv:
+                bestv = v
             c[i] += 3
         if s is not None:
             lo, hi = _SUIT_EDGE[s]
@@ -175,41 +175,55 @@ def _regular_wild(c_key: tuple, j: int, m: int) -> int:
                         continue
                     for p in R:
                         c[p] -= 1
-                    _upd(dfs(i, M + 1, T, P, b - w))
+                    v = dfs(i, M + 1, T, P, b - w)
+                    if v < bestv:
+                        bestv = v
                     for p in R:
                         c[p] += 1
             # 6) 搭子：相邻 i,i+1 或 一嵌 i,i+2
             if i + 1 <= hi and c[i + 1] > 0:
                 c[i] -= 1
                 c[i + 1] -= 1
-                _upd(dfs(i, M, T + 1, P, b))
+                v = dfs(i, M, T + 1, P, b)
+                if v < bestv:
+                    bestv = v
                 c[i] += 1
                 c[i + 1] += 1
             if i + 2 <= hi and c[i + 2] > 0:
                 c[i] -= 1
                 c[i + 2] -= 1
-                _upd(dfs(i, M, T + 1, P, b))
+                v = dfs(i, M, T + 1, P, b)
+                if v < bestv:
+                    bestv = v
                 c[i] += 1
                 c[i + 2] += 1
         # 7) 1 真 + 1 白 当头对
         if b >= 1 and P == 0:
             c[i] -= 1
-            _upd(dfs(i, M, T, P + 1, b - 1))
+            v = dfs(i, M, T, P + 1, b - 1)
+            if v < bestv:
+                bestv = v
             c[i] += 1
         # 8) 1 真 + 1 白 当搭子料
         if b >= 1:
             c[i] -= 1
-            _upd(dfs(i, M, T + 1, P, b - 1))
+            v = dfs(i, M, T + 1, P, b - 1)
+            if v < bestv:
+                bestv = v
             c[i] += 1
         # 9) 白补刻：2 真 + 1 白
         if n >= 2 and b >= 1:
             c[i] -= 2
-            _upd(dfs(i, M + 1, T, P, b - 1))
+            v = dfs(i, M + 1, T, P, b - 1)
+            if v < bestv:
+                bestv = v
             c[i] += 2
         # 10) 白补刻：1 真 + 2 白
         if b >= 2:
             c[i] -= 1
-            _upd(dfs(i, M + 1, T, P, b - 2))
+            v = dfs(i, M + 1, T, P, b - 2)
+            if v < bestv:
+                bestv = v
             c[i] += 1
         memo[key] = bestv
         return bestv

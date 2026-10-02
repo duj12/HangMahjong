@@ -10,15 +10,20 @@ import functools
 from hzbot.engine.tiles import BAI, suit_of
 
 
-def _finish(c: list[int], jokers: int, need_sets: int, need_pair: int) -> bool:
+def _finish(c: list[int], jokers: int, need_sets: int, need_pair: int,
+            start: int = 0) -> bool:
     """非财神计数 c（不含白）+ jokers 张百搭 → 组成 need_sets 面子 + need_pair 将？
 
     锚点=最小非空牌，穷举其拆分（将/刻/顺，缺口用白补），用光全部 tiles 才算成立。
+
+    ``start``：锚点扫描起点。**语义不变**——递归里下一轮锚点必然 ≥ 本轮锚点
+    （本轮只动 i 及其右侧；i 左侧全是 0，顺子窗口对左侧位置也只是"用白补"、
+    不会把牌加回去）。省掉每次从 0 扫 34 格。外部调用方用默认 0。
     """
     if jokers < 0 or need_sets < 0:
         return False
     i = -1
-    for k in range(34):
+    for k in range(start, 34):
         if c[k] > 0:
             i = k
             break
@@ -27,27 +32,25 @@ def _finish(c: list[int], jokers: int, need_sets: int, need_pair: int) -> bool:
         rest = need_sets * 3 + (2 if need_pair else 0)
         return jokers == rest
 
-    # 拆选项都在 c 拷贝上进行；用掉的财神记入 used
-    def _try(rem, used, ds, dp):
-        return _finish(rem, jokers - used, need_sets - ds, need_pair - dp)
-
+    # 拆选项都在 c 拷贝上进行；用掉的财神记入 used。
+    # （原版在这里每次调用都新建一个 `_try` 闭包 —— 7.9e6 次/次剖析，已展开为直接递归）
     # 1) 做将
     if need_pair:
         if c[i] >= 2:
             rem = c[:]; rem[i] -= 2
-            if _try(rem, 0, 0, 1):
+            if _finish(rem, jokers, need_sets, need_pair - 1, i):
                 return True
         elif c[i] >= 1 and jokers >= 1:
             rem = c[:]; rem[i] -= 1
-            if _try(rem, 1, 0, 1):
+            if _finish(rem, jokers - 1, need_sets, need_pair - 1, i):
                 return True
     # 2) 刻子
     if need_sets:
-        take = min(c[i], 3)
+        take = c[i] if c[i] < 3 else 3      # 原 min(c[i], 3)：省一次内建调用
         used = 3 - take
         if jokers >= used:
             rem = c[:]; rem[i] -= take
-            if _try(rem, used, 1, 0):
+            if _finish(rem, jokers - used, need_sets - 1, need_pair, i):
                 return True
     # 3) 顺子（仅 万/筒/条，且须在同一花色块内——窗口不能跨到下一花色，
     #    否则会把 e.g. 9w 当 8w 的 i+2 去吞相邻花色的 1b，误拼出假顺子导致假阳性胡）。
@@ -66,7 +69,8 @@ def _finish(c: list[int], jokers: int, need_sets: int, need_pair: int) -> bool:
                     rem[p] -= 1
                 else:
                     used += 1
-            if used <= jokers and _try(rem, used, 1, 0):
+            if used <= jokers and _finish(rem, jokers - used, need_sets - 1,
+                                         need_pair, i):
                 return True
     return False
 

@@ -74,12 +74,16 @@ def is_honor(i: int) -> bool:
     return HONOR_START <= i < BAI  # 东南西北中发（不含白）
 
 
+# 34 种牌 → 花色（0/1/2），字牌与白 = None。**查表替代循环**：
+# 这个函数在向听 DFS / 结构分析的最内层被调用（一次 `decide()` 上百万次），
+# 循环版实测 0.098µs/call vs 查表 0.009µs/call（≈10×）。
+SUIT_OF_34 = tuple(0 if i <= 8 else 1 if i <= 17 else 2 if i <= 26 else None
+                   for i in range(34))
+
+
 def suit_of(i: int) -> int | None:
-    """返回 0/1/2（万/筒/条），字牌/白返回 None。"""
-    for s, (lo, hi) in enumerate(SUIT_RANGES):
-        if lo <= i <= hi:
-            return s
-    return None
+    """返回 0/1/2（万/筒/条），字牌/白返回 None；越界返回 None。"""
+    return SUIT_OF_34[i] if 0 <= i < 34 else None
 
 
 def sort_ids(ids) -> list[int]:
