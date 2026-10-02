@@ -2300,6 +2300,8 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
     top = {t: (_wait_quality(a, melds, pub) if tenpai else _eff_total(a, melds, pub))
            for t, a in keep}
     tmax = max(top.values())
+    skip_white = v8.chain_baotou_skip_white
+    v6_decomp = bool(getattr(v8, "shape_decomp", False))
     # ★ 2026-10-03（用户口径）：「**三向听以上**，在容忍 2 张进张差异的情况下，
     # 优先形状质量和搭子」。远态进张的意义本就模糊（离听牌还远、进张集合会变），
     # 形状/搭子的价值更高；近态（≤2 向听）仍以进张为准。
@@ -2307,9 +2309,33 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
              else v8.chain_band)
     band = [(t, a) for t, a in keep if tmax - top[t] <= _band]
 
+    # ★ 2026-10-03 听牌态**交换率**（用户口径，与副露侧同源）：
+    # 「**有白**的时候，如果切 a 的**爆头进张增量**超过切 a 的**听口损失**，
+    #   就按更容易爆头的方向去切 a。」
+    # ⇒ 带内集合 = { 听口损失 ≤ ΔE } ∪ { 有白 且 爆头摸张增量 ≥ 听口损失 }。
+    # 基准 = **听口最好的那一组**（爆头摸张取该组最大）。
+    # 为什么需要它：`ΔE` 只表达「进张差不多时看形状」，而爆头是**番数**维度 ——
+    # 真服 `a_0188fa30ef04` b3 第3局 `5w334b789t白`+吃123w碰888b：
+    #   弃 4b → 听口 **24** / 爆头摸张 **2**
+    #   弃 5w → 听口 **20** / 爆头摸张 **10**   ← 玄武这么打（= v6 也这么打）
+    # ΔE=0 会让 4b 独占带内、爆头维根本没机会说话 ⇒ 丢 4 张听口换 +8 爆头摸张，
+    # 玄武认为值。v6 的无条件「`-tier` 排最前」又太松（实测 191 手为爆头丢最多
+    # 17 张听口）；**交换率**正好是两者的折中，且副露侧已用同一判据验证过。
+    # 无白时 `n` 恒 0 ⇒ 越不了级 ⇒ 自动退化成 ΔE 带，符合「没有白就没有爆头」。
+    _bt_t = {}
+    if tenpai and getattr(v8, "chain_baotou", False) and counts(ids)[BAI] > 0:
+        from hzbot.strategy.ev import baotou_tier as _bt
+        _bt_t = {t: _bt(a, melds, pub, skip_white=skip_white)[1] for t, a in keep}
+        bn_ref = max([_bt_t[t] for t, _ in keep if top[t] == tmax] or [0])
+        have = {t for t, _ in band}
+        for t, a in keep:
+            if t in have:
+                continue
+            if (_bt_t[t] - bn_ref) >= (tmax - top[t]):   # 爆头摸张增量 ≥ 听口损失
+                band.append((t, a))
+    band = band or [(t, a) for t, a in keep if top[t] == tmax]
+
     # ---- 第 2 层：带内按序比较，每维唯一槽位、无否决权 ----
-    skip_white = v8.chain_baotou_skip_white
-    v6_decomp = bool(getattr(v8, "shape_decomp", False))
 
     def chain_key(t, a):
         k: list = []

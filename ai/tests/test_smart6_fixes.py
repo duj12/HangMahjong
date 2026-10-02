@@ -12,7 +12,8 @@ from hzbot.engine.tiles import ids2codes, parse
 from hzbot.strategy.base import HuCtx
 from hzbot.strategy.claim import ClaimCtx, GangCtx
 from hzbot.strategy.ev import baotou_tier, one_draw_to_any
-from hzbot.strategy.smart import SmartV3Policy, SmartV6No9, SmartV6Policy, _pick_discard_v6
+from hzbot.strategy.smart import (SmartV3Policy, SmartV6No9, SmartV6Policy,
+                                  SmartV8Policy, _pick_discard_v6, _pick_discard_v8)
 
 _Z = [0] * 34
 
@@ -623,3 +624,35 @@ class V6StaleForcedDiscardTest(unittest.TestCase):
         p._forced_expect_melds = 0        # 与当前副露数相符 → 视为「副露真的发生了」
         got = p.decide(self._Stub(L(self._HAND), []))
         self.assertEqual(got["tile"], self._PRESET, "副露数相符时预置值必须照用")
+
+
+class V8TenpaiExchangeRateTest(unittest.TestCase):
+    """听牌态**交换率**（用户 2026-10-03）。
+
+    用户口径：「**有白**的时候，如果切 a 的**爆头进张增量**超过切 a 的**听口损失**，
+    就按更容易爆头的方向去切 a。」
+
+    真服 `a_0188fa30ef04` b3 第3局 `5w334b789t白` + 吃123w/碰888b（**听牌**）：
+
+    | 弃  | 听口存量 | 爆头摸张 |
+    | --- | -------- | -------- |
+    | 4b  | **24**   | 2        |
+    | 5w  | 20       | **10**   |
+
+    ⇒ 弃 5w 损 4 张听口、换 +8 张爆头摸张（8 ≥ 4，交换率成立）⇒ **该弃 5w**
+    （玄武这么打，v6 也这么打）。纯带内（`ΔE=0`）会让 4b 独占带内、爆头维没机会
+    说话，于是丢 4 张听口换爆头这件事根本没被考虑过。
+
+    ⚠️ 判据与副露侧 `claim._v6_candidate_accepted` 的 `(n1 - n0) >= loss` **同源**；
+    无白时 `n` 恒 0 ⇒ 越不了级 ⇒ 自动退回 `ΔE` 带（符合「没有白就没有爆头」）。
+    """
+
+    def test_tenpai_trades_waits_for_baotou_when_the_rate_pays(self):
+        ids = L("5w3b3b4b7t8t9t白")
+        melds = [M("chi:1w2w3w"), M("peng:8b8b8b")]
+        self.assertEqual(
+            ids2codes([_pick_discard_v8(ids, melds, list(_Z),
+                                        v8=SmartV8Policy())])[0], "5w",
+            "听口 20 换爆头摸张 10（+8 ≥ 损 4）⇒ 该弃 5w")
+
+
