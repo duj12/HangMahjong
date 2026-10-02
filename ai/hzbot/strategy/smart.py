@@ -171,13 +171,25 @@ class SmartV3Policy(SmartPolicy):
     enable_baotou_chase = os.environ.get("HZ_NO_BAOTOU") != "1"
     # 副露改听（持白·听牌·吃/碰待牌→仍听朝爆头收敛）后要强制切的最窄进张张
     _forced_discard = None
+    # ★ 2026-10-03：该预置值对应的**期望副露数**（= 副露前的副露数 + 1）。
+    # `decide` 里校验它，副露没吃成就自动弃用 —— 见 `decide` 的说明。
+    _forced_expect_melds = None
 
     def decide(self, board):
-        d = self._forced_discard
-        if d is not None:
+        code = self._forced_discard
+        if code is not None:
             self._forced_discard = None
-            if d in board.my_hand and self._forced_is_sane(board, d):
-                return {"action": "discard", "tile": d}
+            want_melds = self._forced_expect_melds
+            self._forced_expect_melds = None
+            # ★ 2026-10-03：预置值**绑定「期望副露数」** —— 只有副露真的发生了才认。
+            # 副露没吃成时手牌副露数不变 ⇒ 与 `want_melds` 不符 ⇒ 自动弃用，走正常弃牌。
+            # （原来只校验向听的 `_forced_is_sane` 拦不住残留：实测真服 22/714 = 3%
+            #   的弃牌是「上一手没吃成、预置张残留」被盲打的。）
+            if (code in board.my_hand
+                    and (want_melds is None
+                         or len(board.my_melds or ()) == want_melds)
+                    and self._forced_is_sane(board, code)):
+                return {"action": "discard", "tile": code}
         return super().decide(board)
 
     def _forced_is_sane(self, board, code) -> bool:
@@ -243,6 +255,7 @@ class SmartV3Policy(SmartPolicy):
                     if act.get("action") == "chi" and not getattr(self, "enable_chi", True):
                         return None
                     self._forced_discard = dcode
+                    self._forced_expect_melds = len(ctx.melds or ()) + 1
                     return act
         return super().decide_claim(ctx)
 
@@ -472,7 +485,7 @@ class SmartV5Policy(SmartV3Policy):
         只有闲家才追单骑 —— 与 §3 弃牌侧、以及 v3 既有的「非庄才做 k1」同一条口径。
         """
         if self.drift_claim_enabled:
-            act = self._v5_emit(*drift_claim(ctx))
+            act = self._v5_emit(*drift_claim(ctx), want_melds=len(ctx.melds or ()) + 1)
             if act:
                 return act
         # ⚠️ 「副露一口直接进爆头听」是**比七对保护/单骑转化都大的升级** —— 先算出来，
@@ -488,12 +501,12 @@ class SmartV5Policy(SmartV3Policy):
             return None
         if (self.tanki_reform_enabled and not reaches_baotou
                 and not getattr(ctx, "is_dealer", False)):
-            act = self._v5_emit(*reform_to_tanki(ctx))
+            act = self._v5_emit(*reform_to_tanki(ctx), want_melds=len(ctx.melds or ()) + 1)
             if act:
                 return act
         return super().decide_claim(ctx)
 
-    def _v5_emit(self, act, dcode):
+    def _v5_emit(self, act, dcode, want_melds=None):
         """登记 v5 自建的副露动作（吃/碰 + 该强制弃的张），返回要交回引擎的动作。
 
         v5 直接从 `decide_claim` 返回 chi 会绕过父类那句 `enable_chi` 检查，
@@ -504,6 +517,7 @@ class SmartV5Policy(SmartV3Policy):
         if act.get("action") == "chi" and not getattr(self, "enable_chi", True):
             return None
         self._forced_discard = dcode
+        self._forced_expect_melds = want_melds   # 绑定「期望副露数」，防残留（2026-10-03）
         return act
 
     def _k1_decision(self, ctx) -> bool:

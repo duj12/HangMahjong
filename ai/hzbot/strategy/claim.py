@@ -662,7 +662,10 @@ def value_claim_v6(ctx: ClaimCtx) -> dict | None:
                 best = (key, act, dcode)
     if best is None:
         return None
+    # ★ 2026-10-03：绑定「期望副露数」——副露没吃成时手牌副露数不变 ⇒ `decide` 里
+    # 与 `want_melds` 不符 ⇒ 自动弃用预置弃张，走正常弃牌（原来只校验向听，拦不住残留）。
     ctx.v6._forced_discard = best[2]
+    ctx.v6._forced_expect_melds = len(ctx.melds or ()) + 1
     return best[1]
 
 

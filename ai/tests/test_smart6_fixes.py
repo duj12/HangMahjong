@@ -575,3 +575,51 @@ class Smart6FloatFreeWhenEnoughTest(unittest.TestCase):
             else:
                 os.environ["HZ_V6_FLOAT_FREE"] = old
             importlib.reload(sm)
+
+
+class V6StaleForcedDiscardTest(unittest.TestCase):
+    """预置弃张 `_forced_discard` **必须在副露没发生时失效**（2026-10-03 修）。
+
+    背景：`decide_claim` 在**返回时**就把「副露后该切哪张」写进实例，而 net 侧 chi 是
+    **延后**的（`_want_chi` + 吃窗定时器；窗口关/被别人碰走即放弃）→ 副露没吃成时预置值
+    残留，下一回合 `decide` 会**盲打那张**。真服实测 22/714 = **3%** 的弃牌是这么来的。
+
+    修法：预置值绑定「期望副露数」= 副露前的副露数 + 1；`decide` 里校验，不符就弃用。
+    ⚠️ 用例必须用**合法但不是正常弃张**的预置值（切它仍是最小向听 → 旧的
+    `_forced_is_sane` 会放行），否则测不出新加的那道守卫。
+    """
+
+    class _Stub:
+        """最小 board 桩：`decide` 读 `my_hand`（**牌码**）/`my_melds`/`catch_play`。"""
+
+        def __init__(self, hand_ids, melds):
+            self.my_hand = ids2codes(list(hand_ids))     # board 侧一律是**牌码**
+            self.my_melds = list(melds)
+            self.drawn_tile = None
+            self.catch_play = False
+
+        def is_my_turn(self):
+            return True
+
+        def visible_counts(self):
+            return [0] * 34
+
+    _HAND = "1w2w3w4w5w6w7w8w9w1t1t1t2t东"        # 14 张、门清；正常弃张 = 东
+    _PRESET = "2t"                                 # 合法（切它仍最小向听）但不是正常弃张
+
+    def test_stale_preset_dropped_when_claim_did_not_happen(self):
+        p = SmartV6Policy()
+        hand = L(self._HAND)
+        self.assertEqual(p.decide(self._Stub(hand, []))["tile"], "东")   # 正常弃张
+        p._forced_discard = self._PRESET
+        p._forced_expect_melds = 1        # 「吃了之后」的预置值
+        got = p.decide(self._Stub(hand, []))                 # 副露数仍 0 → 吃没成
+        self.assertNotEqual(got["tile"], self._PRESET, "副露没成时不许盲打预置张")
+        self.assertIsNone(p._forced_discard, "残留的预置值要被清掉")
+
+    def test_preset_honored_when_melds_match(self):
+        p = SmartV6Policy()
+        p._forced_discard = self._PRESET
+        p._forced_expect_melds = 0        # 与当前副露数相符 → 视为「副露真的发生了」
+        got = p.decide(self._Stub(L(self._HAND), []))
+        self.assertEqual(got["tile"], self._PRESET, "副露数相符时预置值必须照用")
