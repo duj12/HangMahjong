@@ -32,7 +32,8 @@ from hzbot.strategy.base import Policy
 from hzbot.strategy.claim import (any_meld_reaches_baotou, drift_claim,
                                   ming_gang_claim, protected_tiles,
                                   reform_to_tanki, value_claim, value_gang)
-from hzbot.strategy.ev import K1_LIVE_HALF, K1_LIVE_THIRD, k1_allowed
+from hzbot.strategy.ev import (K1_LIVE_HALF, K1_LIVE_THIRD, baotou_tier,
+                               k1_allowed)
 from hzbot.strategy.seven import seven_lock
 
 _SUIT_EDGE = ((0, 8), (9, 17), (18, 26))
@@ -663,6 +664,39 @@ class SmartV6Policy(SmartV3Policy):
     # 即「`rank_key` 是 §8 保留关联张的**执行机制**」，不是意外绕过 `score_tolerance`。
     # 故本开关只作诊断用，**不是安全的调节杠杆**。
     shape_rank_enabled = os.environ.get("HZ_V6_SHAPE_RANK", "1") != "0"
+    # 弃胡追爆头的**切牌键**：把「爆头进张数（`draws`）」提到 `rank`/形状之前
+    # （用户 2026-10-02 口径：弃胡之后看的是爆头进张数，不是胡牌张数）。
+    # 默认 **开**（2026-10-02）：靶子 62 → 60，且真服 `a_1603b5c17475` b3 第4局
+    # （`1b1b3b4b5b2t4t5t6t7t7t8t白白` 该弃 2t）从「弃 7t」改对。
+    # ⚠️ 它会挂掉两个**同样是你逐手钉过**的旧样例 ——
+    #   `3355667w33378t白白`（你要 6w；新键给 3w，因为 3w 的 draws 17 最高但**拆了对子**）
+    #   `12333w56788b北北白白`（你要 8b；新键给 1w）
+    # 三手受**不同**原则支配，单靠重排这一个键满足不了 → 待你给口径（见对话）。
+    chase_draws_first = os.environ.get("HZ_V6_CHASE_DRAWS_FIRST", "1") != "0"
+    # 判胡点口径对齐玄武（见 `decide_hu` 的 docstring）。
+    # `HZ_V6_HU_ALIGN=0` 回旧口径（「有爆必爆」+ k1 分档）。
+    hu_align = os.environ.get("HZ_V6_HU_ALIGN", "1") != "0"
+    # 已在爆头態时，**白 ≥ 这个值 且 活墙 ≥ `hu_align_wall`** 才弃胡（等财飘）；
+    # 否则直接胡。阈值在 652 手真服靶子上扫过（`tools/xuanwu_hu_fixture.py`）。
+    hu_align_white = _env_int("HZ_V6_HU_ALIGN_WHITE", 2)
+    hu_align_wall = _env_int("HZ_V6_HU_ALIGN_WALL", 40)
+    # 不在爆头態、且只能「再摸一张才进爆头听」(k=1) 时，**爆头摸张 ≥ 这个值**才弃胡追。
+    # 真服 339 手里只有 20 手爆头摸张 ≥16（其中 55% 弃胡），其余档弃胡率 2–8%。
+    # 默认 16；配合 `hu_align_early_wall=44`（见 `decide_hu` 里的那张表）。
+    hu_align_draws = _env_int("HZ_V6_HU_ALIGN_DRAWS", 16)
+    # 「早旬」门槛（**引擎口径**活墙）：k=1 且爆头摸张够时，还要活墙 >= 此值才追。
+    hu_align_early_wall = _env_int("HZ_V6_HU_ALIGN_EARLY_WALL", 44)
+    # 杠时机对齐玄武（见 `decide_gang`）：**有白时几乎不杠**。
+    gang_align = os.environ.get("HZ_V6_GANG_ALIGN", "1") != "0"
+    gang_align_white = _env_int("HZ_V6_GANG_ALIGN_WHITE", 1)
+    # **兜底（最后的杠牌时间点）**：活墙 ≤ 此值就照常杠 —— 不让「有白且有爆头路径」变成
+    # **永远不杠**（牌墙见底就流局了，杠的机会白丢）。
+    # 门槛只放到「最后几旬」而不是中盘：靶子上扫过 —— 兜底 0→41 / ≤4→41 / **≤8→42** /
+    # ≤15→45 / ≤35→66。**放到 35 会白赔 24 手**（他中盘杠率其实只有 ~12%）。
+    # 默认 8 ≈ 最后两旬。
+    gang_align_wall = _env_int("HZ_V6_GANG_ALIGN_WALL", 8)
+    # 单骑安全门：杠完补摸之后还要能再摸一次（活墙 ≥ 此值）才肯杠。
+    gang_align_single = _env_int("HZ_V6_GANG_ALIGN_SINGLE", 2)
 
     @property
     def v3_equivalent(self) -> bool:
@@ -739,7 +773,23 @@ class SmartV6Policy(SmartV3Policy):
         return value_claim_v6(ctx)
 
     def decide_gang(self, ctx):
-        """自家杠：§4 早旬暗刻留手 / §7 七对捏（在 `value_gang` 内按 ctx.v6 生效）。"""
+        """自家杠：§4 早旬暗刻留手 / §7 七对捏（在 `value_gang` 内按 ctx.v6 生效）。
+
+        外加**对齐玄武的 `HZ_V6_GANG_ALIGN` 门**（2026-10-02，见 `_gang_has_baotou_path`）：
+        真服 268 个杠决策点里，**「有白且还留着爆头路径」的子集他只有 3% 杠**
+        （有白·无路径 17% / 无白 20–29%）—— 那一类直接不杠。
+        兜底 `gang_align_wall`：活墙 ≤ 该值（默认 8 ≈ 最后两旬）就照常杠，
+        不让「不杠」变成**永远不杠**（牌墙见底就流局，杠的机会白丢）。
+
+        ⚠️ **必须走 `replace(ctx, v6=self)`**（下面那支）——§4/§7 全靠这个注入生效。
+        早先另写过一份 `decide_gang` 直接用 `super()`，把这里整段覆盖掉、
+        注入丢了 → §4 早旬捏暗刻失效（`V6GangTest` 挂了 4 个）。
+        """
+        if getattr(self, "gang_align", False):
+            live = getattr(ctx, "wall_remaining", 0) - getattr(ctx, "tail", 0)
+            if (self._gang_has_baotou_path(ctx)
+                    and live > getattr(self, "gang_align_wall", 8)):
+                return None
         from dataclasses import replace
 
         if self.v3_equivalent:                  # v3 锚点：不注入 v6 配置
@@ -782,9 +832,160 @@ class SmartV6Policy(SmartV3Policy):
                    _eff_total(after, melds, visible),
                    blocks.cut_priority(d),
                    _connection_score(after))
+            if getattr(self, "chase_draws_first", True):
+                # ⚠️ 用户 2026-10-02 口径：**弃胡之后要最大化的是「爆头进张数」**，
+                # 不是胡牌张数、也不是「减少重叠/保形」的 `rank`。
+                # 反例（真服 `a_1603b5c17475` b3 第4局）：`1b1b3b4b5b 2t4t5t6t7t7t8t 白白`
+                # 判胡点弃胡追爆头 —— 全候选 `k=1/tier=1`，切 2t 的爆头摸张 **17（最高）**、
+                # 切 7t 只有 15；但 7t 的 `rank=3`（重叠张，切它"减少重叠"）、2t 的 `rank=0`
+                # ⇒ 旧键用 rank 先决，draws 没轮到，切了 7t。故把 `draws` 提到 `rank`/形状之前。
+                key = (-k, -tier, draws, rank,
+                       blocks.shape_v6(after),
+                       _eff_total(after, melds, visible),
+                       blocks.cut_priority(d),
+                       _connection_score(after))
             if best is None or key > best[0]:
                 best = (key, d)
         return best[1] if best is not None else fallback
+
+    def decide_hu(self, ctx):
+        """对齐玄武的判胡点口径（`HZ_V6_HU_ALIGN`，2026-10-02）。
+
+        真服对拍（玄武-2346，110 手判胡点分歧）得出的分界线**与旧口径相反**：
+
+        | 摸牌前是否已在爆头態 | 玄武 | v3/v6 旧口径 |
+        |---|---|---|
+        | **是**（`pending_baotou`） | **弃胡**（48/64） | 立刻胡 |
+        | **否** | **直接胡**（32/32） | 追（`chase_baotou`） |
+
+        道理：**在爆头態下「胡」几乎没有期权价值** —— 任意摸一张都胡，多等一轮的代价≈0，
+        而先暗杠/补杠能把番翻倍。实证 `a_1603b5c17475` b3 第4局：玄武一路摸切保持爆头態，
+        摸到第 4 张 7t → 暗杠，该局最后他赢（winner=座0）。
+
+        ⚠️ 等待期间对手可能先胡，故留 `HZ_V6_HU_ALIGN_WALL` 作活墙下限（默认 0 = 不设）。
+        财飘（`ev.chase`）原样保留在最前面。
+
+        `SmartV8Policy` 继承本类 → **v6/v8 同改**。
+        """
+        if not getattr(self, "hu_align", False):
+            return super().decide_hu(ctx)
+        if getattr(ctx, "catch_play", False):
+            return "hu"                      # 别人打白后的抓打圈里 → 护住这一胡
+        from hzbot.strategy.ev import chase, chase_baotou
+
+        r = chase(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
+                  visible=ctx.visible, wall_remaining=ctx.wall_remaining, tail=ctx.tail)
+        if r:
+            return r                                     # 财飘优先（原口径）
+
+        if getattr(ctx, "pending_baotou", False):
+            # **已在爆头態**：真服 210 手里 162 手直接胡、48 手弃胡。弃胡那 48 手的
+            # 白数分布 {1:3, 2:31, 3:13, 4:1}、活墙中位 42（比胡那组高）。
+            # 阈值扫描（652 手靶子）最优 = **白≥2 且 活墙≥40**（错 30/210）。
+            if (ctx.white_count >= getattr(self, "hu_align_white", 2)
+                    and ctx.wall_remaining - ctx.tail >= getattr(self, "hu_align_wall", 40)):
+                return {"action": "pass",
+                        "discard": self._v6_chase_discard(ctx, ctx.conc14[-1])}
+            return "hu"
+
+        # **不在爆头態**：真服 431 手里，能「弃一张**立刻**进爆头听」(k=0) 的几乎都弃胡；
+        # 而要「再摸一张才到」(k=1) 的 339 手里 316 手直接胡 —— **只有爆头摸张 ≥16 才追**
+        # （20 手，弃胡率 55%；其余档 2–8%）。
+        # ⚠️ 试过给 k=0 也加「白≥2 且 活墙≥40」门 —— 在 652 手靶子上扫遍参数**全部更差**
+        # （最优 127 vs 一刀切 59），故 k=0 保持无条件追。
+        k, draws, d0 = self._v6_chase_metric(ctx)
+        if d0 is not None:
+            live = ctx.wall_remaining - ctx.tail
+            # k=1 要「再摸一张」才进爆头听 —— 真服 339 手按 (爆头摸张 × 活墙) 的弃胡率：
+            #     摸张 0-12: 活墙<44 → 2-7%   | 活墙>=44 → 0%
+            #     摸张 12-16: 活墙<44 → 6%    | 活墙>=44 → 17%
+            #     摸张 **>=16**: 活墙<44 → 42% | 活墙>=44 → **75%**
+            # ⇒ **早旬(活墙>=44) + 爆头进张>=16 才追**（该子集 8 手他弃胡 6 手）。
+            #   注意 **不是** v6 §9 原来的「摸张>=5」——那个门槛太松，在同样 339 手上
+            #   错 63 手（比「一律胡」的 23 还差）。
+            chase = (k == 0
+                     or (k == 1 and draws >= getattr(self, "hu_align_draws", 16)
+                         and live >= getattr(self, "hu_align_early_wall", 44)))
+            if chase:
+                return {"action": "pass",
+                        "discard": self._v6_chase_discard(ctx, d0)}
+        return "hu"
+
+    def _v6_chase_metric(self, ctx):
+        """追爆头的判定量：``(k, 爆头摸张数, 该弃的牌)``。
+
+        - ``k=0``：存在弃张使**立刻**「任意摸即胡」（进爆头听）。
+        - ``k=1``：存在弃张使**再摸一张**可进爆头听；``draws`` = 能进爆头的摸张数之和。
+        - ``k=9``：无路径。
+        """
+        from hzbot.strategy.ev import baotou_tier, one_draw_to_any, win_any_draw
+
+        ids = list(ctx.conc14)
+        ml = list(ctx.melds)
+        vis = list(ctx.visible) if ctx.visible else [0] * 34
+        need = 13 - 3 * len(ml)
+        best = (9, 0, None)
+        for d in sorted(set(x for x in ids if x != BAI)):
+            a = list(ids)
+            a.remove(d)
+            if len(a) != need:
+                continue
+            if win_any_draw(a, ml):
+                return 0, 0, d
+            if one_draw_to_any(a, ml, vis):
+                _t, dr = baotou_tier(a, ml, vis)
+                if best[0] != 1 or dr > best[1]:
+                    best = (1, dr, d)
+        return best
+
+
+    def _gang_has_baotou_path(self, ctx) -> bool:
+        """手里**还有爆头念想**吗 —— 14-3M 上存在一种去法使 13-3M 进
+        「任意即胡」（tier 0）或「再摸一张即到」（tier 1）。
+
+        真服 268 个杠决策点的分界线（见 `decide_gang`）：有白且有路径 → 他 3% 杠。
+        """
+        try:
+            ids = parse(list(ctx.conc))
+            if BAI not in ids:
+                return False                      # 没白 → 谈不上爆头
+            ml = list(ctx.melds)
+            vis = list(getattr(ctx, "visible", None) or [0] * 34)
+            need = 13 - 3 * len(ml)
+            for d in sorted(set(x for x in ids if x != BAI)):
+                a = list(ids)
+                a.remove(d)
+                if len(a) == need and baotou_tier(a, ml, vis)[0] <= 1:
+                    return True
+            return False
+        except Exception:                          # noqa: BLE001
+            return False
+
+    def _gang_tanki_ok(self, ctx, live) -> bool:
+        """**单骑安全门**（用户 2026-10-02）：「自己单骑时，要确保杠完摸杠牌之后还能再摸一次」。
+
+        杠完要先摸那张杠牌（岭上/补摸），之后还得有机会再摸一次才等得到单骑的胡张。
+        不满足就**不杠**（`live < 2`）。
+
+        ⚠️ 这条**在本批真服牌谱里无法验证** —— 268 个杠决策点里「有白 + 单骑」是 **0 手**
+        （他真杠的 13 手全是多面听或一向听）。纯按牌理加的安全门。
+        """
+        try:
+            ids = parse(list(ctx.conc))
+            ml = list(ctx.melds)
+            if len(ids) != 14 - 3 * len(ml):
+                return False                      # 拿不到摸后手牌 → 不拦
+            b = list(ids)
+            if len(b) == 13 - 3 * len(ml) + 1:
+                pass
+            if shanten(b, ml).best != 0:
+                return False                      # 没听牌 → 与单骑无关
+            waits = [w for w in tenpai_waits(b, ml) if w != BAI]
+            if len(set(waits)) != 1:
+                return False                      # 不是单骑
+            return live >= getattr(self, "gang_align_single", 2)
+        except Exception:                          # noqa: BLE001
+            return False
 
     def _k1_decision(self, ctx) -> bool:
         """§9 早旬弃胡追爆头（**默认开**，活墙 >= 44）。

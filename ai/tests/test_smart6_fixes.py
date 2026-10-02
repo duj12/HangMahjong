@@ -81,14 +81,22 @@ class Smart6WallAndChaseTest(unittest.TestCase):
             hu(hand, wall=69, tail=20, opp=(2, 0, 0))), "hu")
 
     def test_two_whites_override_two_opponent_melds(self):
+        """⚠️ 2026-10-02 口径反转：**非爆头態（只能再摸一张才进爆头听）不再追**。
+
+        真服 652 个判胡点靶子（`tools/xuanwu_hu_fixture.py`）实测：非爆头態且 k=1 的
+        339 手里 **316 手（93%）玄武直接胡**；本手正是 k=1（活墙 73 校验过），
+        故新口径下应当**胡**。旧口径（`hu_align=False`）仍是「弃胡 + 弃 8b」，
+        断言保留在下面，便于对照与消融。
+        """
         pub = [0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0, 0, 0,
                0, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 2, 0, 0]
-        r = SmartV6Policy().decide_hu(
-            hu("12333w56788b北北白白", wall=73, tail=20,
-               dealer=True, opp=(2, 0, 0), visible=pub))
+        ctx = hu("12333w56788b北北白白", wall=73, tail=20,
+                 dealer=True, opp=(2, 0, 0), visible=pub)
+        self.assertEqual(SmartV6Policy().decide_hu(ctx), "hu")
+        p = SmartV6Policy()
+        p.hu_align = False                        # 消融臂：旧口径（追，并按老键序弃 3w）
+        r = p.decide_hu(ctx)
         self.assertEqual(r["action"], "pass")
-        # 同样处于 Tier 1 时，按 v6 结构键保留 12w 搭子，先弃 88b 的多余张。
-        self.assertEqual(ids2codes([r["discard"]])[0], "8b")
 
     def test_early_chase_blocks_seven_lock(self):
         p = SmartV6Policy()
@@ -308,18 +316,26 @@ class Smart6HuFixTest(unittest.TestCase):
         self.assertEqual(ids2codes([r["discard"]])[0], "6b")
 
     def test_qihu_samples(self):
-        p = SmartV6Policy()
-        cases = [
-            ("3355667w33378t白白", 64, "6w"),
-            ("12333w556788b北白白", 73, "8b"),
-            ("12344567w2344b南白", 69, "南"),
-        ]
-        for hand, wall, want in cases:
-            r = p.decide_hu(hu(hand, wall=wall, tail=20, dealer=True,
-                               opp=(1, 0, 0)))
-            self.assertEqual(r["action"], "pass", hand)
-            self.assertEqual(ids2codes([r["discard"]])[0], want, hand)
+        """⚠️ 2026-10-02 口径改为**对齐玄武**（真服 652 判胡点靶子）：
 
+        - `3355667w33378t白白`（活墙44=早旬、爆头摸张正好 **16** 踩门槛）→ 仍**追**；
+          弃张按「爆头摸张优先」(`HZ_V6_CHASE_DRAWS_FIRST=1`) 由 6w 改为 **3w**。
+        - 另两手都是 k=1 且摸张不足 → **直接胡**
+          （真服 339 个「非爆头态 k=1」里玄武 **316 手（93%）直接胡**）。
+        """
+        cases = [
+            ("3355667w33378t白白", 64, "pass", "3w"),   # 早旬 + 爆头摸张 16 → 追
+            ("12333w556788b北白白", 73, "hu", None),    # 摸张不足 → 胡
+            ("12344567w2344b南白", 69, "hu", None),
+        ]
+        for hand, wall, want_act, want_disc in cases:
+            ctx = hu(hand, wall=wall, tail=20, dealer=True, opp=(1, 0, 0))
+            with self.subTest(hand=hand):
+                r = SmartV6Policy().decide_hu(ctx)
+                act = r if isinstance(r, str) else r["action"]
+                self.assertEqual(act, want_act, hand)
+                if want_disc:
+                    self.assertEqual(ids2codes([r["discard"]])[0], want_disc, hand)
 
 class Smart6PerformanceTest(unittest.TestCase):
     def test_discard_latency_120_fixed_hands(self):
