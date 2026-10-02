@@ -49,7 +49,7 @@ from hzbot.strategy.smart import (SmartPolicy, SmartV3Policy, SmartV5NoDrift,  #
                                   SmartV5Policy, SmartV6No1, SmartV6No2,
                                   SmartV6No3, SmartV6No4, SmartV6No5, SmartV6No6,
                                   SmartV6No7, SmartV6No8, SmartV6No9,
-                                  SmartV6Policy)
+                                  SmartV6Policy, SmartV8Policy)
 
 # 基准策略表（显式列出，不 import hzbot.main —— 它经 net.lifecycle 拖进 httpx 依赖）
 BASE_POLICIES = {
@@ -57,6 +57,7 @@ BASE_POLICIES = {
     "smart5n7": SmartV5NoSevenLock, "smart5d7": SmartV5NoSevenDiscard,
     "smart5tk": SmartV5NoTanki, "smart5k1": SmartV5NoK1, "smart5df": SmartV5NoDrift,
     "smart6": SmartV6Policy,
+    "smart8": SmartV8Policy,
     "smart6n1": SmartV6No1, "smart6n2": SmartV6No2, "smart6n3": SmartV6No3,
     "smart6n4": SmartV6No4, "smart6n5": SmartV6No5, "smart6n6": SmartV6No6,
     "smart6n7": SmartV6No7, "smart6n8": SmartV6No8, "smart6n9": SmartV6No9,

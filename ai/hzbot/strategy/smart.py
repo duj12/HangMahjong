@@ -110,11 +110,12 @@ class SmartPolicy(Policy):
         melds = list(board.my_melds)
         pub = _pub_counts(board)
         hold = (protected_tiles(hand, melds, protect_all_quads=(
-                    self._discard_eff() == "v6"))
+                    self._discard_eff() in ("v6", "v8")))
                 if getattr(self, "hold_quad", True) else set())
         eff = self._discard_eff()
         fn = {"v2": _pick_discard_v2, "v3": _pick_discard_v3, "v4": _pick_discard_v4,
-              "v5": _pick_discard_v5, "v6": _pick_discard_v6}[eff]
+              "v5": _pick_discard_v5, "v6": _pick_discard_v6,
+              "v8": _pick_discard_v8}[eff]
         t = fn(ids, melds, pub, hold, ctx=self._mortal_pick(board),
                shape=getattr(self, "shape_key", True), **self._discard_kwargs(board))
         if t is None:
@@ -892,6 +893,49 @@ class SmartV6No9(SmartV6Policy):
 
     name = "smart6n9"
     early_chase_enabled = False
+
+
+class SmartV8Policy(SmartV6Policy):
+    """迭代 v8（用户 2026-10-02 口径）：**v6 的副露 / 杠 / 判胡 + 全新的弃牌主键链**。
+
+    只换弃牌那一层（`_pick_discard_v8`），其余全部继承 v6 —— 这样 bench 上
+    「v8 vs v6」的差就是**主键链本身的净效果**。
+
+    弃牌从「两级：rank_key 硬筛 → 组内比主键+容差」改成一条**显式主键链**：
+
+    - 第 1 层（**唯一**有权淘汰候选的维度）：非听＝进张 `_eff_total`，听牌＝听口 `_wait_quality`；
+      只有 `E_max − E(t) > ΔE`（`HZ_V8_BAND`，单位＝张）的候选被淘汰。
+    - 第 2 层（**带内**按序，每维唯一槽位、无否决权）：
+      番数潜力 → 形状质量 → 保块数 → 孤张vs关联张 → 弃张优先级 → 结构分。
+
+    `ΔE` 于是成了**唯一的取向旋钮**：`0`→纯进张（形状只在完全打平时说话），
+    越大越偏形状。设计、诊断与真服实测见 `docs/DISCARD_CHAIN.md`。
+    """
+
+    name = "smart8"
+    efficiency = "v8"
+    # ΔE：容差带宽度，单位＝存量加权有效张（`_eff_total` 的单位）。
+    # 默认 **0**（用户 2026-10-02 定）：切牌按「纯进张」→ 形状/番数只在进张**完全打平**时说话。
+    # 依据：真服 100 场×16 局，`ΔE=0` 相对 v6 胡率 **+2.0pp**（25.9% vs 23.9%），
+    # 而 `ΔE=1` 相对 v6 持平（24.8% vs 24.9%）—— 即默认值取 0 才真正扳回「拿胡率换爆头」。
+    # 另：决策级损失上界恒等于 ΔE（7843 个真服决策点实测 max 损 20→0/1）。
+    chain_band = _env_int("HZ_V8_BAND", 0)
+    # 2.1 番数潜力（爆头 tier / 摸张）是否进链
+    chain_baotou = os.environ.get("HZ_V8_BAOTOU", "1") != "0"
+    # **不把「摸白」算成爆头进张**（用户 2026-10-01 口径；见 DISCARD_CHAIN §12）
+    chain_baotou_skip_white = os.environ.get("HZ_V8_BAOTOU_SKIP_WHITE", "1") != "0"
+    # 2.2 形状质量（良形受入 / 改良 / −重复）
+    chain_shape_terms = os.environ.get("HZ_V8_SHAPE", "1") != "0"
+    # 2.3 保块数（面子 / 刻子 / 延伸张 / 活对子）
+    chain_keep_blocks = os.environ.get("HZ_V8_BLOCKS", "1") != "0"
+    # 2.4 孤张 vs 关联张（§8 本意）
+    chain_connect = os.environ.get("HZ_V8_CONNECT", "1") != "0"
+
+    def _discard_eff(self) -> str:
+        return "v3" if self.v3_equivalent else "v8"
+
+    def _discard_kwargs(self, board=None):
+        return {} if self.v3_equivalent else {"v8": self}
 
 
 class SmartPolicyControl(SmartPolicy):
@@ -1952,6 +1996,88 @@ def _pick_discard_v6(ids, melds, pub, hold=None, ctx=None, shape=None, v6=None,
                     and blocks.cut_priority(seven_t) >= blocks.cut_priority(normal_t)):
                 return seven_t
     return normal_t
+
+
+# ---- v8 弃牌：显式主键链 + 进张容差带（2026-10-02；设计见 docs/DISCARD_CHAIN.md）----
+# 取代 v3/v6 的「两级：rank_key 硬筛 → 组内比主键+容差」。那个结构的病根是
+# `rank_key` 在 `_pick_discard_v3` 里走 `max(元组)` = **字典序一票否决**，
+# 于是「保面子/保延伸/保搭子」能淘汰进张明显更好的候选（用户 b9/b8 两例）。
+# v8 把它改成：**链顶唯一**（进张 / 听口），其余维度只在 ΔE 带内按序比较。
+
+def _v8_keep_blocks(t, ids, after, melds, pub, v6_decomp=True):
+    """2.3 保块数（高者优先）：不拆面子 → 不破刻子 → 不丢延伸张 → 保活对子。"""
+    return (-int(_reduces_faces(t, after, v6_decomp)),      # 面子块数不减
+            -int(_breaks_trip(t, after, v6_decomp)),        # 刻子不拆（§5）
+            -int(_extends_trip(t, after)
+                 and _ext_worthy(ids, melds, t, v6_decomp)),  # 延伸张（缺块/缺将才护）
+            _live_pairs(after, pub))                        # 活对子（§3：碰可碰三家）
+
+
+def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
+    """(v8) 弃牌主键链：第 1 层＝唯一有权淘汰的维度（进张/听口）+ ΔE 容差带；
+    第 2 层＝带内按序（番数潜力 → 形状质量 → 保块数 → 孤张vs关联张 → 弃张优先级 → 结构分）。
+
+    与 v3/v6 的分歧**只有**「怎么在同一个向听桶里选」。硬约束（向听最小、永不出财神、
+    抓打圈、protected）与 v3 完全一致。``v8=None`` 时退化为纯 v3。
+
+    与 v6 的两处刻意不同（见 docs/DISCARD_CHAIN.md §11–§13）：
+    - **爆头不再排在听口之前**：v6 的听牌键第一位是 `(-爆头tier, 摸张)`，
+      实测让 191/6166 手为爆头丢掉最多 17 张听张；v8 把它降进带内（§2.1）。
+    - **不把「摸白」算成爆头进张**（`chain_baotou_skip_white`）：白不可见
+      （永不出现在副露、真服 93.7% 局面河里无白），v6 等于把对手手里的白也算成自己的摸张。
+    """
+    if v8 is None:
+        return _pick_discard_v3(ids, melds, pub, hold, ctx, shape)
+    m = len(melds)
+    held = set(hold or ())
+    cands = [t for t in sorted(set(ids)) if t != BAI and t not in held]
+    if not cands:                       # 只剩保护张/财神 → 解除保护兜底
+        cands = [t for t in sorted(set(ids)) if t != BAI]
+    if not cands:
+        return ids[-1] if ids else None
+    best = 1 << 30
+    keep = []
+    for t in cands:
+        after = ids[:]
+        after.remove(t)
+        if len(after) != 13 - 3 * m:
+            continue
+        s = shanten(after, melds).best
+        if s < best:
+            best, keep = s, [(t, after)]
+        elif s == best:
+            keep.append((t, after))
+    if not keep:
+        return cands[0]
+
+    tenpai = best == 0
+    # ---- 第 1 层（链顶，唯一有权淘汰）：非听＝进张，听牌＝听口 ----
+    top = {t: (_wait_quality(a, melds, pub) if tenpai else _eff_total(a, melds, pub))
+           for t, a in keep}
+    tmax = max(top.values())
+    band = [(t, a) for t, a in keep if tmax - top[t] <= v8.chain_band]
+
+    # ---- 第 2 层：带内按序比较，每维唯一槽位、无否决权 ----
+    skip_white = v8.chain_baotou_skip_white
+    v6_decomp = bool(getattr(v8, "shape_decomp", False))
+
+    def chain_key(t, a):
+        k: list = []
+        if v8.chain_baotou:                                  # 2.1 番数潜力
+            from hzbot.strategy.ev import baotou_tier as _bt
+            bt, bn = _bt(a, melds, pub, skip_white=skip_white)
+            k += [-bt, bn]                                   # tier 越小越好、摸张越多越好
+        if v8.chain_shape_terms:                             # 2.2 形状质量
+            k += list(_shape_terms(a, melds, pub))
+        if v8.chain_keep_blocks:                             # 2.3 保块数
+            k.append(_v8_keep_blocks(t, ids, a, melds, pub, v6_decomp))
+        if v8.chain_connect:                                 # 2.4 孤张 vs 关联张（§8 本意）
+            k.append(_connection_score(a))
+        k.append(blocks.cut_priority(t))                     # 2.5 弃张优先级
+        k.append(_struct_score(a, pub))                      # 2.6 末位兜底
+        return tuple(k)
+
+    return max(band, key=lambda kv: chain_key(kv[0], kv[1]))[0]
 
 
 def _meld_cache_key(melds):

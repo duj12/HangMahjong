@@ -226,7 +226,7 @@ def one_draw_to_any(conc_ids, melds, visible=()) -> bool:
 
 
 @lru_cache(maxsize=4096)
-def _baotou_tier_cached(ids_key, meld_key, visible_key):
+def _baotou_tier_cached(ids_key, meld_key, visible_key, skip_white=False):
     conc_ids = list(ids_key)
     melds = [{"kind": k, "tiles": list(tiles)} for k, tiles in meld_key]
     if win_any_draw(conc_ids, melds):
@@ -235,8 +235,17 @@ def _baotou_tier_cached(ids_key, meld_key, visible_key):
     if len(conc_ids) != need:
         return 2, 0
     base = counts(conc_ids)
+    # `skip_white`：不把「摸白 → 弃一张 → 爆头」这条路径算成爆头进张。
+    # 用户 2026-10-02 口径：白（财神）**不可见**（永不出现在副露里，唯一来源是河，
+    # 而真服 93.7% 的局面河里一张白都没有）→ `left(白)=4−可见−自持` 把对手手里的白
+    # 也算成自己能摸到的，系统性高估。此路径一关，**tier 1 就要求手里有白**，
+    # 顺带得到一条快路径（下面）。
+    if skip_white and base[BAI] == 0:
+        return 2, 0
     total = 0
     for t in range(34):
+        if skip_white and t == BAI:
+            continue
         left = 4 - visible_key[t] - base[t]
         if left <= 0:
             continue
@@ -257,18 +266,21 @@ def _baotou_tier_cached(ids_key, meld_key, visible_key):
     return (1, total) if total else (2, 0)
 
 
-def baotou_tier(conc_ids, melds, visible=()):
+def baotou_tier(conc_ids, melds, visible=(), skip_white=False):
     """爆头潜力的三档度量，返回 ``(tier, 加权摸张数)``。
 
     - **Tier 0**：当前暗牌已是「摸任意即胡」→ 摸张数 = 全活墙（无意义，返回 0）。
     - **Tier 1**：存在未绝摸张 `w`，摸到后弃一张即「摸任意即胡」→ 返回可用的摸张数之和。
     - **Tier 2**：无明确路径。
 
+    ``skip_white=True``：**不把「摸白」当作爆头进张**（用户 2026-10-02 口径，
+    白不可见 → 高估可用张数；见 `ai/docs/DISCARD_CHAIN.md` §12）。默认 False = 旧口径。
+
     v6 的 §1（同级副露）/ §3（对子）/ §6（碰门）/ §9（早旬弃胡）
     共用同一判据 —— 分散写会漂移。
     """
     return _baotou_tier_cached(tuple(conc_ids), _meld_cache_key(melds),
-                               _visible_tuple(visible))
+                               _visible_tuple(visible), skip_white)
     if win_any_draw(conc_ids, melds):
         return 0, 0
     need = 13 - 3 * len(melds or ())

@@ -25,7 +25,7 @@ from hzbot.strategy.smart import (SmartPolicy, SmartV3Policy, SmartV5NoDrift,
                                   SmartV5NoSevenLock, SmartV5NoTanki, SmartV5Policy,
                                   SmartV6No1, SmartV6No2, SmartV6No3, SmartV6No4,
                                   SmartV6No5, SmartV6No6, SmartV6No7, SmartV6No8,
-                                  SmartV6No9, SmartV6Policy)
+                                  SmartV6No9, SmartV6Policy, SmartV8Policy)
 
 POLICIES: dict[str, type[Policy]] = {
     "baseline": BaselinePolicy,
@@ -53,6 +53,9 @@ POLICIES: dict[str, type[Policy]] = {
     "smart6n7": SmartV6No7,             # 关 §7 七对/豪七
     "smart6n8": SmartV6No8,             # 关 §8 自持关联张
     "smart6n9": SmartV6No9,             # 关 §9 早旬弃胡
+    # smart8（v6 的副露/杠/判胡 + 全新弃牌**主键链**；ΔE=HZ_V8_BAND）
+    # 设计/诊断/真服实测见 ai/docs/DISCARD_CHAIN.md
+    "smart8": SmartV8Policy,
     # 旧名兼容别名
     "hz": HzPolicy,
     "smart": SmartPolicy,
