@@ -1362,6 +1362,33 @@ class GamePlayer:
             self._window_busy = False
 
     # ---- 决策 ----
+    def _pending_baotou_now(self) -> bool:
+        """**就地重算** `pending_baotou`：摸前的 13-3M 暗牌是否已「摸任意即胡」。
+
+        与 `replay_compare.v3_decide` 的公式**逐字一致**（`hand − 刚摸` 再 `win_any_draw`），
+        所以离线重放与真服行为不会再分叉。
+
+        ⚠️ **不要用缓存的 `self._baotou`**：`_on_snapshot` 每次快照都把它刷成服务端的
+        `god.baotou`（`self._baotou = bool(board.baotou)` 在 `if begin/else` 之外），
+        而真服该字段偶发不给 True → 会把「摸前已爆头」误判成 False →
+        `decide_hu` 落到「非爆头态 k=0」那条 → **该胡的没胡**。
+        """
+        from hzbot.engine.eval_hand import win_any_draw
+
+        try:
+            ids = parse(list(self.hand))
+        except Exception:                                          # noqa: BLE001
+            return False
+        pre = 13 - 3 * len(self.melds or ())
+        if len(ids) != pre + 1:
+            return False                    # 不是「摸后 14-3M」的常规态 → 不判爆头
+        drawn = parse([self.last_drawn])[0] if self.last_drawn else None
+        if drawn is not None and drawn in ids:
+            ids.remove(drawn)
+        if len(ids) != pre:
+            return False
+        return win_any_draw(ids, self.melds)
+
     def _decide_hu_decline(self):
         """问 decide_hu（V3/V4 财飘+追爆头）：返回要弃的牌码（拒胡）或 None（照常胡）。
 
@@ -1373,9 +1400,22 @@ class GamePlayer:
         from hzbot.strategy.base import HuCtx
 
         try:
+            # ⚠️ **就地重算 pending_baotou，不用缓存的 `self._baotou`**（2026-10-02 修）。
+            # 缓存值会被 `_on_snapshot` 里的 `self._baotou = bool(board.baotou)` 覆盖 ——
+            # 那句在 `if begin/else` **之外**，**每次快照都执行**，而真服的 `god.baotou`
+            # 不可靠 → 「摸前已爆头」被刷成 False → 落到「非爆头态 k=0」那条 → **该胡的没胡**。
+            # 实测（2026-10-02 自由对战 a_b07234310ba5）：爆头态 + 白≥2 的 20 手里 **16 手
+            # 被弃胡**（活墙 11~37，按规则本该胡）。
+            local_pb = self._pending_baotou_now()
+            if local_pb != self._baotou:
+                log.warning(
+                    "[baotou-mismatch] %s %s 座%d 缓存(self._baotou)=%s 本地重算=%s "
+                    "→ 本次用本地值（手=%s 摸=%s 副露=%d）",
+                    self.cfg.role, self.gid, self.seat, self._baotou, local_pb,
+                    self.hand, self.last_drawn, len(self.melds or ()))
             ctx = HuCtx(conc14=tuple(parse(self.hand)),
                         melds=tuple(dict(m) for m in self.melds),
-                        pending_baotou=self._baotou,
+                        pending_baotou=local_pb,
                         visible=tuple(self._visible34()),
                         wall_remaining=self._wall_rem, tail=self._tail_for_ev,
                         catch_play=(self.catch_discarder >= 0
