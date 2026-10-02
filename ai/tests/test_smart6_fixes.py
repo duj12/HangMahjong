@@ -504,3 +504,74 @@ class UserReportedHandsTest(unittest.TestCase):
                       visible=tuple(_Z), wall_remaining=61 + 20, tail=20,
                       catch_play=False, candidates=(("gang_bu", "8t"),))
         self.assertIsNone(SmartV6Policy().decide_gang(ctx))
+
+
+class Smart6FloatFreeWhenEnoughTest(unittest.TestCase):
+    """块数已够时**浮张的拆形代价归零**（用户 2026-10-01 口径，默认开）。
+
+    真服 `a_1603b5c17475` b0 第3局：`3477w244567b578t`，别家打 `7w`。
+    碰后暗牌 = `34w 244567b 578t`（1 副露、**1 向听、块数已够**）：
+
+    - `578t` 里 **5 不能算 78 的关联牌** —— `6t` 是 `78t` 在等的、`7t` 已属于 `78t`，
+      5 自己的关联只有"靠 3t/4t 组新搭子"，而块已够、那搭子用不上 ⇒ **浮张是废牌**。
+    - `2b` 不同：它在 `244b → 24b` **坎张搭子**里，`4b` 是它自己的搭档。
+
+    旧实现在主键上偏袒"关联多的浮张"（浮张代价 = `0.5 × 墙上靠张`，5t 的 13 > 2b 的 8）
+    → 弃 `2b`。现在浮张代价归零，改弃 `5t`。
+    """
+
+    _HAND = "3w4w7w7w2b4b4b5b6b7b5t7t8t"
+    # 四家河/副露重建的可见牌（取自回放报告的四家牌面）
+    _VIS = (("西", 3), ("北", 3), ("1b", 2), ("9w", 2), ("9t", 2), ("7t", 2), ("5w", 1),
+            ("南", 3), ("东", 2), ("中", 1), ("7b", 1), ("7w", 1), ("8w", 1), ("8b", 1),
+            ("6w", 1), ("发", 1), ("2t", 1), ("9b", 3))
+
+    def _ctx(self):
+        vis = list(_Z)
+        for code, n in self._VIS:
+            vis[parse([code])[0]] = n
+        return claim(self._HAND, "7w", melds=(), visible=vis, up=False, wall=75)
+
+    def test_peng_then_cut_the_float_not_the_taatsu_member(self):
+        p = SmartV6Policy()
+        self.assertEqual(p.decide_claim(self._ctx()), {"action": "peng", "tile": "7w"})
+        self.assertEqual(p._forced_discard, "5t",
+                         "该弃 5t（浮张），不是 2b（24b 搭子成员）")
+
+    def test_float_cost_is_zero_when_blocks_enough(self):
+        """直接钉计价：块数已够时浮张代价 0；缺块时仍按 0.5×靠张。"""
+        from hzbot.strategy.smart import _cut_loss_v6, _short_of_blocks
+
+        M1 = [M("peng:7w7w7w")]
+        hand = L(self._HAND)                       # 14 张 = 14-3M，块已够
+        after = list(hand)
+        after.remove(parse(["5t"])[0])
+        self.assertFalse(_short_of_blocks(hand, M1))
+        self.assertEqual(_cut_loss_v6(parse(["5t"])[0], after, M1, list(_Z), 60, True), 0.0)
+        # 缺块的手（13 张门清、无面子）→ 不走归零，代价 > 0
+        short = L("1w4w7w2b5b8b3t6t9t东中发白")
+        self.assertTrue(_short_of_blocks(short, []))
+        self.assertGreater(_cut_loss_v6(parse(["1w"])[0],
+                                        [x for x in short if x != parse(["1w"])[0]],
+                                        [], list(_Z), 60, True), 0.0)
+
+    def test_switch_off_restores_old_choice(self):
+        """`HZ_V6_FLOAT_FREE=0` 退回旧行为（弃 2b）—— 消融锚点。"""
+        import importlib
+
+        import hzbot.strategy.smart as sm
+
+        old = os.environ.get("HZ_V6_FLOAT_FREE")
+        os.environ["HZ_V6_FLOAT_FREE"] = "0"
+        try:
+            importlib.reload(sm)
+            self.assertFalse(sm.FLOAT_FREE_WHEN_ENOUGH)
+            p = sm.SmartV6Policy()
+            p.decide_claim(self._ctx())
+            self.assertEqual(p._forced_discard, "2b")
+        finally:
+            if old is None:
+                os.environ.pop("HZ_V6_FLOAT_FREE", None)
+            else:
+                os.environ["HZ_V6_FLOAT_FREE"] = old
+            importlib.reload(sm)
