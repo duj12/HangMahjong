@@ -1515,6 +1515,11 @@ class GamePlayer:
         # 探针计时（_plan_start/_plan_ms 此前从未写入，是死字段——这里真正打点）：
         self._plan_start = time.monotonic()
         _t0 = self._plan_start          # ★ 起点必须存局部变量：同一桌可能有**并发**的 _decide
+        # ★ 2026-10-02 探针：`_forced_discard` 是 `decide_claim` 预置的「副露后该切哪张」。
+        #   副露**没吃成**时它会残留到下一手（`_forced_is_sane` 只校验"仍取最小向听"，
+        #   残留值可能通过）→ 下一手会**盲打那张**。离线复现（全新实例 `fd=None`）必然不同，
+        #   所以要把这个值打进 `[diag]`，才能把"真分歧"与"fd 残留"分开。
+        _fd_before = getattr(self.policy, "_forced_discard", None)
         try:                            #   （吃窗由 notify 任务与吃窗定时器两条路都能触发，成功后
             action = await asyncio.to_thread(self._plan_action, turn, _force_discard)
         finally:                        #   都会经 _discard_after_meld 再进 _decide）。若在 finally 里
@@ -1527,11 +1532,12 @@ class GamePlayer:
         if action.get("action") in ("discard", "hu", "gang"):
             vis = self._visible34()
             pub = ",".join(f"{ids2codes([i])[0]}:{n}" for i, n in enumerate(vis) if n)
-            log.info("[diag] %s %s 决策=%s 手=%s 副露=%s 可见={%s} 决策耗时%.0fms",
+            log.info("[diag] %s %s 决策=%s 手=%s 副露=%s 可见={%s} fd=%s 决策耗时%.0fms",
                      self.cfg.role, self.gid,
                      action, "".join(ids2codes(sorted(parse(turn.my_hand)))),
                      ";".join(f"{m.get('kind')}:{''.join(m.get('tiles') or [])}"
-                              for m in turn.melds) or "-", pub, self._plan_ms)
+                              for m in turn.melds) or "-", pub, _fd_before,
+                     self._plan_ms)
         if action["action"] == "hu":
             # P2：不再每次预拉全量快照复核（那是 1 条 GET，其 429 退避会把“摸到即胡张”拖超窗被代打、
             # 错过胡）。假胡交给服务端 409 → 下方“快照重同步 + 权威重判补交”兜底。

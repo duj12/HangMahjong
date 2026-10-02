@@ -21,6 +21,7 @@ import json
 import os
 import ssl
 import sys
+import time
 import urllib.request
 
 AI = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,13 +36,26 @@ SERVER = os.environ.get("HZ_SERVER", "https://10.240.169.190:18080")
 CACHE = os.path.join(AI, "logs", "_replay_cache")
 
 
-def _get(path, timeout=30):
+def _get(path, timeout=30, tries=6):
+    """带退避重试（平台对免认证接口限流，实测会连续 429 好几分钟）。"""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    req = urllib.request.Request(SERVER + path)
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-        return json.loads(r.read())
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(SERVER + path)
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code != 429:
+                raise
+            time.sleep(10 * (i + 1))
+        except Exception as e:                                     # noqa: BLE001
+            last = e
+            time.sleep(5 * (i + 1))
+    raise last
 
 
 def games_of(room):
