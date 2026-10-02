@@ -1425,6 +1425,19 @@ class GamePlayer:
                         opp_melds=tuple(self._meld_cnt[i] for i in range(4)
                                         if i != self.seat))
             r = fn(ctx)
+            if local_pb:
+                # 判胡点探针（只打日志、不改行为）：把决定「胡 / 弃胡」的**全部输入**打出来，
+                # 便于与 `free_replay.py` 的离线重放逐手对账。
+                # 2026-10-02：修了 pending_baotou 之后仍有一类「我们胡·真服弃胡」没消掉，
+                # 靠这行定位到底是哪个量（白数 / 活墙 / tail / 手牌）跟重放不一致。
+                _w = sum(1 for c in self.hand if c == _BAI_CODE)
+                log.info("[hu-probe] %s %s 座%d pb=%s 白=%d live=%d(墙=%d tail=%d) "
+                         "摸=%s 副露=%d 手=%s → %s",
+                         self.cfg.role, self.gid, self.seat, local_pb, _w,
+                         self._wall_rem - self._tail_for_ev, self._wall_rem,
+                         self._tail_for_ev, self.last_drawn, len(self.melds or ()),
+                         "".join(self.hand),
+                         ("弃胡" + str(r.get("discard"))) if isinstance(r, dict) else r)
         except Exception:  # noqa: BLE001 拒胡异常一律兜底照胡
             return None
         if isinstance(r, dict) and r.get("action") == "pass":
