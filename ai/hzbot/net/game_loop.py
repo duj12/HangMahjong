@@ -46,6 +46,9 @@ _ALL_CODES = ids2codes(range(34))   # 34 种牌的码表（visible 数组化用�
 _DEAD_WALL = 20
 _WALL_AFTER_DEAL = 136 - 4 * 13                 # = 84：发牌后整墙余量
 _WALL_MAX_IF_LIVE_ONLY = _WALL_AFTER_DEAL - _DEAD_WALL   # = 64：若已扣死牌，局初上限
+# ★ 2026-10-02：真服 `wall_remaining` 整局恒定（局初值），故活墙靠**本地摸牌计数**递减，
+#   并每这么多张拉一次**全量快照重锚**（低频：每帧全量快照实测让 429 翻 11 倍）。
+_WALL_RESYNC_DRAWS = int(os.environ.get("HZ_WALL_RESYNC_DRAWS", "20") or 20)
 
 # 连续提交失败到几次就判定本桌已废（抛 TableUnhealthy 让监督层重连）。
 # 取 3：单次抖动/瞬时 5xx 仍能靠上层重同步自愈，连续 3 次才说明是系统性问题。
@@ -147,7 +150,17 @@ class GamePlayer:
         self._last_disc_tile = ""
         self._last_self_draw: str | None = None   # 本座最近一次摸的牌（摸切判定）
         self._await_self_discard = False  # 我方刚提交过弃牌？用于探测“服务端代打”
-        self._wall_rem = 0                # 最近快照的墙余量（判胡 EV/追爆头用）
+        self._wall_rem = 0                # 最近**快照**的墙余量（注意：这是局初值，整局不变）
+        # ★ 2026-10-02：真服的 `wall_remaining` 是**局初值**、整局恒定（实测 16/16 探针都是
+        #   83），而 `_sync` 只在局初/重同步/409/吞牌兜底调用 —— 直接拿它当活墙会得到一个
+        #   **常数**，于是所有以活墙为条件的闸门（早旬 §9、末盘 min_wall、`hu_align_wall*`、
+        #   `has_draw_chance`、杠兜底……）在真服上**全是死条件**。
+        #   「爆头态 + 白≥2 一律弃胡」（该胡没胡）就是这么来的。
+        #   改法：以最后一次快照的墙为**锚**，用本地数到的摸牌数递减；
+        #   **每 `_WALL_RESYNC_DRAWS` 张拉一次全量快照重锚**（低频，避免打爆接口额度 ——
+        #   每帧全量快照实测会让 429 翻 11 倍）。
+        self._wall_anchor = 0             # 快照时刻的墙（锚）
+        self._wall_draws = 0              # 距上次快照的摸牌数（任何一家摸都算）
         self._wall_includes_dead = False  # 已证明 wall_remaining 含牌底 20 张死牌？
         self._tail_for_ev = 0             # 传给策略 ctx 的 tail（=20 时闸门按活墙算）
         self._baotou = False              # 最近快照是否爆头听（pending_baotou 近似）
@@ -784,9 +797,19 @@ class GamePlayer:
             if not same:
                 self._tr_ok = False
         self._wall_rem = int(board.wall_remaining or 0)
+        self._wall_anchor = self._wall_rem          # ★ 每次快照都重锚（快照是新鲜的）
+        self._wall_draws = 0
         self._infer_wall_tail(self._wall_rem, begin)
         self._baotou = bool(board.baotou)
         return begin
+
+    def _live_wall(self) -> int:
+        """**活墙** ＝ 最后一次快照的墙 − 此后本地数到的摸牌数（夹到 ≥0）。
+
+        真服 `wall_remaining` 整局不变（见 `__init__` 的说明），故不能直接用它；
+        本地按 `tile_drawn` 事件递减，并每 `_WALL_RESYNC_DRAWS` 张拉一次快照重锚。
+        """
+        return max(0, self._wall_anchor - self._wall_draws)
 
     def _infer_wall_tail(self, raw: int, begin: bool):
         """自校准：服务端 ``wall_remaining`` 是否含牌底 20 张死牌（指南没写）。
@@ -898,6 +921,11 @@ class GamePlayer:
             if etype == "round_ended":
                 self._on_round_ended(ev)
             elif etype == "tile_drawn":
+                if tile:
+                    # ★ 活墙本地递减（**任何一家**摸牌都让墙少一张，不只是自己）
+                    self._wall_draws += 1
+                    if _WALL_RESYNC_DRAWS and self._wall_draws % _WALL_RESYNC_DRAWS == 0:
+                        self._needs_resync = True      # 拉一次全量快照重锚（低频）
                 if seat == self.seat and tile:
                     # 本地算爆头听（摸前）：不依赖服务端 god.baotou（真服偶发没置 True → 摸真牌被追爆头误拒）
                     if tile != _BAI_CODE:
@@ -1169,7 +1197,7 @@ class GamePlayer:
         return ClaimCtx(
             conc=tuple(self.hand), melds=tuple(self.melds),
             tile=parse([tile_code])[0], visible=tuple(self._visible34()),
-            wall_remaining=self._wall_rem, tail=self._tail_for_ev,
+            wall_remaining=self._live_wall(), tail=self._tail_for_ev,
             catch_play=self.catch_discarder >= 0,
             up_player=((ev.get("seat", -1) + 1) % 4 == self.seat),
             chi_count=sum(1 for md in self.melds if md.get("kind") == "chi"),
@@ -1182,7 +1210,7 @@ class GamePlayer:
         return GangCtx(
             conc=tuple(turn.my_hand), melds=tuple(turn.melds),
             visible=tuple(self._visible34()),
-            wall_remaining=self._wall_rem, tail=self._tail_for_ev,
+            wall_remaining=self._live_wall(), tail=self._tail_for_ev,
             catch_play=turn.catch_play, candidates=tuple(cands),
         )
 
@@ -1417,7 +1445,7 @@ class GamePlayer:
                         melds=tuple(dict(m) for m in self.melds),
                         pending_baotou=local_pb,
                         visible=tuple(self._visible34()),
-                        wall_remaining=self._wall_rem, tail=self._tail_for_ev,
+                        wall_remaining=self._live_wall(), tail=self._tail_for_ev,
                         catch_play=(self.catch_discarder >= 0
                                     and self.catch_discarder != self.seat),
                         drawn_white=(self.last_drawn == _BAI_CODE),
@@ -1432,10 +1460,11 @@ class GamePlayer:
                 # 靠这行定位到底是哪个量（白数 / 活墙 / tail / 手牌）跟重放不一致。
                 _w = sum(1 for c in self.hand if c == _BAI_CODE)
                 log.info("[hu-probe] %s %s 座%d pb=%s 白=%d live=%d(墙=%d tail=%d) "
-                         "摸=%s 副露=%d 手=%s → %s",
+                         "摸=%s 副露=%d draws=%d 手=%s → %s",
                          self.cfg.role, self.gid, self.seat, local_pb, _w,
-                         self._wall_rem - self._tail_for_ev, self._wall_rem,
+                         self._live_wall() - self._tail_for_ev, self._wall_rem,
                          self._tail_for_ev, self.last_drawn, len(self.melds or ()),
+                         self._wall_draws,
                          "".join(self.hand),
                          ("弃胡" + str(r.get("discard"))) if isinstance(r, dict) else r)
         except Exception:  # noqa: BLE001 拒胡异常一律兜底照胡
