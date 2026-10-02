@@ -1151,6 +1151,10 @@ class SmartV8Policy(SmartV6Policy):
     # 而 `ΔE=1` 相对 v6 持平（24.8% vs 24.9%）—— 即默认值取 0 才真正扳回「拿胡率换爆头」。
     # 另：决策级损失上界恒等于 ΔE（7843 个真服决策点实测 max 损 20→0/1）。
     chain_band = _env_int("HZ_V8_BAND", 0)
+    # ★ 2026-10-03（用户口径）：「**三向听以上**在容忍 2 张进张差异的情况下，优先形状质量
+    # 和搭子」—— 远态进张的意义模糊（离听牌还远），形状/搭子更值钱；近态仍以进张为准。
+    # 仅对 `best >= 3` 的**非听牌**生效；`HZ_V8_BAND_FAR` 可调（设成与 `HZ_V8_BAND` 同值即关）。
+    chain_band_far = _env_int("HZ_V8_BAND_FAR", 2)
     # 2.1 番数潜力（爆头 tier / 摸张）是否进链
     chain_baotou = os.environ.get("HZ_V8_BAOTOU", "1") != "0"
     # **不把「摸白」算成爆头进张**（用户 2026-10-01 口径；见 DISCARD_CHAIN §12）
@@ -2296,7 +2300,12 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
     top = {t: (_wait_quality(a, melds, pub) if tenpai else _eff_total(a, melds, pub))
            for t, a in keep}
     tmax = max(top.values())
-    band = [(t, a) for t, a in keep if tmax - top[t] <= v8.chain_band]
+    # ★ 2026-10-03（用户口径）：「**三向听以上**，在容忍 2 张进张差异的情况下，
+    # 优先形状质量和搭子」。远态进张的意义本就模糊（离听牌还远、进张集合会变），
+    # 形状/搭子的价值更高；近态（≤2 向听）仍以进张为准。
+    _band = (getattr(v8, "chain_band_far", 2) if (not tenpai and best >= 3)
+             else v8.chain_band)
+    band = [(t, a) for t, a in keep if tmax - top[t] <= _band]
 
     # ---- 第 2 层：带内按序比较，每维唯一槽位、无否决权 ----
     skip_white = v8.chain_baotou_skip_white
@@ -2304,17 +2313,26 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
 
     def chain_key(t, a):
         k: list = []
+        # 2.0 **被切那张自身**的代价（低者先切）—— 浮张/孤张最便宜、字牌孤张恒 0、
+        #     面子最贵（`FACE_LOSS`）。⚠️ 这与 `_shape_terms` **语义不同**：后者量的是
+        #     「切完之后**剩余手**好不好」，选切张时它不是主序（2026-10-03 用户指出：
+        #     `2w2w3w6w6w3b7b9b5t5t8t中中发` 进张全平，本该切孤张字牌【发】，
+        #     却被「剩余手的改良数」判去切 9b）。
+        k.append(-round(_cut_loss_v6(t, a, melds, pub,
+                                     getattr(v8, "trip_loss", None), v6_decomp), 3))
         if v8.chain_baotou:                                  # 2.1 番数潜力
             from hzbot.strategy.ev import baotou_tier as _bt
             bt, bn = _bt(a, melds, pub, skip_white=skip_white)
             k += [-bt, bn]                                   # tier 越小越好、摸张越多越好
-        if v8.chain_shape_terms:                             # 2.2 形状质量
-            k += list(_shape_terms(a, melds, pub))
+        # 2.2 弃张优先级：字牌 > 边 > 中（同是浮张时**字牌先切**；与 2.0 配合
+        #     `SHAPE_KEY` 的原始口径「字牌靠张恒 0，先切靠张少的」）
+        k.append(blocks.cut_priority(t))
         if v8.chain_keep_blocks:                             # 2.3 保块数
             k.append(_v8_keep_blocks(t, ids, a, melds, pub, v6_decomp))
-        if v8.chain_connect:                                 # 2.4 孤张 vs 关联张（§8 本意）
+        if v8.chain_shape_terms:                             # 2.4 形状质量（**剩余手**）
+            k += list(_shape_terms(a, melds, pub))
+        if v8.chain_connect:                                 # 2.5 关联分
             k.append(_connection_score(a))
-        k.append(blocks.cut_priority(t))                     # 2.5 弃张优先级
         k.append(_struct_score(a, pub))                      # 2.6 末位兜底
         return tuple(k)
 
