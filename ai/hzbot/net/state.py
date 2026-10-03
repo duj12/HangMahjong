@@ -64,9 +64,15 @@ class Board:
         return list(m.get(seat, []))
 
     def discards_of(self, seat: int) -> list[str]:
+        """某家的牌河。兼容 JSON 对象（键为 **字符串** 座位号，服务端实际形态）、
+        整数键 dict、以及 [[seat0], [seat1], ...] 的 list 形态；取不到 → 空列表。
+        """
         d = self.raw.get("discards")
         if isinstance(d, dict):
-            return list(d.get(seat, []))
+            v = d.get(seat, d.get(str(seat)))
+            return list(v or [])
+        if isinstance(d, list) and 0 <= seat < len(d):
+            return list(d[seat] or [])
         return []
 
     def hand_count(self, seat: int) -> int:

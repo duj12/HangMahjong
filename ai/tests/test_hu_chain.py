@@ -161,6 +161,23 @@ class HuChainCoreTest(unittest.TestCase):
                    visible=self.P3_VIS, pb=True, chain=2, catch=True)
         self.assertEqual(hu_decision(ctx), "hu")
 
+    def test_wall_floor_blocks_chase_when_no_tile_left(self):
+        """生产实证（2026-10-03 · b3 桌第 8 局）：活墙只剩 2 张仍弃胡追爆头 → 该局**流局**。
+
+        结构 = 3 副露 + 手 `3b2t3t4t白`（摸 2t）；弃 `3b` 即进爆头（k0）。
+        弃张后要轮到自己再摸，中间三家各摸一张 → **活墙 ≥4** 才有意义；
+        不足 4 张一律直接胡（这条闸门旧 `chase_baotou` 有，重写 `hu_decision` 时漏了）。
+        """
+        melds = (_meld("peng", "8t8t8t"), _meld("peng", "8b8b8b"), _meld("peng", "4w4w4w"))
+        for wall, want in ((22, "hu"),    # live=2（真服事故点）
+                           (23, "hu"),    # live=3
+                           (24, "pass")):  # live=4 → 允许追
+            ctx = _ctx("3b2t3t4t白", melds=melds, wall=wall, drawn="2t")
+            r = hu_decision(ctx)
+            self.assertEqual(_act(r), want, f"wall={wall} (live={wall - 20})")
+            if want == "pass":
+                self.assertEqual(_disc(r), parse(["3b"])[0])
+
 
 class HuSharedSourceTest(unittest.TestCase):
     """v3/v5/v6/v8 必须走同一条判胡链（v6 的 hu_align 分叉默认已删）。"""

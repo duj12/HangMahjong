@@ -517,6 +517,14 @@ def hu_decision(ctx, cfg: HuCfg | None = None, pick=None, k1_veto=None):
     if getattr(ctx, "catch_play", False):
         return "hu"
 
+    # **活墙下限（所有弃胡路的公共闸门）** —— 用户 2026-10-03 生产实证：
+    # b3 桌第 8 局，手 `3b2t3t4t白` + 3 副露，弃 `3b` 即进爆头（k0），但那一刻**真实活墙只剩 2 张**
+    # （赛后事件流：累计摸牌 61 → 64−62=2），这一局最后**流局** —— 等于白扔一手胡。
+    # 口径（沿用旧 `chase_baotou` 的 `min_wall_after_tail`）：弃张后要轮到自己再摸，中间三家各摸
+    # 一张 → **活墙 ≥ 4** 才有意义；不足 4 张一律直接胡（飘 / k0 / k1 都不例外）。
+    if live < cfg.piao_wall:
+        return "hu"
+
     # 2) 财飘 / 续飘 —— 最高优先，任何白数一视同仁
     r = chase(ids, melds, pending_baotou=getattr(ctx, "pending_baotou", False),
               visible=visible, wall_remaining=getattr(ctx, "wall_remaining", 0),

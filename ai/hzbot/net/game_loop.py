@@ -168,7 +168,18 @@ class GamePlayer:
         self._pending_draw = False
         self._needs_resync = False   # 置位后下一轮循环拉 seq=0 重同步（留给漂移检测；claim 被拒
                                      # 已不再置位——见 _try_claim/_window_check；出牌 409 在 _decide 内自行重同步）
-        self._pub: Counter = Counter()   # 已亮出的牌（各家打出+副露），用于“绝张”判断
+        # 「已亮出」计数（各家打出 + 副露），用于绝张/听口/进张的 `left(t) = 4 − visible − own`。
+        # **拆成"河"与"副露"两部分**：副露永远能从快照精确重建；河只在快照带 `discards` 时可重建。
+        # 为什么要拆：`_pub` 是**事件累加**，而游标跳号时事件会丢（指南「游标纪律」）——
+        # 实测真服一轮里 **96% 的决策点 `visible` 与真值不符**（净少算，含我们自己打出的牌），
+        # 直接影响绝张/听口/进张判断 → 弃张与离线对拍出现假分歧。
+        # 现在：每次快照按 `melds`（恒有）+ `discards`（若有）重建；自家弃牌在提交成功时**先记账**，
+        # 回声到达时消账，因此即使回声被吞也不会少算。
+        self._pub: Counter = Counter()        # 合计（= _pub_pond + _pub_meld），其余代码只读它
+        self._pub_pond: Counter = Counter()   # 各家牌河
+        self._pub_meld: Counter = Counter()   # 各家副露亮出的牌
+        self._pub_self_booked: Counter = Counter()   # 自家已提交、waiting 回声的弃牌（防重复计）
+        self._pub_discards_field = None       # 快照是否带 `discards`（None=未观测；只打一次日志）
         # 各座位累计副露**副数**（v5 §4 的 k1 追爆头门要用；补杠不另计一副）。
         # 与 `_pub` 同生命周期：换局/局终一起清。
         self._meld_cnt: list[int] = [0, 0, 0, 0]
@@ -799,11 +810,10 @@ class GamePlayer:
             self._claimed_tile = (-1, "")
             # 换局/局终 → 撤掉出牌兜底表：否则它可能对着已经结束的那一局提交
             self._settle_discard()
-            self._pub.clear()
-            self._meld_cnt = [0, 0, 0, 0]
             self._close_window()
             self._want_chi = None
             self._booked.clear()
+            self._pub_self_booked.clear()
             # 局初干净快照才启用 mortal 记录流：无副露且暗牌 13 张（庄家 14 张的“首摸”不在事件
             # 流里，无法自洽重构 → 不启用，该局 smart4 自动 = smart3）。
             self._dealer = board.dealer if board.dealer >= 0 else self.seat
@@ -840,6 +850,10 @@ class GamePlayer:
         self._wall_consumed = 0
         self._infer_wall_tail(self._wall_rem, begin)
         self._baotou = bool(board.baotou)
+        # 「已亮出」计数按快照重建（副露恒精确；牌河在快照带 `discards` 时同样精确）。
+        # 放在 `begin` 分支**之后**：换局时不能简单清零（见 `_rebuild_pub` 的说明）。
+        self._rebuild_pub(board)
+        self._meld_cnt = [len(board.melds_of(s)) for s in range(4)]
         # 服务端 `god.chain_count`（指南 §2.1：本人动作链，飘/杠累计、断链清零）是权威值；
         # 快照里有该键就覆盖本地记账（本地只在两次快照之间兜底）。
         _god = board.raw.get("god") if isinstance(board.raw, dict) else None
@@ -990,7 +1004,10 @@ class GamePlayer:
                     self._rec_draw_self(tile)
             elif etype == "tile_discarded":
                 if tile:
-                    self._pub[tile] += 1  # 这张已亮出
+                    # 自家弃牌若已"提交成功即记账"，这里只消账、不重复计（见 _pub_add_self_discard）
+                    if not (seat == self.seat and self._pub_consume_self_discard(tile)):
+                        self._pub_pond[tile] += 1   # 这张已亮出（进牌河）
+                        self._pub[tile] += 1
                 if seat == self.seat:
                     self._my_discards += 1        # 本局第几手（含被代打的），供开局埋点
                 if seat == self.seat and not self._await_self_discard:
@@ -1105,15 +1122,18 @@ class GamePlayer:
         data = ev.get("data") or {}
         if etype == "peng" and tile:
             self._pub[tile] += 2          # 河牌已计，这里补手里亮出的 2 张
+            self._pub_meld[tile] += 2
         elif etype == "chi":
             for x in data.get("tiles") or []:
                 if x != tile:
                     self._pub[x] += 1
+                    self._pub_meld[x] += 1
         elif etype == "gang":
             kind = data.get("kind", "ming")
             add = {"an": 4, "ming": 3, "bu": 1}.get(kind, 3)
             if tile:
                 self._pub[tile] += add
+                self._pub_meld[tile] += add
 
     # ---- 护七对 / 绝张 判定（碰决策用）----
     def _left_unseen(self, tile: str) -> int:
@@ -1254,6 +1274,63 @@ class GamePlayer:
     def _visible34(self) -> list[int]:
         """把 code 键的 _pub 计数转成 34 维（claim/gang 决策 ctx 用）。"""
         return [self._pub[c] for c in _ALL_CODES]
+
+    # ---- 「已亮出」计数的重建（可见牌口径的唯一真源 = 快照）----
+    def _rebuild_pub(self, board: Board) -> None:
+        """用**快照**重建 `_pub` 的副露部分（恒可重建）与牌河部分（快照带 `discards` 时）。
+
+        口径（与 `replay_compare` 的真值、sim 的 `pub` 一致）：
+            visible[t] = Σ 四家牌河里的 t + Σ 四家副露里的 t
+        （被吃/碰/杠拿走的那张河牌会从牌河里消失、出现在副露里 → 只算一次。）
+
+        ⚠️ **不要在换局时 `_pub.clear()` 了事**：`round_ended`（事件）已经清过一次，而回填
+        可能把新局的事件**先于**新局快照投递进来 —— 此时再 clear 就会把新局已计入的亮牌抹掉
+        （实测 2026-10-03：重连那次 b0 第2局第一手 `可见={}`，真值已有 1 张东）。所以这里
+        只做**重建**，不做清零；牌河部分在缺字段时保持事件累加值。
+        """
+        meld = Counter()
+        for s in range(4):
+            for md in board.melds_of(s):
+                for t in (md.get("tiles") or []):
+                    meld[t] += 1
+        self._pub_meld = meld
+        has_discards = isinstance(board.raw, dict) and "discards" in board.raw
+        if has_discards:
+            pond = Counter()
+            for s in range(4):
+                for t in board.discards_of(s):
+                    pond[t] += 1
+            self._pub_pond = pond
+        elif self._pub_discards_field is None:
+            log.warning("[%s] %s 快照**不含** `discards` 字段 → 牌河只能靠事件累加"
+                        "（游标跳号丢事件时会少算；副露部分仍按快照精确重建）",
+                        self.cfg.role, self.gid)
+        if self._pub_discards_field is None:
+            self._pub_discards_field = bool(has_discards)
+            if has_discards:
+                log.info("[%s] %s 快照含 `discards` → 每次同步精确重建「已亮出」计数",
+                         self.cfg.role, self.gid)
+        self._pub = self._pub_pond + self._pub_meld
+
+    def _pub_add_self_discard(self, tile: str) -> None:
+        """自家弃牌**提交成功即记账**（不等回声）：回声被游标吞掉也不会少算。
+
+        对应地在 `_apply_events` 收到自家 `tile_discarded` 时按 `_pub_self_booked` 消账。
+        """
+        if not tile:
+            return
+        self._pub_pond[tile] += 1
+        self._pub[tile] += 1
+        self._pub_self_booked[tile] += 1
+
+    def _pub_consume_self_discard(self, tile: str) -> bool:
+        """自家弃牌回声到达：若提交时已记账 → 消账并返回 True（调用方**不要**重复计）。"""
+        if tile and self._pub_self_booked.get(tile, 0) > 0:
+            self._pub_self_booked[tile] -= 1
+            if self._pub_self_booked[tile] <= 0:
+                del self._pub_self_booked[tile]
+            return True
+        return False
 
     def _claim_ctx(self, ev, tile_code):
         """副露窗口决策 ctx（口径=sim/game，策略统一 consume）。"""
@@ -1521,11 +1598,13 @@ class GamePlayer:
                         chain=self._chain,
                         drawn=(parse([self.last_drawn])[0] if self.last_drawn else None))
             r = fn(ctx)
-            if local_pb:
+            if local_pb or isinstance(r, dict):
                 # 判胡点探针（只打日志、不改行为）：把决定「胡 / 弃胡」的**全部输入**打出来，
                 # 便于与 `free_replay.py` 的离线重放逐手对账。
                 # 2026-10-02：修了 pending_baotou 之后仍有一类「我们胡·真服弃胡」没消掉，
                 # 靠这行定位到底是哪个量（白数 / 活墙 / tail / 手牌）跟重放不一致。
+                # 2026-10-03：**非爆头态的拒胡（k0/k1）也要打** —— b3 第 8 局那次「活墙只剩 2 张
+                # 仍弃胡追爆头」正是 pb=False，旧条件（只在 pb 时打）让它一行现场都没留下。
                 _w = sum(1 for c in self.hand if c == _BAI_CODE)
                 log.info("[hu-probe] %s %s 座%d pb=%s chain=%d 白=%d live=%d(墙=%d tail=%d) "
                          "摸=%s 副露=%d consumed=%d 手=%s → %s",
@@ -1729,6 +1808,9 @@ class GamePlayer:
                                     self.cfg.role, self.gid, _dt,
                                     self._plan_ms, _post_ms, self._last_closed_ms)
                 self._await_self_discard = True   # 我方弃牌已提交，等对应 tile_discarded 事件
+                # 可见计数**提交成功即记账**：回声被游标跳号吞掉时不会少算
+                # （实测真服 96% 决策点 visible 与真值不符，净少算的正是自家弃牌）。
+                self._pub_add_self_discard(action.get("tile"))
                 self._pending_since = None        # 已行动，不再计入待行动时长
                 self._last_act = f"discard:{action.get('tile')}"
                 # 已交出去 → 撤掉兜底表（它只有一个职责：别让服务端替我们摸切）
@@ -1802,6 +1884,9 @@ class GamePlayer:
         self.catch_discarder = -1
         self._claimed.clear()
         self._pub.clear()
+        self._pub_pond.clear()
+        self._pub_meld.clear()
+        self._pub_self_booked.clear()
         self._meld_cnt = [0, 0, 0, 0]
         self.last_drawn = None
         self._close_window()      # 局间（v31 settled 5s）窗口全关
