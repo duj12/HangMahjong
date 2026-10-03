@@ -262,6 +262,15 @@ class Client:
         await self._acquire(urgent)
         self._probe(f"{method}_bucket", (time.monotonic() - _t0) * 1000.0)
         for attempt in range(self.max_429_retries + 1):
+            if attempt:
+                # ★ 2026-10-03：**重试也要过令牌桶**。旧写法只在首次尝试前 `_acquire` 一次，
+                #   429 重试**不占额度** → 一次链路抖动（ConnectTimeout）就能把**尝试速率**
+                #   顶到服务端 16/s 上限之上，触发 429 → 各桌退避 1s → 事件积压 → 摄入闭环
+                #   涨到 ~2s → 提交超窗 409 → 服务端代打雪崩。
+                #   真服实证（房 a_0586759b82fe 16:31）：一次 ConnectTimeout 后
+                #   `rps1s=16`、429 从 146 一路涨到 183，随后代打 0 → 111、409 3 → 256。
+                #   重试同样排队后，**我们的尝试速率就恒 ≤ 桶速率**，抖动不再放大成自锁。
+                await self._acquire(urgent)
             self._tick_request(method, path)
             try:
                 r = await self._send(method, url, body, timeout, urgent)
