@@ -669,8 +669,13 @@ class GamePlayer:
                         except asyncio.TimeoutError:
                             pass
                         self._wake_ing.clear()
-                    # 决策关键短拉走优先口子（桶容量只有 1，10 桌同拍会排到 1~2s 之外）
-                    res = await self._poll_short(self.cursor, urgent=self._ingest_urgent())
+                    # ⚠️ 决策关键短拉**默认不插队**（`HZ_INGEST_URGENT=0`）：实测 2026-10-03
+                    # 房 a_805565323eb1 用它之后 429 从 193 涨到 348、代打从 1 涨到 5
+                    # —— 绕过令牌桶会让总速率顶穿服务端 16/s 上限，429 反噬摄入（丢批 →
+                    # 自家摸牌事件被吞 → 服务端代打）。留着开关只为将来能 A/B。
+                    _urgent = (os.environ.get("HZ_INGEST_URGENT", "0") == "1"
+                               and self._ingest_urgent())
+                    res = await self._poll_short(self.cursor, urgent=_urgent)
                     if res is None:
                         # 短拉 429/超时：**指数退避** 0.2→0.4→0.8 封顶 1s。
                         # 旧实现固定睡 0.1s 再重试 —— 落后时（cursor < wake_seq）会连着被 429、
