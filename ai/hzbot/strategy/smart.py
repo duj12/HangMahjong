@@ -1183,6 +1183,12 @@ class SmartV8Policy(SmartV6Policy):
     chain_keep_blocks = os.environ.get("HZ_V8_BLOCKS", "1") != "0"
     # 2.4 孤张 vs 关联张（§8 本意）
     chain_connect = os.environ.get("HZ_V8_CONNECT", "1") != "0"
+    # 听牌态「无白 + 愚形 → 保『摸白转爆头』期权」：肯为它让最多 `keep_baotou_tol` 张听口。
+    # 用户 2026-10-03 口径：**愚形门**（听口里没有两面）+ 容差默认 **2**
+    #（「即使拆成只有一枚的单骑也接受，因为下一旬自然还能换听」）。
+    # `HZ_V8_KEEP_BAOTOU=0` 关；`HZ_V8_KEEP_BAOTOU_TOL` 调容差。
+    keep_baotou_on_gyokei = os.environ.get("HZ_V8_KEEP_BAOTOU", "1") != "0"
+    keep_baotou_tol = _env_int("HZ_V8_KEEP_BAOTOU_TOL", 2)
 
     def _discard_eff(self) -> str:
         return "v3" if self.v3_equivalent else "v8"
@@ -1218,6 +1224,25 @@ def _wait_quality(after_ids, melds, pub) -> int:
     for w in tenpai_waits(after_ids, melds):
         tot += max(0, 4 - pub[w] - own[w])
     return tot
+
+
+def _has_ryanmen_wait(after_ids, melds) -> bool:
+    """听牌面里是否存在**两面**听口（良形）。用于「无白·愚形才肯为爆头期权让听口」的门。
+
+    两面判定：听张 `t` 由搭子 `{t+1,t+2}` 或 `{t-2,t-1}` 构成（搭子两端都在手里）；
+    字牌/白不作两面（无顺子）。`after_ids` = 切完之后的 13-3M 暗牌。
+    """
+    own = counts(after_ids)
+    for t in tenpai_waits(after_ids, melds):
+        if t == BAI or is_honor(t):
+            continue
+        lo = 0 if t < 9 else (9 if t < 18 else 18)
+        hi = lo + 8
+        if (lo <= t + 2 <= hi and own[t + 1] and own[t + 2]):
+            return True
+        if (lo <= t - 2 <= hi and own[t - 1] and own[t - 2]):
+            return True
+    return False
 
 
 def _wait_nonwhite(after_ids, melds, pub) -> int:
@@ -2353,10 +2378,46 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
                 band.append((t, a))
     band = band or [(t, a) for t, a in keep if top[t] == tmax]
 
+    # ★ 2026-10-03 听牌态「**无白 · 愚形 → 保「摸白转爆头」的期权**」（用户口径）：
+    # 「手里**没有白**、听口又是**愚形**（边/坎/单骑，没有两面）时，肯为『摸白转爆头』
+    #   牺牲最多 `HZ_V8_KEEP_BAOTOU_TOL`(默认 2) 张听口 —— 保刻子 / 拆成单骑都行，
+    #   因为下一旬自然还能换听。」
+    # 反例（真服 a_8e6c8edc8854 b0 第1局，活墙 18，无白）：副露 北北北 + 9t9t9t，
+    #   暗牌 `2b3b4b + 444t + 6w8w` 摸 4t。
+    #     · 切 4t → 44t 雀头 + 6w8w 坎张，听 {7w,白} = 8 张，**摸白只能平胡**；
+    #     · 切 6w/8w → 保 444t + 8w/6w 单骑，听 {8w,白} = 7 张，而**摸白后把单骑张切掉
+    #       = 4 面子 + 白 = 爆头**（下一摸任意即胡，×2）。
+    #   ΔE=0 只让 `8 > 7` 说话、直接把后者淘汰；`chain_baotou` 又因 `skip_white=1`
+    #   （无白局面 `baotou_tier` 恒 2）看不到这条期权 ⇒ 需要**存在性**判据而不是张数判据。
+    # 判据用 `ev.one_draw_to_any(a)`（存在一张牌 t 使 `a+t` 再切一张即进 win_any_draw）；
+    # 无白局面里这条几乎只能是"摸白"路线（两面听口另有平胡价值，故仍以两面门排除）。
+    _keep_baotou: set = set()
+    if (tenpai and counts(ids)[BAI] == 0
+            and getattr(v8, "keep_baotou_on_gyokei", True)):
+        from hzbot.strategy.ev import one_draw_to_any as _odta
+
+        tol = getattr(v8, "keep_baotou_tol", 2)
+        best_group = [a for t, a in keep if top[t] == tmax]
+        if best_group and not any(_has_ryanmen_wait(a, melds) for a in best_group):
+            for t, a in keep:
+                if tmax - top[t] > tol:
+                    continue
+                if _odta(a, melds, pub):
+                    _keep_baotou.add(t)
+            if _keep_baotou:
+                have = {t for t, _ in band}
+                band = band + [(t, a) for t, a in keep
+                               if t in _keep_baotou and t not in have]
+    band = band or [(t, a) for t, a in keep if top[t] == tmax]
+
     # ---- 第 2 层：带内按序比较，每维唯一槽位、无否决权 ----
 
     def chain_key(t, a):
         k: list = []
+        # 2.-1「能转爆头」的存在性优先（见上面那条口径）。⚠️ `chain_key` 是**越大越好**，
+        # 所以命中集合给 1、其余给 0（写反了就等于没生效 —— 第一版就是这么栽的）。
+        if _keep_baotou:
+            k.append(1 if t in _keep_baotou else 0)
         # 2.0 **被切那张自身**的代价（低者先切）—— 浮张/孤张最便宜、字牌孤张恒 0、
         #     面子最贵（`FACE_LOSS`）。⚠️ 这与 `_shape_terms` **语义不同**：后者量的是
         #     「切完之后**剩余手**好不好」，选切张时它不是主序（2026-10-03 用户指出：
