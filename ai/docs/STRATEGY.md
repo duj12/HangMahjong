@@ -291,9 +291,13 @@
 - v5 的 `k1_enabled`（`HZ_V5_K1`，默认关）**不再否决 k1**；白数/墙深/进张分档由本链统一负责。
   `k1_opp_gate`（对手 3 副露以上不投机）作为 v5 的**追加**风控保留（`_k1_veto`）。
 
-**玄武靶子实测（652 判胡点）**：新口径判胡/弃胡分歧 **51/652**（其中「我们弃·他胡」误弃仅
-**7** 手；旧 v6 口径误弃 16 手）。分歧大头是 pb·白=2 的 25 手——那是「2 白爆头直接胡」的
-**刻意选择**，不是回归。
+**玄武靶子实测**（`tools/xuanwu_hu_fixture.py --eval`，652 个判胡点；2026-10-03 复跑，
+v6 与 v8 逐字相同）：**动作级分歧 49**，其中
+**「他胡·我们弃胡」只有 5 手**（该胡没胡，唯一危险方向）、「他弃·我们胡」44 手（我们更保守）。
+同一口径下的**改动前**是 96 手（64 + 32，其中危险方向 **32**）⇒ **危险方向 32 → 5**。
+另有 14 手「双方都弃胡但切张不同」不在本靶子的比较口径内（该工具**只看动作、不计弃张**）。
+分歧大头仍是 pb·白≤2 那一群——玄武在爆头态选择弃胡等杠、我们直接胡，这是「2 白爆头直接胡」的
+**刻意选择**（用户 2026-10-03 拍板），不是回归。
 
 ## 5. P3b 副露/杠（strategy/claim.py，sim 与 net 共用 decide_claim/decide_gang）
 
@@ -330,7 +334,9 @@
 
 ## 7. 回归与跑法（conda env `hzbot`，`cd ai`）
 
-- 全量单测：`python -m unittest discover -s tests`（**417 项**；v5 新增 `tests/test_v5.py` 43 项）。
+- 全量单测：`python -m unittest discover -s tests`（**593 项**，2026-10-03；新增集见
+  `test_hu_chain.py`（判胡单源 + 活墙下限）/`test_net_wall.py`（活墙恒等式）/
+  `test_net_visible.py`（可见牌重建）/`test_v8_keep_baotou.py`）。
   （后台跑 bench 时 `test_eval_wild.PerfSmokeTest` 会因 CPU 争抢计时假失败，先停 bench 再跑。）
 - 单局 A/B：`python -m hzbot.eval.bench --n 1000 --rounds 1 --seats smart3 smart2 smart2 smart1 --jobs 8`
 - **连庄整场 A/B**：`--rounds N`（**默认 8**）→ 此时 `--n` 是**场数**（每场 N 局）而非局数；
