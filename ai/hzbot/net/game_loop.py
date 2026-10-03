@@ -74,11 +74,13 @@ def wall_delta(ev) -> int:
 
 
 # 牌底死牌：门户 §一「牌墙：最后 10 墩（20 张）保留不摸；最后 10 墩之内禁止杠牌」。
-# 服务端 wall_remaining **含**这 20 张（局初 82/83 实测；若已扣则局初应为 63/64）
-# → 策略闸门统一减 tail（见 _infer_wall_tail）。
+# **规则写死，无需运行时推断**：服务端 `wall_remaining` 是**含这 20 张的实时值**
+# （局初 82/83、局中实测 82/62/48）→ 策略闸门一律 `活墙 = wall_remaining − _DEAD_WALL`
+# （见 `_tail_for_ev`）。旧版按「局初 raw > 64 ⇒ 含死牌」单向推断，**中途入席/重连**
+# 时第一次快照已在局中（raw 已是 ≤64 的实时值）→ 判不出 → tail 留 0 → 活墙虚高 20
+# → 弃胡闸门偏松；2026-10-03 按用户口径删除推断。
 _DEAD_WALL = 20
 _WALL_AFTER_DEAL = 136 - 4 * 13                 # = 84：发牌后整墙余量
-_WALL_MAX_IF_LIVE_ONLY = _WALL_AFTER_DEAL - _DEAD_WALL   # = 64：若已扣死牌，局初上限
 # 每"消耗"这么多张牌拉一次**全量快照重锚**（低频：每帧全量快照实测让 429 翻 11 倍）。
 _WALL_RESYNC_DRAWS = int(os.environ.get("HZ_WALL_RESYNC_DRAWS", "20") or 20)
 
@@ -213,8 +215,24 @@ class GamePlayer:
         #    第 15 次 live=48 真值≈5）。改用 `wall_delta` 的**可见事件**恒等式，逐点精确。
         self._wall_anchor = 0             # 快照时刻的墙（锚）
         self._wall_consumed = 0           # 距上次快照的牌墙消耗量（= 总摸牌数，见 wall_delta）
-        self._wall_includes_dead = False  # 已证明 wall_remaining 含牌底 20 张死牌？
-        self._tail_for_ev = 0             # 传给策略 ctx 的 tail（=20 时闸门按活墙算）
+        # 我方「刚摸、尚未打出」那一张的欠账：`wall_delta` 的恒等式**按"这一手结束"记账**
+        # （我方的摸牌要等**弃牌事件**才 +1），故判胡那一刻 `_wall_consumed` 少 1 张
+        # → 活墙虚高 1；而牌谱/真值是 `tile_drawn` 一到就记 → 两边恒差 +1（2026-10-03
+        # 实测 4/4 条都是正差 +1）。这里补上：我方摸牌 +1、我方弃牌/副露事件清零
+        # （清零后恒等式自己会把它算进去，不会重复扣）。
+        self._own_draw_pending = 0
+        # 传给策略 ctx 的 tail：**恒 = 牌底 20 张**（规则写死，不校准）→ 策略侧
+        # `活墙 = wall_remaining − tail` 即"这一旬还能摸几张"。`HZ_NET_TAIL` 仅作
+        # 对拍/回滚的显式覆盖（旧版在这里放的是「推断结果」，已删）。
+        _force_tail = os.environ.get("HZ_NET_TAIL")
+        if _force_tail is None:
+            self._tail_for_ev = _DEAD_WALL
+        else:
+            try:
+                self._tail_for_ev = int(_force_tail)
+            except ValueError:
+                log.warning("[%s] HZ_NET_TAIL=%r 非整数，忽略", self.cfg.role, _force_tail)
+                self._tail_for_ev = _DEAD_WALL
         self._baotou = False              # 最近快照是否爆头听（pending_baotou 近似）
         # **未断动作链**（= 平台 `god.chain_count`）：飘与杠各 +1，打出任何非飘非杠的牌清零。
         # 优先用快照里的 `god.chain_count`（有就覆盖），否则本地按「自己的弃牌/杠事件」维护
@@ -855,7 +873,7 @@ class GamePlayer:
         self._wall_rem = int(board.wall_remaining or 0)
         self._wall_anchor = self._wall_rem          # ★ 每次快照都重锚（快照是新鲜的）
         self._wall_consumed = 0
-        self._infer_wall_tail(self._wall_rem, begin)
+        self._own_draw_pending = 0                  # 快照含当下所有摸牌 → 欠账清零
         self._baotou = bool(board.baotou)
         # 「已亮出」计数按快照重建（副露恒精确；牌河在快照带 `discards` 时同样精确）。
         # 放在 `begin` 分支**之后**：换局时不能简单清零（见 `_rebuild_pub` 的说明）。
@@ -875,40 +893,9 @@ class GamePlayer:
         不是自己的摸牌数 —— 后者是真服私有事件流下唯一可见的摸牌，只占 1/4。
         每 `_WALL_RESYNC_DRAWS` 张消耗量拉一次全量快照重锚（也顺带校正丢事件的漂移）。
         """
-        return max(0, self._wall_anchor - self._wall_consumed)
+        return max(0, self._wall_anchor - self._wall_consumed
+                   - self._own_draw_pending)
 
-    def _infer_wall_tail(self, raw: int, begin: bool):
-        """自校准：服务端 ``wall_remaining`` 是否含牌底 20 张死牌。
-
-        发牌后整墙余 84（=136−4×13）；若该值已扣死牌则局初上限 64。故 **raw > 64 即证明含死牌**
-        ——这是单向后验（raw ≤ 64 时两种口径都可能，无法区分）。真服实测局初 82/83 ⇒ **含死牌**
-        ⇒ `tail=20`。``HZ_NET_TAIL`` 可强制覆盖（对拍/回滚用）。
-
-        ⚠️ `wall_remaining` 是会掉的**实时值**（局中实测 82/62/48），而 `raw > 64` 只可能在局初出现
-        —— 所以这条是**单向闩锁**：任何一次快照证明含死牌就把 tail 定成 20，此后不再回头。
-        已知失效场景：**中途入席/重连**（第一次快照已经在局中，raw ≤ 64）→ 无法判定 → tail 留 0
-        → 活墙虚高 20。这种局用 `HZ_NET_TAIL=20` 强制定案。
-        """
-        force = os.environ.get("HZ_NET_TAIL")
-        if force is not None:
-            try:
-                self._tail_for_ev = int(force)
-            except ValueError:
-                log.warning("[%s] HZ_NET_TAIL=%r 非整数，忽略", self.cfg.role, force)
-            return
-        if raw > _WALL_MAX_IF_LIVE_ONLY:
-            if not self._wall_includes_dead:
-                self._wall_includes_dead = True
-                self._tail_for_ev = _DEAD_WALL
-                log.info("[%s] %s 判定 wall_remaining **含**牌底死牌（局初 %d > %d）"
-                         "→ 追番/爆头闸门 tail=%d（活墙 = wall_remaining − %d）",
-                         self.cfg.role, self.gid, raw, _WALL_MAX_IF_LIVE_ONLY,
-                         _DEAD_WALL, _DEAD_WALL)
-        elif begin and not self._wall_includes_dead:
-            log.debug("[%s] %s 局初 wall_remaining=%d ≤ %d —— 含/不含死牌无法区分，"
-                      "本局沿用 tail=%d（旧行为）；连续多局都判不出请用 HZ_NET_TAIL 定案",
-                      self.cfg.role, self.gid, raw, _WALL_MAX_IF_LIVE_ONLY,
-                      self._tail_for_ev)
 
     def _is_dealer_turn(self, board: Board) -> bool:
         return (board.phase == "draw" and board.turn == self.seat
@@ -1006,6 +993,7 @@ class GamePlayer:
                     self.hand.append(tile)
                     self.last_drawn = tile
                     self._last_self_draw = tile
+                    self._own_draw_pending += 1          # 这张还没进 consumed（见其定义处）
                     self._pending_draw = True
                     self._pending_since = time.monotonic()   # 本轮摸牌待行动起点
                     self._arm_discard_timer()                # ★ 兜底：绝不把出牌权让给服务端
@@ -1064,6 +1052,7 @@ class GamePlayer:
                 if seat == self.seat:
                     if tile:
                         self._remove_one(tile)
+                    self._own_draw_pending = 0           # 恒等式已把这次摸牌计进去
                     self._pending_draw = False
                     self._need_discard = False
                     self._last_self_draw = None
@@ -1090,6 +1079,7 @@ class GamePlayer:
                 self._rec_meld_ev(ev)
                 self._reveal_meld(ev)   # 各家副露都会亮牌（影响绝张判断）
                 if seat == self.seat:
+                    self._own_draw_pending = 0          # 我方副露这一手没摸牌（杠后补摸会另置）
                     self._dec_seq = ev.get("seq", -1)   # 自家副露 → 随后那次强制弃张的对账锚
                 if seat == self.seat and etype == "gang":
                     self._chain += 1     # 杠 = 动作链 +1（本地记账；快照有 chain_count 时被覆盖）

@@ -1287,8 +1287,8 @@ def _tanki_discard(ids, melds, pub, hold=None, shape=None,
     if pub[BAI] >= 4:
         return None                      # 白绝张 → 爆头路径不存在
     # 刻意**不设墙深门**（§3 副露侧有 `TANKI_LIVE_MIN`）：那需要 tail（牌底 20 张），
-    # 而 tail 是 net 侧 `_infer_wall_tail` 的运行时自校准产物、sim 没有；跨引擎对齐
-    # 的收益不抵风险。触发条件（真单骑 + 白活着 + 听牌态）本身已够窄。
+    # 而 sim 侧 ctx 不带该量、跨引擎对齐收益不抵风险（net 侧 tail 恒 = 20，见
+    # `game_loop._tail_for_ev`）。触发条件（真单骑 + 白活着 + 听牌态）本身已够窄。
 
     # 候选枚举与早退口径**逐字对齐** `_pick_discard_v3` 的候选段：任一处走不通都
     # 直接 None 交给 v3，绝不在候选集上自作主张。改了 v3 那段请同步这里。

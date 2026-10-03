@@ -57,7 +57,7 @@ class EvConfig:
 
 # ---- v5 §4：k1 的「白数 × 墙深 × 庄闲」分档门（2026-09-14）----
 # 「总有效牌墙」= 136 张 − 4 家 ×13 张发牌 − 20 张牌底死牌 = 64（与 net 侧
-# `game_loop._WALL_MAX_IF_LIVE_ONLY` 同源）。「活墙」= wall_remaining − tail。
+# `game_loop._DEAD_WALL` 同源）。「活墙」= wall_remaining − tail（tail 恒 = 20）。
 TOTAL_LIVE_WALL = 136 - 4 * 13 - 20          # = 64
 K1_LIVE_HALF = TOTAL_LIVE_WALL // 2          # = 32：牌局进行到一半
 K1_LIVE_THIRD = -(-TOTAL_LIVE_WALL * 2 // 3)  # = 43：64×2/3 上取整（牌局 1/3 处）

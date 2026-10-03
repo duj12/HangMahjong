@@ -89,6 +89,7 @@ class LiveWallTest(unittest.TestCase):
         class _Stub:
             _wall_anchor = 83
             _wall_consumed = 0
+            _own_draw_pending = 0
 
         s = _Stub()
         self.assertEqual(GamePlayer._live_wall(s), 83)
@@ -106,8 +107,33 @@ class LiveWallTest(unittest.TestCase):
         class _Stub:
             _wall_anchor = 5
             _wall_consumed = 9
+            _own_draw_pending = 0
 
         self.assertEqual(GamePlayer._live_wall(_Stub()), 0)
+
+
+    def test_pending_own_draw_keeps_wall_honest(self):
+        """我方**刚摸、尚未打出**那张：活墙要立刻 −1，且打出时不能重复扣。
+
+        `wall_delta` 按"这一手结束"记账（我们的摸牌要等弃牌事件才 +1），而牌谱/真值是
+        `tile_drawn` 一到就记 → 判胡那一刻两边恒差 +1（2026-10-03 实测 4/4 条正差）。
+        `_own_draw_pending` 就是这个欠账：摸牌 +1、弃牌清零，与恒等式**交接不跳变**。
+        """
+        from hzbot.net.game_loop import GamePlayer
+
+        class _Stub:
+            _wall_anchor = 83
+            _wall_consumed = 0
+            _own_draw_pending = 0
+
+        s = _Stub()
+        self.assertEqual(GamePlayer._live_wall(s), 83)
+        s._own_draw_pending = 1                     # 我方摸到一张，还没打出去
+        self.assertEqual(GamePlayer._live_wall(s), 82)      # 立刻就少一张
+        # 打出之后：恒等式 +1、欠账清零 → 仍是 82（交接不跳变、不重复扣）
+        s._wall_consumed += wall_delta(_ev("tile_discarded", tile="1w"))
+        s._own_draw_pending = 0
+        self.assertEqual(GamePlayer._live_wall(s), 82)
 
 
 if __name__ == "__main__":
