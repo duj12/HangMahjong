@@ -124,10 +124,14 @@ class _Turn:
     """
 
     def __init__(self, hand_codes: list[str], drawn_tile: str | None, catch_play: bool,
-                 melds: list[dict] | None = None):
+                 melds: list[dict] | None = None, seq: int = -1):
         self.my_hand = list(hand_codes)
         self.drawn_tile = drawn_tile
         self.catch_play = catch_play
+        # 触发本次决策的**事件 seq**（自家 `tile_drawn` / 自家副露事件）——纯粹用于
+        # 离线对账：真值（`replay_compare` 的记录）也带同一条事件的 seq，两边可**严格对齐**，
+        # 不再靠"手牌 + 顺序"配对（那套会在碰/吃后的强制弃张处整体错位一格）。
+        self.seq = seq
         # 连内层 tiles 一起复制：浅拷 dict 仍与调用方共享同一个 list
         self.melds = [dict(m, tiles=list(m.get("tiles") or [])) for m in (melds or [])]
         self.phase = "draw"
@@ -180,6 +184,9 @@ class GamePlayer:
         self._pub_meld: Counter = Counter()   # 各家副露亮出的牌
         self._pub_self_booked: Counter = Counter()   # 自家已提交、waiting 回声的弃牌（防重复计）
         self._pub_discards_field = None       # 快照是否带 `discards`（None=未观测；只打一次日志）
+        # 触发本次决策的事件 seq（自家摸牌 / 自家副露）——供 `[diag]` 打印，
+        # 离线对账时与真值记录的 seq 严格对齐（见 `_Turn.seq`）。
+        self._dec_seq = -1
         # 各座位累计副露**副数**（v5 §4 的 k1 追爆头门要用；补杠不另计一副）。
         # 与 `_pub` 同生命周期：换局/局终一起清。
         self._meld_cnt: list[int] = [0, 0, 0, 0]
@@ -991,6 +998,7 @@ class GamePlayer:
                 self._on_round_ended(ev)
             elif etype == "tile_drawn":
                 if seat == self.seat and tile:
+                    self._dec_seq = ev.get("seq", -1)   # 本次决策由这张摸牌触发（对账用）
                     # 本地算爆头听（摸前）：不依赖服务端 god.baotou（真服偶发没置 True → 摸真牌被追爆头误拒）
                     if tile != _BAI_CODE:
                         from hzbot.engine.eval_hand import win_any_draw  # noqa: PLC0415
@@ -1081,6 +1089,8 @@ class GamePlayer:
                 self._count_meld(ev)
                 self._rec_meld_ev(ev)
                 self._reveal_meld(ev)   # 各家副露都会亮牌（影响绝张判断）
+                if seat == self.seat:
+                    self._dec_seq = ev.get("seq", -1)   # 自家副露 → 随后那次强制弃张的对账锚
                 if seat == self.seat and etype == "gang":
                     self._chain += 1     # 杠 = 动作链 +1（本地记账；快照有 chain_count 时被覆盖）
                 if seat == self.seat:
@@ -1111,10 +1121,11 @@ class GamePlayer:
         # 结算本批的行动义务
         if self._need_discard:
             self._need_discard = False
-            await self._decide(_Turn(self.hand, None, False, self.melds))
+            await self._decide(_Turn(self.hand, None, False, self.melds, seq=self._dec_seq))
         elif self._pending_draw and self.last_drawn:
             self._pending_draw = False
-            await self._decide(_Turn(self.hand, self.last_drawn, self.catch_discarder >= 0, self.melds))
+            await self._decide(_Turn(self.hand, self.last_drawn,
+                                     self.catch_discarder >= 0, self.melds, seq=self._dec_seq))
 
     def _reveal_meld(self, ev):
         """各家副露都会亮牌：更新已亮出计数（供“绝张/还有剩余”判断）。"""
@@ -1679,11 +1690,14 @@ class GamePlayer:
         if action.get("action") in ("discard", "hu", "gang"):
             vis = self._visible34()
             pub = ",".join(f"{ids2codes([i])[0]}:{n}" for i, n in enumerate(vis) if n)
-            log.info("[diag] %s %s 决策=%s 手=%s 副露=%s 可见={%s} fd=%s 决策耗时%.0fms",
+            # `seq=` = 触发本次决策的事件 seq（自家摸牌/自家副露）。离线对账就按它严格对齐
+            # 真值记录（`replay_compare` 的记录同样带 seq），不再靠"手牌+顺序"配对。
+            log.info("[diag] %s %s seq=%d 决策=%s 手=%s 副露=%s 可见={%s} fd=%s 决策耗时%.0fms",
                      self.cfg.role, self.gid,
+                     getattr(turn, "seq", -1),
                      action, "".join(ids2codes(sorted(parse(turn.my_hand)))),
                      ";".join(f"{m.get('kind')}:{''.join(m.get('tiles') or [])}"
-                              for m in turn.melds) or "-", pub, _fd_before,
+                               for m in turn.melds) or "-", pub, _fd_before,
                      self._plan_ms)
         if action["action"] == "hu":
             # P2：不再每次预拉全量快照复核（那是 1 条 GET，其 429 退避会把“摸到即胡张”拖超窗被代打、

@@ -250,6 +250,7 @@ def replay_round(blocks, round_meta, seat, room, game_id):
     buf = None                              # 当前「别人打出的这张牌」的响应窗口
     if dealer == seat:                      # ⚠️ 口径 1
         pending = {"kind": "draw", "drawn": None, "wall": WALL_AFTER_DEAL,
+                   "seq": 0,                       # 庄家开局直抽：无事件，用 0 作哨兵
                    "pre": list(hands[seat]), "pre_melds": _snap_melds(melds[seat]),
                    "snap": _snapshot(hands, melds, pond)}
         pending.update({"win": win_from_state(parse(list(hands[seat])), melds[seat]),
@@ -274,6 +275,7 @@ def replay_round(blocks, round_meta, seat, room, game_id):
                 if s == seat:
                     catch_now = catch >= 0 and catch != seat
                     pending = {"kind": "draw", "drawn": e.get("tile"),
+                               "seq": e.get("seq", -1),   # 触发决策的事件 seq（与 net `[diag]` 对齐）
                                "wall": WALL_AFTER_DEAL - draws,
                                "pre": list(hands[seat]), "pre_melds": _snap_melds(melds[seat]),
                                "snap": _snapshot(hands, melds, pond),
@@ -347,6 +349,7 @@ def replay_round(blocks, round_meta, seat, room, game_id):
             if buf is not None and buf.get("tile") == tile:      # ⚠️ 口径 3：副露窗口
                 if s == seat and etype in ("peng", "chi"):
                     pending = {"kind": "claim", "drawn": tile,
+                               "seq": e.get("seq", -1),   # 副露事件 seq（与 net `[diag]` 对齐）
                                "wall": buf["wall"],
                                "pre": buf["pre"], "pre_melds": buf["pre_melds"],
                                "tile": tile, "discarder": buf["discarder"],
