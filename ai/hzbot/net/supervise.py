@@ -35,7 +35,7 @@ _RETRY_CAP = float(os.environ.get("HZ_RETRY_CAP", "8.0"))
 # 而桶容量只有 1（`TOTAL_BURST`）。排队让"开局第一手"的摄入闭环拉到 ~2.1s，
 # 3s 出牌窗被吃掉 → 服务端代打（两轮各 1 次，都落在某桌第一手）。
 # 0 = 关（回旧行为）。
-_START_STAGGER = float(os.environ.get("HZ_TABLE_STAGGER", "0.15"))
+_START_STAGGER = float(os.environ.get("HZ_TABLE_STAGGER", "0"))   # 默认关（2026-10-03：未验证出收益，先回到基线变量集）
 
 
 async def supervise_tables(spawn, gids, *, role: str, fails: dict[str, int],

@@ -82,6 +82,17 @@ _WALL_MAX_IF_LIVE_ONLY = _WALL_AFTER_DEAL - _DEAD_WALL   # = 64：若已扣死�
 # 每"消耗"这么多张牌拉一次**全量快照重锚**（低频：每帧全量快照实测让 429 翻 11 倍）。
 _WALL_RESYNC_DRAWS = int(os.environ.get("HZ_WALL_RESYNC_DRAWS", "20") or 20)
 
+# SSE 帧驱动的摄入里，**等唤醒的兜底超时**（秒）。原值 5.0 太贵：
+# notify 消费协程与主循环共用一条事件循环，`_window_check()` 里 await 一次 claim 提交
+# （POST 最长 5s）就会把**后续帧的唤醒**一起卡住 → 主循环只能等满兜底才去短拉。
+# 真服实证（房 a_88cacd61da78 16:54）：一手"距摸牌 5048ms"、摄入闭环 5050ms、提交连续 409
+# → 服务端代打。缩到 1.0s：即使帧被卡，也能在 1 秒内主动短拉兜住（3s 出牌窗留足余量），
+# 代价只是空闲时多几次"拉不到新事件"的短拉（短拉本身 1.5s 超时，实测总速率仍 ≤12/s）。
+_SSE_FALLBACK_SECS = float(os.environ.get("HZ_SSE_FALLBACK_SECS", "1.0"))
+# **坏事件看门狗**阈值（见 `GamePlayer._note_bad`）：窗口内这么多「代打/409」就重建本桌。
+_BAD_LIMIT = int(os.environ.get("HZ_BAD_LIMIT", "3") or 0)
+_BAD_WINDOW = float(os.environ.get("HZ_BAD_WINDOW", "120"))
+
 # 连续提交失败到几次就判定本桌已废（抛 TableUnhealthy 让监督层重连）。
 # 取 3：单次抖动/瞬时 5xx 仍能靠上层重同步自愈，连续 3 次才说明是系统性问题。
 _SUBMIT_FAIL_LIMIT = 3
@@ -187,6 +198,12 @@ class GamePlayer:
         # 触发本次决策的事件 seq（自家摸牌 / 自家副露）——供 `[diag]` 打印，
         # 离线对账时与真值记录的 seq 严格对齐（见 `_Turn.seq`）。
         self._dec_seq = -1
+        # **坏事件看门狗**：本桌出现「服务端代打 / 提交 409」的次数与时刻。
+        # 背景（2026-10-03 两轮雪崩）：一旦某桌因链路抖动落后，它会进入"退避→积压→超窗 409→
+        # 代打→更落后"的自锁，越打越亏（run5 单轮 111 次代打）。这里在**本桌**层面识别它并
+        # 抛 `TableUnhealthy` → 交给 `supervise_tables` **重建本桌**（新 GamePlayer 从快照重来，
+        # 本地积压/游标一并清掉），把损失限制在几手之内。
+        self._bad_at: list[float] = []
         # 各座位累计副露**副数**（v5 §4 的 k1 追爆头门要用；补杠不另计一副）。
         # 与 `_pub` 同生命周期：换局/局终一起清。
         self._meld_cnt: list[int] = [0, 0, 0, 0]
@@ -665,7 +682,8 @@ class GamePlayer:
                     # 只在「本地 cursor 落后于 SSE 水位」时才需要拉；否则等帧/兜底，不空拉。
                     if self.cursor >= self._wake_seq:
                         try:
-                            await asyncio.wait_for(self._wake_ing.wait(), timeout=5.0)
+                            await asyncio.wait_for(self._wake_ing.wait(),
+                                                   timeout=_SSE_FALLBACK_SECS)
                         except asyncio.TimeoutError:
                             pass
                         self._wake_ing.clear()
@@ -1065,6 +1083,7 @@ class GamePlayer:
                                 (now - self._round_t0) * 1000.0 if self._round_t0 else -1.0,
                                 plan_ms, in_plan,
                                 getattr(self, "_last_act", None), hand_now, would_hu)
+                    self._note_bad("代打")     # 雪崩看门狗（见 _note_bad）
                     self._pending_since = None
                     self._plan_start = None
                 if seat == self.seat:
@@ -2052,6 +2071,33 @@ class GamePlayer:
             " → 拿这手 POST /portal/api/tools/fan-calc 定性",
             self.gid, probe["round_no"], data.get("draw"), ev.get("seat"),
             " ".join(probe["hand"]), probe["melds"] or "-", probe["drawn"], probe["local_win"])
+
+    def _note_bad(self, kind: str) -> None:
+        """记一次**服务端代打**。窗口内超阈值 → 抛 `TableUnhealthy` 让监督层**重建本桌**。
+
+        口径（2026-10-03，用户要求"往收敛走、别雪崩"）：`HZ_BAD_LIMIT`（默认 3）次代打落在
+        `HZ_BAD_WINDOW`（默认 120s）内即判定本桌已陷入自锁。重建代价 = 本桌重拉快照（~1s），
+        收益 = 打断"越落后越代打"的正反馈（实测雪崩轮单桌能连吃几十次代打）。
+
+        **只数代打，不数 409**：409=窗关了属正常（`tests/test_gameflow.test_409_does_not_count`
+        钉的是 2026-09-12 的既定裁定），而持续落后**必然**会产出代打 —— 由代打这一步兜住。
+        """
+        now = time.monotonic()
+        self._bad_at = [t for t in self._bad_at if now - t <= _BAD_WINDOW]
+        self._bad_at.append(now)
+        n = len(self._bad_at)
+        # **分级**（2026-10-03，用户要求"确认没有严重问题"）：先软后硬。
+        # 硬重建会累计监督层的 `fails`，连吃满 max_fails=5 会被**放弃本桌**（比代打更糟：
+        # 剩下几局全程无人操作）。所以 2 次先做**软自愈**（强制全量重同步：cursor 跳到最新、
+        # 丢掉积压，本地态由快照重建），只有继续恶化到 `_BAD_LIMIT` 才升级成重建。
+        if n >= _BAD_LIMIT:
+            raise TableUnhealthy(
+                f"{self.gid} {_BAD_WINDOW:.0f}s 内 {n} 次坏事件（{kind}）→ 判定自锁，重建本桌")
+        if n >= 2 and not self._needs_resync:
+            log.warning("[%s] %s %.0fs 内第 %d 次代打（%s）→ **软自愈**：强制全量重同步"
+                        "（cursor 跳到最新、丢弃积压；再恶化到 %d 次才重建本桌）",
+                        self.cfg.role, self.gid, _BAD_WINDOW, n, kind, _BAD_LIMIT)
+            self._needs_resync = True
 
     def _note_submit_fail(self):
         """记一次提交失败；连续到阈值就抛 TableUnhealthy 让监督层重连本桌。
