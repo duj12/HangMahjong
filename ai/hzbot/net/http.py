@@ -354,9 +354,14 @@ class Client:
             if acquired:
                 self._conc.release()
 
-    async def get(self, path: str, *, timeout: float | None = None):
-        return await self.request("GET", path, timeout=timeout)
+    async def get(self, path: str, *, timeout: float | None = None, urgent: bool = False):
+        """GET（`urgent=True` 走 0.10s 优先口子）。
 
+        对/state 的**决策关键短拉**要置 urgent：令牌桶容量只有 1（见 `TOTAL_BURST`），
+        10 桌同拍时后面的请求要排队 ~1s（本轮真服探针：开局 p90 1.1s / p99 2.1s），
+        而这一拉决定的是"自家刚摸到什么牌"。给决策关键拉一个短优先口子，其余照常排队。
+        """
+        return await self.request("GET", path, timeout=timeout, urgent=urgent)
     async def post(self, path: str, body=None, *, timeout: float | None = None):
         return await self.request("POST", path, body=body, timeout=timeout, urgent=True)
 

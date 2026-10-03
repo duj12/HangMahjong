@@ -487,7 +487,7 @@ class GamePlayer:
         finally:
             self._probe_add("poll_rt", (time.monotonic() - t0) * 1000.0)
 
-    async def _poll_short(self, seq: int, timeout: float = 1.5):
+    async def _poll_short(self, seq: int, timeout: float = 1.5, urgent: bool = False):
         """短超时拉增量（不挂长轮询）：无新事件→超时→返回 None（当作无事，稍后再拉）。
 
         这样 10 桌不再各挂一条长轮询（并发 10 > 服务端 ~8 上限 → 429）；改由 SSE notify 唤醒
@@ -503,12 +503,24 @@ class GamePlayer:
         """
         try:
             return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}",
-                                         timeout=timeout)
+                                         timeout=timeout, urgent=urgent)
         except ApiError as e:
             if e.status in (0, 429):     # 超时(无事件) / 429 → 本轮无数据
                 self._note_poll_miss(e)
                 return None
             raise
+
+    def _ingest_urgent(self) -> bool:
+        """本次短拉是否"决策关键"（走令牌桶的 0.10s 优先口子）。
+
+        真服探针（2026-10-03）：`GET_conc` 恒 0，瓶颈全在**令牌桶排队** ——
+        容量只有 1（`TOTAL_BURST=1`）、速率 15/s，10 桌同拍时后面的请求要排 1~2s
+        （开局 p90 1.1s / p99 2.1s），而这一拉常常决定"自家刚摸到什么牌"。
+        只在"本桌马上要动作"时插队：待摸牌 / 待出牌 / 响应窗内 / 等自家弃牌回执。
+        空闲时照常排队，避免把整体速率顶穿 16/s 引起 429 风暴。
+        """
+        return bool(self._pending_draw or self._need_discard
+                    or self._win_phase or self._await_self_discard)
 
     def _note_poll_miss(self, e: ApiError) -> None:
         """短拉失败分类计数 + 限频日志（「零响应」必须看得见）。"""
@@ -657,7 +669,8 @@ class GamePlayer:
                         except asyncio.TimeoutError:
                             pass
                         self._wake_ing.clear()
-                    res = await self._poll_short(self.cursor)
+                    # 决策关键短拉走优先口子（桶容量只有 1，10 桌同拍会排到 1~2s 之外）
+                    res = await self._poll_short(self.cursor, urgent=self._ingest_urgent())
                     if res is None:
                         # 短拉 429/超时：**指数退避** 0.2→0.4→0.8 封顶 1s。
                         # 旧实现固定睡 0.1s 再重试 —— 落后时（cursor < wake_seq）会连着被 429、

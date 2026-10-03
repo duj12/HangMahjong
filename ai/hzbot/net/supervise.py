@@ -29,6 +29,13 @@ log = logging.getLogger("hzbot.supervise")
 _TRANSIENT = frozenset({0, 502, 503, 504})   # 0 = 连接层错误（见 net/http.ApiError）
 _RETRY_BASE = float(os.environ.get("HZ_RETRY_BASE", "1.0"))
 _RETRY_CAP = float(os.environ.get("HZ_RETRY_CAP", "8.0"))
+# 开局 10 桌**错峰启动**间隔（秒）。为什么需要：真服探针（2026-10-03 房 a_ccf3d2cfa7f7）
+# 显示瓶颈全在**令牌桶排队**（`GET_conc` 恒 0，`GET_bucket` 开局 p90 1.1s / p99 2.1s），
+# 因为 10 桌在同一个瞬间各自拉一次全量快照（`seq=0`，最贵的一发）+ 建 SSE 连接，
+# 而桶容量只有 1（`TOTAL_BURST`）。排队让"开局第一手"的摄入闭环拉到 ~2.1s，
+# 3s 出牌窗被吃掉 → 服务端代打（两轮各 1 次，都落在某桌第一手）。
+# 0 = 关（回旧行为）。
+_START_STAGGER = float(os.environ.get("HZ_TABLE_STAGGER", "0.15"))
 
 
 async def supervise_tables(spawn, gids, *, role: str, fails: dict[str, int],
@@ -67,7 +74,16 @@ async def supervise_tables(spawn, gids, *, role: str, fails: dict[str, int],
 
     done: set[str] = set()
     abandoned: set[str] = set()
-    pending = {_spawn(g) for g in gids}
+    # ★ 错峰启动：**每桌之间**隔 `HZ_TABLE_STAGGER` 秒再起下一桌
+    #（10 桌 → 最后一桌晚 (10−1)×0.15 ≈ 1.35s；⚠️ 别写成 `sleep(stagger*i)` 累加，
+    #  那会让最后一桌等到 Σi×0.15 ≈ 6.8s）。
+    # 收益是"每桌的首发快照都不用在桶里排队"，代价只是最后一桌晚 ~1.3s 进入——而房间是
+    # 我们入席后才开打的，这点延迟不影响服务端计时（每一局自己的时钟不变）。
+    pending: set = set()
+    for _i, _g in enumerate(sorted(gids)):
+        if _START_STAGGER and _i:
+            await asyncio.sleep(_START_STAGGER)
+        pending.add(_spawn(_g))
     while pending or retry_at:
         now = time.monotonic()                       # 到点的退避重连
         for _g in [g for g, t in retry_at.items() if t <= now]:
