@@ -45,10 +45,6 @@ MAX_FAIL="${MAX_FAIL:-30}"            # 连续失败上限（网络长时间不�
 MIN_ROUND_SEC="${MIN_ROUND_SEC:-90}"  # 单轮最短有效时长
 STALL_SECS="${STALL_SECS:-180}"       # 看门狗：日志多久无增长算卡死
 POLL_SECS="${POLL_SECS:-30}"          # 看门狗巡检间隔
-# ★ 止损：单个会话内「服务端代打」超过这个次数 → 判定本会话已雪崩，**掐掉会话并停止循环**。
-# 依据 2026-10-03 run5：一次链路抖动 + 重试放大 → 自锁 → 单轮 111 次代打、净分 −267。
-# 与其整轮陪跑，不如早停：代打到 6 次就已经说明这一轮废了（MAX_ROUNDS>0 时可人工重启）。
-MAX_AUTOPLAY="${MAX_AUTOPLAY:-6}"
 # 轮间节奏（按上一轮结算净分，用户 2026-09-16）：赢了**不额外等**、输了等满 1 分钟。
 WIN_GAP_SECS="${WIN_GAP_SECS:-0}"     # 上一轮净分 > 0 时的轮间间隔（0 = 不额外等，直接进下一桌）
 PENALTY_SECS="${PENALTY_SECS:-60}"    # 上一轮净分 ≤ 0 时的等待（取代上面那个间隔；=0 关闭该逻辑）
@@ -85,23 +81,10 @@ run_one_session() {
         --tokens "$TOKEN_FILE" --policy "$POLICY" >> "$LOG" 2>&1 &
   fi
   local pid=$! last=0 stall=0 size
-  local sess_off autoplay
-  sess_off=$(wc -c < "$LOG" | tr -d ' ')     # 本会话起始偏移：只数**本会话**新产生的代打
   while kill -0 "$pid" 2>/dev/null; do
     sleep "$POLL_SECS"
     kill -0 "$pid" 2>/dev/null || break
     size=$(wc -c < "$LOG" | tr -d ' ')
-    # ★ 止损检查：本会话累计代打次数（tail 从会话起点算）
-    if [ "${MAX_AUTOPLAY:-0}" -gt 0 ]; then
-      autoplay=$(tail -c +$((sess_off + 1)) "$LOG" | grep -c "疑似服务端代打" || true)
-      if [ "$autoplay" -ge "$MAX_AUTOPLAY" ]; then
-        echo "  🛑 止损：本会话已 $autoplay 次服务端代打（≥ $MAX_AUTOPLAY）→ 判定雪崩，掐会话并停循环 $(date '+%F %T')" >> "$LOG"
-        touch "$STOP"
-        pkill -KILL -P "$pid" 2>/dev/null
-        kill -KILL "$pid" 2>/dev/null
-        break
-      fi
-    fi
     if [ "$size" -le "$last" ]; then
       stall=$(( stall + POLL_SECS ))
       if [ "$stall" -ge "$STALL_SECS" ]; then

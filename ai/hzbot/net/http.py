@@ -21,11 +21,6 @@ log = logging.getLogger("hzbot.http")
 # 令牌桶速率。**门户 §2.3 配额表**（权威）：state 轮询 16 次/秒、每用户并发挂起轮询 ≤32、
 # 自动匹配 10 次/分。曾经这里写 10、"并发上限 ~8"——那是**旧架构下的经验推断**，不是门户规定；
 # 按门户我们可以用满 16/s（留一点余量取 15），且 10 条长轮询远在 32 并发之内。
-# ⚠️ 2026-10-03 试过降到 12/s 给"开局 10 桌同拍"留余量，但**没有拿到净收益证据**：
-# 已验证的三轮（resume/run2/run3）都跑在 15/s，代打 0/1/1；其中 run3 开局第 4 秒也吃了一个
-# 429，整轮照样只有 1 次代打、+80 分 —— 说明"开局 429"本身不致命，真凶是**服务端/链路劣化时
-# 的放大（重试不占令牌）+ 5s 盲等**（见 request() 重试取令牌、`_SSE_FALLBACK_SECS`）。
-# 因此**退回已验证值 15**，不再引入未验证变量；真需要余量时可 `HZ_TOTAL_RPS=12` 做 A/B。
 TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "15"))
 # 2026-09-12 M10 专项：并发 6→10（10 桌各挂一条长轮询，6 个槽位意味着永远有 4 桌在排队）。
 # 速率同步 10→12：10 桌 × ~1 轮询/s 恰好占满 10/s，零余量；不提则测试结果会被令牌桶掩盖。
@@ -267,15 +262,6 @@ class Client:
         await self._acquire(urgent)
         self._probe(f"{method}_bucket", (time.monotonic() - _t0) * 1000.0)
         for attempt in range(self.max_429_retries + 1):
-            if attempt:
-                # ★ 2026-10-03：**重试也要过令牌桶**。旧写法只在首次尝试前 `_acquire` 一次，
-                #   429 重试**不占额度** → 一次链路抖动（ConnectTimeout）就能把**尝试速率**
-                #   顶到服务端 16/s 上限之上，触发 429 → 各桌退避 1s → 事件积压 → 摄入闭环
-                #   涨到 ~2s → 提交超窗 409 → 服务端代打雪崩。
-                #   真服实证（房 a_0586759b82fe 16:31）：一次 ConnectTimeout 后
-                #   `rps1s=16`、429 从 146 一路涨到 183，随后代打 0 → 111、409 3 → 256。
-                #   重试同样排队后，**我们的尝试速率就恒 ≤ 桶速率**，抖动不再放大成自锁。
-                await self._acquire(urgent)
             self._tick_request(method, path)
             try:
                 r = await self._send(method, url, body, timeout, urgent)
@@ -368,14 +354,9 @@ class Client:
             if acquired:
                 self._conc.release()
 
-    async def get(self, path: str, *, timeout: float | None = None, urgent: bool = False):
-        """GET（`urgent=True` 走 0.10s 优先口子）。
+    async def get(self, path: str, *, timeout: float | None = None):
+        return await self.request("GET", path, timeout=timeout)
 
-        对/state 的**决策关键短拉**要置 urgent：令牌桶容量只有 1（见 `TOTAL_BURST`），
-        10 桌同拍时后面的请求要排队 ~1s（本轮真服探针：开局 p90 1.1s / p99 2.1s），
-        而这一拉决定的是"自家刚摸到什么牌"。给决策关键拉一个短优先口子，其余照常排队。
-        """
-        return await self.request("GET", path, timeout=timeout, urgent=urgent)
     async def post(self, path: str, body=None, *, timeout: float | None = None):
         return await self.request("POST", path, body=body, timeout=timeout, urgent=True)
 
