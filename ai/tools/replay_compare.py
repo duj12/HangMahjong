@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hzbot.engine.eval_hand import shanten, ukeire, win_any_draw  # noqa: E402
 from hzbot.engine.hu import win_from_state  # noqa: E402
-from hzbot.engine.tiles import BAI, ids2codes, parse  # noqa: E402
+from hzbot.engine.tiles import BAI, ID2CODE, ids2codes, parse  # noqa: E402
 from hzbot.strategy.base import HuCtx  # noqa: E402
 from hzbot.strategy.claim import ClaimCtx, GangCtx  # noqa: E402
 from hzbot.strategy.ev import find_gang_baotou  # noqa: E402
@@ -50,6 +50,11 @@ from hzbot.strategy.smart import (SmartPolicy, SmartV3Policy, SmartV5NoDrift,  #
                                   SmartV6No3, SmartV6No4, SmartV6No5, SmartV6No6,
                                   SmartV6No7, SmartV6No8, SmartV6No9,
                                   SmartV6Policy, SmartV8Policy)
+
+# ⚠️ 事件流里的牌是**牌码字符串**（'白'），而 `BAI` 是下标 33 ——
+# 混比会恒为 False（2026-10-03 发现：本文件三处 `== BAI` 都是死代码：
+# 抓打圈 catch / drawn_white / chain 飘判定全都从来没生效过）。
+_BAI_CODE = ID2CODE[BAI]
 
 # 基准策略表（显式列出，不 import hzbot.main —— 它经 net.lifecycle 拖进 httpx 依赖）
 BASE_POLICIES = {
@@ -236,6 +241,10 @@ def replay_round(blocks, round_meta, seat, room, game_id):
     pond = [[] for _ in range(4)]
     draws = 0
     catch = -1                              # 抓打圈：打白者座位（-1 = 无圈）
+    # **未断动作链**（= 平台 `god.chain_count`，各座一份）：飘/杠 各 +1、
+    # 打出其它牌清零。判胡点的「链保护」要靠它 —— 之前不重建 ⇒ chain 恒 0 ⇒
+    # 复算永远走不到那条分支，看起来像"没修好"（2026-10-03 补）。
+    chain = [0, 0, 0, 0]
     dealer = round_meta.get("dealer", -1)
     pending = None                          # 自家回合的一个决策点（顺序见下）
     buf = None                              # 当前「别人打出的这张牌」的响应窗口
@@ -244,7 +253,8 @@ def replay_round(blocks, round_meta, seat, room, game_id):
                    "pre": list(hands[seat]), "pre_melds": _snap_melds(melds[seat]),
                    "snap": _snapshot(hands, melds, pond)}
         pending.update({"win": win_from_state(parse(list(hands[seat])), melds[seat]),
-                        "drawn_white": False, "opp_melds": (0, 0, 0)})
+                        "drawn_white": False, "opp_melds": (0, 0, 0),
+                        "chain": chain[seat]})
     out = []
 
     evs = []
@@ -274,9 +284,10 @@ def replay_round(blocks, round_meta, seat, room, game_id):
                                # 「该弃 5w」，凭空造出一条假分歧。
                                "gangs": _gang_cands(hands[seat], melds[seat], catch_now),
                                "win": win_from_state(parse(list(hands[seat])), melds[seat]),
-                               "drawn_white": e.get("tile") == BAI,
+                               "drawn_white": e.get("tile") == _BAI_CODE,
                                "opp_melds": tuple(len(melds[i]) for i in range(4)
-                                                  if i != seat)}
+                                                  if i != seat),
+                               "chain": chain[seat]}
         elif etype == "tile_discarded":
             tile = e.get("tile")
             if not (0 <= s < 4):
@@ -292,7 +303,13 @@ def replay_round(blocks, round_meta, seat, room, game_id):
             if tile in hands[s]:
                 hands[s].remove(tile)
             pond[s].append(tile)
-            if tile == BAI:
+            # 链维护（口径 = `sim/game.py::_discard`）：白且**切后仍"摸任意即胡"** → 飘 +1；
+            # 其余一切弃牌（含非爆头态打白）→ 链断清零。
+            if tile == _BAI_CODE and win_any_draw(parse(list(hands[s])), melds[s]):
+                chain[s] += 1
+            else:
+                chain[s] = 0
+            if tile == _BAI_CODE:
                 catch = s
             elif catch >= 0 and s != catch:
                 catch = -1
@@ -342,6 +359,8 @@ def replay_round(blocks, round_meta, seat, room, game_id):
                     _flush_pass(buf, out, room, game_id, round_meta, seat)
                 buf = None
             _apply_claim(hands, melds, pond, s, etype, tile, data)
+            if etype == "gang":
+                chain[s] += 1               # 杠 = 动作链 +1（与 sim `_do_gang` 同口径）
     _flush_pass(buf, out, room, game_id, round_meta, seat)
     return out
 
@@ -418,8 +437,9 @@ def v3_decide(rec, policy):
                         drawn_white=rec.get("drawn_white", False),
                         is_dealer=is_dealer, opp_melds=tuple(rec.get("opp_melds") or ()),
                         # 2026-10-03：判胡点要「刚摸那张」才能做 pb 摸切/飘进张；
-                        # 牌谱不含链信息 → chain 缺省 0（链保护在真服/net 侧生效）。
-                        drawn=drawn)
+                        # chain 由本文件从事件流重建（飘/杠 +1、其它弃牌清零）→
+                        # 判胡链的「链保护」在复算里同样生效。
+                        drawn=drawn, chain=rec.get("chain", 0))
             r = policy.decide_hu(ctx)
             if r == "hu":
                 return ("胡", None)
