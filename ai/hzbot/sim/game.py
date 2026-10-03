@@ -92,6 +92,7 @@ class SeatSnap:
     pending_baotou: bool
     gang_draw: bool = False         # 刚摸的那张是否杠后补摸（杠上花胡用）
     drift: int = 0                  # 已"飘"次数（判胡点切白，×2^drift）
+    chain: int = 0                  # **未断动作链**（飘/杠 各 +1，非飘非杠弃牌清零）
 
 
 @dataclass(frozen=True)
@@ -111,7 +112,7 @@ class GameSnapshot:
 
 class _Seat:
     __slots__ = ("policy", "conc", "melds", "discards", "pending_baotou",
-                 "gang_draw", "drift")
+                 "gang_draw", "drift", "chain")
 
     def __init__(self, policy, hand_codes):
         self.policy = policy
@@ -121,6 +122,10 @@ class _Seat:
         self.pending_baotou = False   # 摸牌前为"摸任意即胡"爆头听则置位（含副露，杠后重算）
         self.gang_draw = False        # 本次刚摸的牌是否为杠后补摸（胡即杠上花）
         self.drift = 0                # "飘"次数：判胡点(摸后可胡)选择切白而非胡 → +1
+        # **未断动作链**（= 平台 `god.chain_count`）：飘与杠各 +1，打出任何非飘非杠的牌清零。
+        # 与 `drift` 的区别：`drift` 只数飘（4 白口径/展示用），`chain` 是**平台计番那条链**
+        # （"打出非飘非杠的牌 → 链断重新计数"，门户 §1.3）——落在 fan = 2^chain。
+        self.chain = 0
 
     @property
     def four_white(self) -> int:
@@ -285,6 +290,11 @@ class _Game:
         # （判胡点弃胡切白、副露后切白、普通打白 都走这里；非任意即胡的打白不记，白搭）。
         if tile_code == BAI_CODE and win_any_draw(seat.conc, seat.melds):
             seat.drift += 1
+            seat.chain += 1               # 飘 = 动作链 +1
+        else:
+            # 平台规则（门户 §1.3）：「打出非飘非杠的牌（含非爆头态打白板）→ 链断重新计数」。
+            # 不在这里清零的话，sim 会系统性高估番（对拍/ A/B 都会被带偏）。
+            seat.chain = 0
 
     def _do_gang(self, seat_idx: int, code: str, kind: str, n: int):
         """从手牌移除 n 张同牌并上杠；补杠需把原 peng 升格为 gang。"""
@@ -298,6 +308,29 @@ class _Game:
         # 手/副露变更走共享实现（engine.state）：补杠把原 peng 升格为杠
         from hzbot.engine import state as _state  # noqa: PLC0415
         _state.apply_gang(seat.conc, seat.melds, code, kind[5:])
+        seat.chain += 1                   # 杠 = 动作链 +1（杠开 ×2 由这个动作提供）
+
+    def _gang_replenish_win(self, seat_idx: int):
+        """杠后补摸 → 判胡（**与普通摸牌同构**，门户 2026-09-13）。
+
+        返回 ``"win"``（本座胡）| ``"discarded"``（弃胡且已打牌）| ``None``（不胡，继续）。
+        旧实现补到能胡的牌就**直接结算**，客户端从未拿到弃胡决策窗口（与 net 侧
+        `_plan_action` 的「杠爆先杠 → 判胡」序不同构）——这里补上。
+        """
+        seat = self.seats[seat_idx]
+        # 补摸前的 13-3M 暗牌态重算爆头（不再一律清 False）：杠上花 × 爆头可叠加。
+        seat.pending_baotou = (BAI_CODE in seat.conc
+                               and win_any_draw(seat.conc, seat.melds))
+        seat.conc.append(self._draw(seat_idx))
+        if not (getattr(seat.policy, "hu_on_win", True)
+                and _can_win(seat.conc, seat.melds)):
+            return None
+        d = self._ask_hu(seat_idx)
+        if d == "win":
+            return "win"
+        if d == "discarded":
+            return "discarded"
+        return None
         add = {"gang_an": 4, "gang_ming": 3, "gang_bu": 1}[kind]
         self.pub[parse([code])[0]] += add
         self._last_draw[seat_idx] = None          # 杠后非“刚摸即打”语义，摸切由补摸重设
@@ -391,7 +424,11 @@ class _Game:
             opp_melds=tuple(len(s.melds) for i, s in enumerate(self.seats)
                             if i != seat_idx),
             # 本座累计飘数（smart7 移植臂要喂给他的 `piao`；旧策略不读该字段）
-            drift=seat.drift)
+            drift=seat.drift,
+            # 未断动作链（平台 `god.chain_count` 同源）：判胡点的「链保护」用
+            chain=seat.chain,
+            # 刚摸那张的 id（`conc` 末位即刚摸；显式带上，供 pb「摸切」分支）
+            drawn=parse([seat.conc[-1]])[0] if seat.conc else None)
 
     def _ask_hu(self, seat_idx: int) -> str:
         """摸后可胡：问策略要"hu"还是弃胡追番(pass)。返回 "win"|"action"|"discarded"。
@@ -444,11 +481,11 @@ class _Game:
                 kind, code = g
                 self._do_gang(seat_idx, code, kind, 4 if kind == "gang_an" else 1)
                 seat.gang_draw = True
-                seat.pending_baotou = (BAI_CODE in seat.conc
-                                       and win_any_draw(seat.conc, seat.melds))
-                seat.conc.append(self._draw(seat_idx))
-                if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
+                w = self._gang_replenish_win(seat_idx)
+                if w == "win":
                     return ("win", seat_idx)
+                if w == "discarded":
+                    return "claim"
                 return "action"
         if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
             d = self._ask_hu(seat_idx)
@@ -477,11 +514,11 @@ class _Game:
             # 杠后补摸：按"补摸前的 13-3M 暗牌态"重算爆头（不再一律清 False）——
             # 杠上花若又逢"摸任意即胡"则杠上花×爆头叠加；gang_draw 标记本张是补摸胡。
             seat.gang_draw = True
-            seat.pending_baotou = (BAI_CODE in seat.conc
-                                   and win_any_draw(seat.conc, seat.melds))
-            seat.conc.append(self._draw(seat_idx))
-            if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
+            w = self._gang_replenish_win(seat_idx)
+            if w == "win":
                 return ("win", seat_idx)
+            if w == "discarded":
+                return None               # 已弃牌 → 交 _resolve_discard
         # 出牌：抓打圈内只能打刚摸的
         d = seat.conc[-1] if self.catch_active else self._choose_discard(seat_idx)
         self._discard(seat_idx, d)
@@ -504,11 +541,11 @@ class _Game:
             # 明杠：取 3 张，杠后补摸（进入此动作说明墙尚有余量）
             self._do_gang(claimer, code, "gang_ming", 3)
             seat.gang_draw = True
-            seat.pending_baotou = (BAI_CODE in seat.conc
-                                   and win_any_draw(seat.conc, seat.melds))
-            seat.conc.append(self._draw(claimer))
-            if getattr(seat.policy, "hu_on_win", True) and _can_win(seat.conc, seat.melds):
+            w = self._gang_replenish_win(claimer)
+            if w == "win":
                 return ("win", claimer)
+            if w == "discarded":
+                return self._resolve_discard(claimer)   # 已弃牌 → 直接开窗口
         elif a == "peng":
             self._apply_peng(claimer)
         elif a == "chi":
@@ -591,14 +628,16 @@ class _Game:
             baotou = wseat.pending_baotou
             gang_win = wseat.gang_draw
             drift = wseat.drift
+            chain = wseat.chain
             tally = _sc.compute_fan_tally(parse(wseat.conc), wseat.melds,
                                           seat_baotou=baotou, seat_gang_win=gang_win,
                                           seat_drift=drift,
+                                          seat_chain=chain,
                                           seat_is_dealer=(winner == dealer))
             delta = _sc.score_round(winner, dealer, base=1,
                                     fan_factors=_sc.FanFactors(), tally=tally)
             wdetail = {"seven": seven, "baotou": baotou, "gang_win": gang_win,
-                       "drift": drift, "gangs": tally.gangs,
+                       "drift": drift, "chain": chain, "gangs": tally.gangs,
                        "four_white": tally.four_white, "fan": tally.fan,
                        "seven_quads": tally.seven_quads,   # 组四张数（0/1/2/3 = 七对/豪华/双豪华/三豪华）
                        "breakdown": tally.breakdown}
@@ -620,7 +659,7 @@ class _Game:
             seats=tuple(
                 SeatSnap(conc=tuple(s.conc), melds=tuple(dict(m) for m in s.melds),
                          discards=tuple(s.discards), pending_baotou=s.pending_baotou,
-                         gang_draw=s.gang_draw, drift=s.drift)
+                         gang_draw=s.gang_draw, drift=s.drift, chain=s.chain)
                 for s in self.seats))
 
     @classmethod
@@ -641,6 +680,7 @@ class _Game:
             seat.pending_baotou = ss.pending_baotou
             seat.gang_draw = ss.gang_draw
             seat.drift = ss.drift
+            seat.chain = ss.chain
         return g
 
 

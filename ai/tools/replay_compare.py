@@ -416,7 +416,10 @@ def v3_decide(rec, policy):
                         visible=tuple(pub), wall_remaining=rec["wall"], tail=20,
                         catch_play=rec.get("catch", False),
                         drawn_white=rec.get("drawn_white", False),
-                        is_dealer=is_dealer, opp_melds=tuple(rec.get("opp_melds") or ()))
+                        is_dealer=is_dealer, opp_melds=tuple(rec.get("opp_melds") or ()),
+                        # 2026-10-03：判胡点要「刚摸那张」才能做 pb 摸切/飘进张；
+                        # 牌谱不含链信息 → chain 缺省 0（链保护在真服/net 侧生效）。
+                        drawn=drawn)
             r = policy.decide_hu(ctx)
             if r == "hu":
                 return ("胡", None)

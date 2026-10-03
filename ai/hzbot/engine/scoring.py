@@ -84,6 +84,7 @@ class FanTally:
     gangs: int = 0                  # 杠动作次数
     gang_win: bool = False          # 杠上花：本胡落在杠后补摸张上
     drift: int = 0                  # 飘次数（判胡点弃胡打白，×2^drift）
+    chain: int = 0                  # 未断动作链次数（飘+杠，传 seat_chain 时有值）
 
 
 def _conc_ids(conc_ids14) -> list[int]:
@@ -117,6 +118,7 @@ def compute_fan_tally(
     seat_baotou: bool,
     seat_gang_win: bool = False,
     seat_drift: int = 0,
+    seat_chain: int | None = None,
     seat_is_dealer: bool,
     factors: FanFactors | None = None,
 ) -> FanTally:
@@ -125,6 +127,10 @@ def compute_fan_tally(
     - ``seven``：门清七对。仅当无副露且 ``is_chiitoi_ids(conc)`` 成立（7 对，白可补对）。
     - ``gangs``：melds 里 kind 以 "gang" 开头的条数（暗/明/补杠各记一次动作）。
     - ``drift``：直接取 ``seat_drift``（判胡点弃胡打白追番次数），乘 ``drift_coef**drift``。
+    - ``seat_chain``：**未断动作链次数**（飘与杠各 +1，打出非飘非杠的牌清零 —— 门户 §1.3
+      「动作链」。传了就按 `2^chain` 计（**与平台 `god.chain_count` 同口径**），
+      不再分别乘 `gang_coef**gangs` 与 `drift_coef**drift`（那两条在链断后仍会乘 = 高估）。
+      不传（``None``）保持旧公式，旧调用方/旧测试逐字节不变。
     - ``gang_win``：直接取 ``seat_gang_win``（由调用方标记本胡是否杠后补摸胡/杠上花）；
       乘 ``gang_win_coef``（默认 ×1，仅记账不额外翻倍，待 fan-calc 校准）。
     - ``four_white``：conc 内白板总数 == 4（白板不能副露，conc 即全部持有）。
@@ -143,6 +149,7 @@ def compute_fan_tally(
     baotou = bool(seat_baotou)
     gang_win = bool(seat_gang_win)
     drift = int(seat_drift)
+    chain = None if seat_chain is None else int(seat_chain)
 
     fan = 1
     breakdown = ["底1"]  # 基础 ×1（"总番 = 1 × …"里的 1）
@@ -152,12 +159,18 @@ def compute_fan_tally(
         name = {0: "七对", 1: "豪华七对", 2: "双豪华七对",
                 3: "三豪华七对"}.get(seven_quads, f"{seven_quads}组四张七对")
         breakdown.append(f"{name}×{coef}")
-    if gangs:
-        fan *= ff.gang_coef ** gangs
-        breakdown.append(f"杠{gangs}×{ff.gang_coef}")
-    if drift:
-        fan *= ff.drift_coef ** drift
-        breakdown.append(f"飘{drift}×{ff.drift_coef}")
+    if chain is not None:
+        # 平台口径：整条**未断**动作链（飘+杠）合起来 2^chain；链断过的部分已经不在链里。
+        if chain:
+            fan *= ff.gang_coef ** chain
+            breakdown.append(f"链{chain}×{ff.gang_coef}")
+    else:
+        if gangs:
+            fan *= ff.gang_coef ** gangs
+            breakdown.append(f"杠{gangs}×{ff.gang_coef}")
+        if drift:
+            fan *= ff.drift_coef ** drift
+            breakdown.append(f"飘{drift}×{ff.drift_coef}")
     if gang_win:
         fan *= ff.gang_win_coef
         breakdown.append(f"杠上花×{ff.gang_win_coef}")
@@ -178,6 +191,7 @@ def compute_fan_tally(
         gangs=gangs,
         gang_win=gang_win,
         drift=drift,
+        chain=0 if chain is None else chain,
     )
 
 

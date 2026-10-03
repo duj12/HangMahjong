@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -373,3 +374,194 @@ def chase_baotou(
         # 弃张选“最该切”的：字牌孤张/边张先切，保留两面活搭（§4 E 口径），不再按 id 平手。
         return {"action": "pass", "discard": _most_expendable(cands, ids)}
     return None
+
+
+# ---------------------------------------------------------------------------
+# 判胡点单一真源（2026-10-03，用户口径）：链 → 飘 → 白数分档 → k0/k1
+# ---------------------------------------------------------------------------
+#
+# 设计见对话（用户逐条拍板）与 docs/STRATEGY.md §4。三条铁律：
+#   ① **财飘（切白）永远最高优先，且对任何白数一视同仁**（切白后当下仍 `win_any_draw`）；
+#   ② **不硬追财飘**：白数分档只是「切白不成立」后的兜底，且要过早旬/进张门；
+#   ③ **链保护**：本局已有未断的动作链（飘或杠）时，除「续飘」外一律直接胡 ——
+#      打出非飘非杠的牌会按平台规则**断链清零**，把 ×2^链 白扔。
+
+
+def _env_int(name: str, default: int) -> int:
+    """读整型 env 覆盖（坏值回落默认）。"""
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+@dataclass
+class HuCfg:
+    """判胡点阈值（全部 env 可覆盖，供消融）；单位＝张。"""
+
+    # 飘（切白）的活墙下限：弃张后要轮到自己再摸，中间三家各摸一张 → 至少 4 张。
+    piao_wall: int = 4
+    # 非爆头 k1（白=2）的早旬门（活墙）。
+    early_wall: int = 44
+    # 爆头态（pb）+ 白≥3「摸切等再飘」的早旬门（活墙）。
+    piao_early_wall: int = 30
+    # 爆头态（pb）+ 白≥3 的「飘进张」门槛（不含白口径见 `piao_draw_count`）。
+    piao_draw_min: int = 14
+    # 非爆头 k1（白=2）的不含白爆头进张门槛。
+    k1_draw_min: int = 12
+    # 非爆头 k1：手里白 ≥ 此值直接追（玄武实测 k1 弃胡率 白1→4% / 白2→16% / 白3→86%）。
+    k1_min_white: int = 3
+    # 非爆头 k1 的「白=2 双门」开关（消融用；关掉即 2 白 k1 一律胡）。
+    k1_w2_enabled: bool = True
+
+
+def hu_cfg() -> HuCfg:
+    """从 env 造一份 `HuCfg`（每次调用都读 → 测试/消融改 env 立即生效）。"""
+    return HuCfg(
+        piao_wall=_env_int("HZ_HU_PIAO_WALL", 4),
+        early_wall=_env_int("HZ_HU_EARLY_WALL", 44),
+        piao_early_wall=_env_int("HZ_HU_PIAO_EARLY_WALL", 30),
+        piao_draw_min=_env_int("HZ_PIAO_DRAW_MIN", 14),
+        k1_draw_min=_env_int("HZ_K1_DRAW_MIN", 12),
+        k1_min_white=_env_int("HZ_K1_MIN_WHITE", 3),
+        k1_w2_enabled=os.environ.get("HZ_HU_K1_W2", "1") != "0",
+    )
+
+
+def _chase_metric(ids, melds, visible=()):
+    """追爆头判定量：``(k, draws, cands)``。
+
+    - ``k=0``：存在弃张使**立刻**「摸任意即胡」→ cands = 所有这样的弃张。
+    - ``k=1``：存在弃张使**再摸一张**可进爆头听；``draws`` = 不含白爆头进张（取最大）。
+    - ``k=9``：无路径（cands 空）。
+    """
+    melds = list(melds or ())
+    need = 13 - 3 * len(melds)
+    best_k, best_draws, cands = 9, 0, []
+    for d in sorted(set(x for x in ids if x != BAI)):
+        a = list(ids)
+        a.remove(d)
+        if len(a) != need:
+            continue
+        if win_any_draw(a, melds):
+            k, dr = 0, 0
+        elif one_draw_to_any(a, melds, visible):
+            k, dr = 1, baotou_tier(a, melds, visible, skip_white=True)[1]
+        else:
+            continue
+        if k < best_k or (k == best_k and dr > best_draws):
+            best_k, best_draws, cands = k, dr, [d]
+        elif k == best_k and dr == best_draws:
+            cands.append(d)
+    return best_k, best_draws, cands
+
+
+@lru_cache(maxsize=4096)
+def _piao_draw_count_cached(ids_key, meld_key, visible_key) -> int:
+    """`B`（摸切回去的 13-3M 爆头手）下一摸有多少张能**再开飘**。
+
+    口径（= 用户 2026-10-03 拍板的「进张飘财的进张枚数」）：对每个未现张 X，
+    看 `B+X` 是否存在一张白 W 使 `(B+X)−W` 仍 `win_any_draw`。计数**含摸白**这一路
+    （摸到白即可原样切出去续飘），与拍板时的校准脚本逐字一致。
+    """
+    B = list(ids_key)
+    melds = [{"kind": k, "tiles": list(t)} for k, t in meld_key]
+    if len(B) != 13 - 3 * len(melds):
+        return 0
+    base = counts(B)
+    total = 0
+    for t in range(34):
+        left = 4 - visible_key[t] - base[t]
+        if left <= 0:
+            continue
+        b = list(B) + [t]
+        if BAI not in b:
+            continue
+        for i, x in enumerate(b):
+            if x != BAI:
+                continue
+            rest = [y for j, y in enumerate(b) if j != i]
+            if win_any_draw(rest, melds):
+                total += left
+                break
+    return total
+
+
+def piao_draw_count(conc13_ids, melds, visible=()) -> int:
+    """`conc13_ids` 的「飘进张」（见 `_piao_draw_count_cached`）。"""
+    return _piao_draw_count_cached(tuple(conc13_ids), _meld_cache_key(melds),
+                                   _visible_tuple(visible))
+
+
+def hu_decision(ctx, cfg: HuCfg | None = None, pick=None, k1_veto=None):
+    """**判胡点唯一真源**：返回 ``"hu"`` 或 ``{"action": "pass", "discard": id}``。
+
+    决策顺序（写死，见模块顶部三条铁律）：
+      1. 抓打圈 → 胡（护）。
+      2. 财飘/续飘（**任何白数**，切白后当下仍 `win_any_draw` 且活墙够）→ 切白。
+      3. 已有未断动作链（`chain>0`）且不能续飘 → 胡。
+      4. 摸前已爆头：白 ≤2 → 胡；白 ≥3 且过「早旬 + 飘进张」双门 → 摸切等，否则胡。
+      5. 普通可胡：k0 → 追；k1 按白数分档（白≤1 胡 / 白=2 双门 / 白≥3 追）。
+
+    ``pick``：可选的弃张选择回调 ``pick(ctx, cands, fallback) -> id``；缺省
+    = `_most_expendable`（字牌/孤张/边张先切，保两面活搭）。
+    ``k1_veto``：可选的 k1 否决回调 ``k1_veto(ctx) -> bool``（True = 不做 k1）；
+    供 v5 保留「对手 3 副露以上不投机」这类**追加**风控（白数/墙深分档是新口径，不再由它管）。
+    """
+    cfg = cfg or hu_cfg()
+    melds = list(getattr(ctx, "melds", ()) or ())
+    ids = list(ctx.conc14)
+    visible = getattr(ctx, "visible", ())
+    live = getattr(ctx, "wall_remaining", 0) - getattr(ctx, "tail", 0)
+
+    if getattr(ctx, "catch_play", False):
+        return "hu"
+
+    # 2) 财飘 / 续飘 —— 最高优先，任何白数一视同仁
+    r = chase(ids, melds, pending_baotou=getattr(ctx, "pending_baotou", False),
+              visible=visible, wall_remaining=getattr(ctx, "wall_remaining", 0),
+              tail=getattr(ctx, "tail", 0),
+              cfg=EvConfig(min_wall_after_tail=cfg.piao_wall))
+    if r:
+        return r
+
+    # 3) 链保护：有链（飘/杠）且不能续飘 → 断链 = 白扔 ×2^链
+    if int(getattr(ctx, "chain", 0) or 0) > 0:
+        return "hu"
+
+    n_white = sum(1 for x in ids if x == BAI)
+
+    # 4) 摸前已爆头
+    if getattr(ctx, "pending_baotou", False):
+        if n_white <= 2 or live < cfg.piao_early_wall:
+            return "hu"
+        drawn = getattr(ctx, "drawn", None)
+        if drawn is None or drawn not in ids:
+            drawn = ids[-1]
+        back = list(ids)
+        back.remove(drawn)                    # 摸切 → 回到摸前的爆头手
+        if piao_draw_count(back, melds, visible) >= cfg.piao_draw_min:
+            return {"action": "pass", "discard": drawn}
+        return "hu"
+
+    # 5) 普通可胡
+    k, draws, cands = _chase_metric(ids, melds, visible)
+    if not cands:
+        return "hu"
+    if k == 0:
+        return {"action": "pass", "discard": _pick(pick, ctx, cands)}
+    if k == 1:
+        if k1_veto is not None and k1_veto(ctx):
+            return "hu"
+        if n_white >= cfg.k1_min_white:
+            return {"action": "pass", "discard": _pick(pick, ctx, cands)}
+        if (n_white == 2 and cfg.k1_w2_enabled
+                and live >= cfg.early_wall and draws >= cfg.k1_draw_min):
+            return {"action": "pass", "discard": _pick(pick, ctx, cands)}
+    return "hu"
+
+
+def _pick(pick, ctx, cands):
+    if pick is not None:
+        return pick(ctx, cands, cands[0])
+    return _most_expendable(cands, list(ctx.conc14))

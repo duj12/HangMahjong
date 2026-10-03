@@ -224,10 +224,12 @@ class BaotouDrawMustHuTest(unittest.TestCase):
 
 
 class DealerNoK1ChaseTest(unittest.TestCase):
-    """判胡点口径（用户 2026-09-12）：**k1 开关关闭**——非爆头的自摸一律直接胡，庄闲同。
+    """判胡点口径（**2026-10-03 用户重定**）：k1 按**白数**分档，不再是「一律关 / 仅闲家」。
 
-    k0（弃一张立即任意即胡）与财飘（切白仍任意即胡）都是确定性收益，庄闲都照追。
-    k1（双白拆搭、再摸一把）代码保留，`HZ_K1=1` 可恢复，恢复后仍是"仅闲家"。
+    - 白 ≤1 → 直接胡；白 =2 → 早旬（活墙≥44）**且** 不含白爆头进张 ≥12 才追；
+      白 ≥3 → 追（走飘财链路）。
+    - k0（弃一张立即任意即胡）与财飘（切白仍任意即胡）都是确定性收益，庄闲都照追。
+    - 旧的 `HZ_K1` / `HZ_V5_K1` / 庄闲不对称**不再是 k1 的判据**（统一由 `ev.hu_decision` 管）。
     """
 
     def _decide(self, hand, is_dealer):
@@ -243,18 +245,32 @@ class DealerNoK1ChaseTest(unittest.TestCase):
     _K1 = "1w1w1w4b5b6b8b9b3t3t7t8t白白"
 
     def test_k1_off_hu_for_both_dealer_and_non_dealer(self):
-        # k1 关闭：庄闲都直接胡（不再有庄闲分歧）
+        # 活墙 30 < 早旬 44 → 2 白也不追；庄闲同
         self.assertEqual(self._decide(self._K1, is_dealer=False), "hu")
         self.assertEqual(self._decide(self._K1, is_dealer=True), "hu")
 
-    def test_k1_switch_restores_old_dealer_asymmetry(self):
-        # HZ_K1=1 恢复旧行为：闲家拆搭追、庄家直接胡（代码未删，仍可用）
+    def test_k1_now_chases_early_for_both_dealer_and_non_dealer(self):
+        """2026-10-03：**早旬（活墙≥44）+ 2 白 + 进张够** → 庄闲都弃胡追（旧的庄家豁免取消）。
+
+        同一手把活墙抬到 64（wall=84, tail=20）即过门 → 返回 pass。
+        旧的 `HZ_K1` 开关**不再**影响判据（这是与 2026-09-12 口径的明确反转）。
+        """
         import os
+
+        from hzbot.strategy.base import HuCtx
+        from hzbot.strategy.smart import SmartV3Policy
+
+        def decide(is_dealer, wall=84):
+            ctx = HuCtx(conc14=tuple(L(self._K1)), melds=(), pending_baotou=False,
+                        visible=(0,) * 34, wall_remaining=wall, tail=_TAIL,
+                        is_dealer=is_dealer)
+            return SmartV3Policy().decide_hu(ctx)
+
         old = os.environ.get("HZ_K1")
         os.environ["HZ_K1"] = "1"
         try:
-            self.assertEqual(self._decide(self._K1, is_dealer=False)["action"], "pass")
-            self.assertEqual(self._decide(self._K1, is_dealer=True), "hu")
+            self.assertEqual(decide(False)["action"], "pass")
+            self.assertEqual(decide(True)["action"], "pass")
         finally:
             if old is None:
                 os.environ.pop("HZ_K1", None)

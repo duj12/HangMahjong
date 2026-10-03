@@ -91,7 +91,10 @@ class SimPendingBaotouTest(unittest.TestCase):
         self.assertTrue(wd["baotou"])
         self.assertTrue(wd["gang_win"])
         self.assertEqual(wd["gangs"], 1)
-        self.assertEqual(wd["breakdown"], ["底1", "杠1×2", "杠上花×1", "爆头×2"])
+        # 2026-10-03：sim 改按**未断动作链**计番（平台 `god.chain_count` 同口径）——
+        # 这一手是「杠（链+1）→ 补摸胡」，故动作链 = 1（不再是「杠数」那一项）。
+        self.assertEqual(wd["chain"], 1)
+        self.assertEqual(wd["breakdown"], ["底1", "链1×2", "杠上花×1", "爆头×2"])
         self.assertEqual(wd["fan"], 4)
 
     def test_gang_replacement_non_win_leaves_flag_but_no_baotou(self):

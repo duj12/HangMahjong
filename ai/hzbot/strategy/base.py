@@ -41,6 +41,13 @@ class HuCtx:
     # 用途：smart7 移植臂要把它喂给他的 `piao`（= 平台 `god.piao`）。
     # 默认 0 → 旧策略（未填该字段）行为逐字节不变。
     drift: int = 0
+    # **未断动作链**（= 平台 `god.chain_count`）：飘与杠各 +1，打出任何非飘非杠的牌清零。
+    # ``decide_hu`` 用它做链保护：已有链时不允许「弃胡摸切非白」把 ×2^链 抹掉。
+    # 默认 0 → 未接线（旧策略/离线桩）行为不变。
+    chain: int = 0
+    # 刚摸那张的 id（`conc14` 里未必在末位，故显式带）；用于 pb 分支「摸切打哪张」。
+    # 默认 None → 回落 `conc14[-1]`。
+    drawn: int | None = None
 
     @property
     def max_opp_melds(self) -> int:

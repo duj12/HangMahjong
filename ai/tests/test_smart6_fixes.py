@@ -81,13 +81,11 @@ class Smart6WallAndChaseTest(unittest.TestCase):
         self.assertEqual(SmartV6Policy().decide_hu(
             hu(hand, wall=69, tail=20, opp=(2, 0, 0))), "hu")
 
-    def test_two_whites_override_two_opponent_melds(self):
-        """⚠️ 2026-10-02 口径反转：**非爆头態（只能再摸一张才进爆头听）不再追**。
+    def test_two_whites_k1_needs_draw_count(self):
+        """2026-10-03 口径：非爆头 2 白走 **k1 双门**（活墙≥44 **且** 不含白进张≥12）。
 
-        真服 652 个判胡点靶子（`tools/xuanwu_hu_fixture.py`）实测：非爆头態且 k=1 的
-        339 手里 **316 手（93%）玄武直接胡**；本手正是 k=1（活墙 73 校验过），
-        故新口径下应当**胡**。旧口径（`hu_align=False`）仍是「弃胡 + 弃 8b」，
-        断言保留在下面，便于对照与消融。
+        本手 k=1、活墙 53 ≥44，但**不含白爆头进张只有 4**（`pub` 下）→ 不过第二道门 →
+        直接胡。旧 v6 `hu_align` 消融臂（`hu_align=False`）在本手同样给出胡（进张 6 < 16）。
         """
         pub = [0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0, 0, 0,
                0, 3, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 2, 0, 0]
@@ -95,9 +93,8 @@ class Smart6WallAndChaseTest(unittest.TestCase):
                  dealer=True, opp=(2, 0, 0), visible=pub)
         self.assertEqual(SmartV6Policy().decide_hu(ctx), "hu")
         p = SmartV6Policy()
-        p.hu_align = False                        # 消融臂：旧口径（追，并按老键序弃 3w）
-        r = p.decide_hu(ctx)
-        self.assertEqual(r["action"], "pass")
+        p.hu_align = False                        # 消融臂：旧 v6 口径（进张 6 < 16 → 同样胡）
+        self.assertEqual(p.decide_hu(ctx), "hu")
 
     def test_early_chase_blocks_seven_lock(self):
         p = SmartV6Policy()
@@ -654,5 +651,4 @@ class V8TenpaiExchangeRateTest(unittest.TestCase):
             ids2codes([_pick_discard_v8(ids, melds, list(_Z),
                                         v8=SmartV8Policy())])[0], "5w",
             "听口 20 换爆头摸张 10（+8 ≥ 损 4）⇒ 该弃 5w")
-
 

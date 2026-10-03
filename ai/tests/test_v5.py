@@ -578,19 +578,25 @@ class V5K1GateTest(unittest.TestCase):
         return p
 
     def test_k1_is_off_by_default(self):
-        """2026-09-16 口径：k1 默认关 —— 它是 v5 唯一的默认拒胡来源，真服净亏 −0.645 分/局。"""
+        """**2026-10-03 口径反转**：`k1_enabled`（HZ_V5_K1）这一档开关**不再管 k1** ——
+        k1 的白数/墙深/进张分档统一由 `ev.hu_decision` 负责
+        （用户拍板：1白一律胡 / 2白早旬+进张双门 / 3白以上追飘财链路）。
+        属性仍在（供旧代码/文档引用），但 `decide_hu` 不再读它。
+        """
         self.assertFalse(SmartV5Policy().k1_enabled)
-        self.assertEqual(SmartV5Policy().decide_hu(_hu(self._K1)), "hu")
+        # 2 白 + 活墙 64 + 进张 12 → 过双门 → 追（与 k1_enabled=False 无关）
+        self.assertEqual(SmartV5Policy().decide_hu(_hu(self._K1))["action"], "pass")
 
     def test_v5_does_k1_for_non_dealer(self):
-        """闲家 2 白 + 活墙 64 ≥43 → 弃胡追（v3 默认直接胡）。"""
+        """闲家 2 白 + 活墙 64 + 进张 12 → 弃胡追；**v3 现在同口径**（也追）。"""
         r = self._v5_k1().decide_hu(_hu(self._K1))
         self.assertEqual(r["action"], "pass")
-        self.assertEqual(SmartV3Policy().decide_hu(_hu(self._K1)), "hu")
+        self.assertEqual(SmartV3Policy().decide_hu(_hu(self._K1))["action"], "pass")
 
-    def test_v5_does_not_k1_for_dealer_at_2_white(self):
-        """庄家 2 白 → 不做 k1（庄胡 ×8 求稳）。"""
-        self.assertEqual(self._v5_k1().decide_hu(_hu(self._K1, is_dealer=True)), "hu")
+    def test_dealer_no_longer_exempt_from_k1(self):
+        """**2026-10-03**：庄家的 k1 豁免取消 —— 2 白 + 早旬 + 进张够，庄家也追。"""
+        self.assertEqual(self._v5_k1().decide_hu(_hu(self._K1, is_dealer=True))["action"],
+                         "pass")
 
     def test_v5_respects_wall_gate_for_two_white(self):
         """闲家 2 白但活墙 42 <43 → 直接胡。"""
@@ -598,9 +604,10 @@ class V5K1GateTest(unittest.TestCase):
             _hu(self._K1, wall=62, tail=20)), "hu")     # 活墙 42
 
     def test_v3_unchanged_by_default(self):
+        """v3 不再「默认恒胡」：2 白 + 活墙 64 + 进张 12 → 追（与 v5/v6/v8 同口径）。"""
         for dealer in (False, True):
-            self.assertEqual(SmartV3Policy().decide_hu(_hu(self._K1, is_dealer=dealer)),
-                             "hu")
+            r = SmartV3Policy().decide_hu(_hu(self._K1, is_dealer=dealer))
+            self.assertEqual(r["action"], "pass", f"dealer={dealer}")
 
     def test_k1_min_white_default_keeps_v3_semantics(self):
         """`chase_baotou` 的白数下限默认 2 → 旧调用逐字节不变。"""
@@ -638,7 +645,9 @@ class V5K1GateTest(unittest.TestCase):
                          "pass")
 
     def test_opp_gate_does_not_touch_v3(self):
-        self.assertEqual(SmartV3Policy().decide_hu(self._hu_opp((4, 4, 4))), "hu")
+        """v3 不带「对手副露」这道 v5 风控 → 2 白 + 早旬 + 进张够照常追。"""
+        self.assertEqual(SmartV3Policy().decide_hu(self._hu_opp((4, 4, 4)))["action"],
+                         "pass")
 
     def test_opp_gate_env_escape(self):
         """`HZ_V5_K1_OPP=0` 关掉这道附加门（消融用）。

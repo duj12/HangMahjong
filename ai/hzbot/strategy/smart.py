@@ -260,40 +260,45 @@ class SmartV3Policy(SmartPolicy):
         return super().decide_claim(ctx)
 
     def decide_hu(self, ctx):
-        """判胡点：① 财飘(切白×2，若仍任意即胡) ② 追爆头(弃一张改任意即胡，HZ_NO_BAOTOU=1 关)
-        都不满足 → 恒胡。**别家飘财后的抓打圈里 → 必须护(胡)，不追**（让飘家继续跑会输大）。"""
+        """判胡点：委托单一真源 `ev.hu_decision`（链 → 飘 → 白数分档 → k0/k1）。
+
+        2026-10-03 起 v3/v5/v6/v8 **共用同一条判胡链**（此前 v6 自带的 `hu_align`
+        分叉在「摸前已爆头」时会弃胡摸切非白 —— 既丢胡又按平台规则断链清零，smart8 事故源）。
+        消融逃生门仍保留：
+        - `HZ_NO_CHASE=1` → 恒胡（`enable_chase`）；
+        - `HZ_NO_BAOTOU=1` → 只做财飘、不做 k0/k1 追爆头（`enable_baotou_chase`）；
+        - v5 的 `_k1_decision` 仍可整体否决 k1（`SmartV5Policy.k1_enabled`，默认关）。
+        """
         if not getattr(self, "enable_chase", True):
             return "hu"
         if getattr(ctx, "catch_play", False):
             # 别家打白进抓打圈、本座被圈：摸到能胡就护（不许无脑飘/追爆头再放飘家跑）
             return "hu"
-        # §4A：已在爆头听(pending_baotou)，只有“摸到白”才财飘；摸真牌成胡 = 爆头自摸，直接胡
-        if getattr(ctx, "pending_baotou", False) and not getattr(ctx, "drawn_white", False):
-            return "hu"
-        from hzbot.strategy.ev import chase, chase_baotou
+        if not getattr(self, "enable_baotou_chase",
+                       os.environ.get("HZ_NO_BAOTOU") != "1"):
+            # 消融：只留财飘，关掉 k0/k1 两条追爆头路
+            from hzbot.strategy.ev import EvConfig, chase
 
-        r = chase(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
-                  visible=ctx.visible, wall_remaining=ctx.wall_remaining, tail=ctx.tail)
-        if r:
-            return r
-        if getattr(self, "enable_baotou_chase", os.environ.get("HZ_NO_BAOTOU") != "1"):
-            # k0（弃一张**立即**成任意即胡）恒追，任意牌型、庄闲都追。
-            # k1（双白拆搭、再摸一把收紧到爆头听）由 `_k1_decision` 决定——
-            # v3 默认关（用户 2026-09-12 口径"非爆头的自摸直接胡掉"），
-            # smart5 按「白数 × 墙深 × 庄闲」分档打开（见 STRATEGY §9.4）。
-            r = chase_baotou(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
-                             visible=ctx.visible,
-                             wall_remaining=ctx.wall_remaining, tail=ctx.tail,
-                             allow_k1=self._k1_decision(ctx),
-                             k1_min_white=self._k1_min_white)
-            if r:
-                if isinstance(r, dict) and r.get("action") == "pass":
-                    fn = getattr(self, "_v6_chase_discard", None)
-                    if fn is not None:
-                        r["discard"] = fn(ctx, r["discard"])
-                return r
-        return "hu"
+            r = chase(ctx.conc14, ctx.melds, pending_baotou=ctx.pending_baotou,
+                      visible=ctx.visible, wall_remaining=ctx.wall_remaining,
+                      tail=ctx.tail)
+            return r or "hu"
+        from hzbot.strategy.ev import hu_decision
 
+        return hu_decision(ctx, pick=self._hu_pick, k1_veto=self._k1_veto)
+
+    def _hu_pick(self, ctx, cands, fallback):
+        """判胡点弃张选择：v3/v5 = `_most_expendable`（由 ev 缺省提供）。"""
+        from hzbot.strategy.ev import _most_expendable
+
+        return _most_expendable(cands, list(ctx.conc14))
+
+    def _k1_veto(self, ctx) -> bool:
+        """k1（非爆头「再摸一张收紧到爆头」）的**追加否决**——v3/v6/v8 = 无。
+
+        白数/墙深/进张分档已由 `ev.hu_decision` 统一负责（2026-10-03 口径）。
+        """
+        return False
     # k1 的白数下限（传给 `ev.chase_baotou`）：v3 沿用旧口径 2；smart5 放宽到 1。
     _k1_min_white = 2
 
@@ -542,6 +547,16 @@ class SmartV5Policy(SmartV3Policy):
         if self.seven_lock_enabled and not ctx.melds and seven_lock(list(ctx.conc14)):
             return False
         return True
+
+    def _k1_veto(self, ctx) -> bool:
+        """v5 保留的**追加风控**：对手有人 3 副露及以上 → 自摸直接胡（与墙深无关）。
+
+        ⚠️ 2026-10-03 口径变更（用户拍板）：k1 的**白数/墙深/进张分档**统一由
+        `ev.hu_decision` 负责 —— 「1白一律胡 / 2白早旬+进张双门 / 3白以上追飘财链路」。
+        `k1_enabled`（`HZ_V5_K1`，默认关）**不再**否决 k1；这里只保留「对手副露」这道
+        独立风控（`HZ_V5_K1_OPP` / `HZ_V5_K1_OPP_MAX`，默认 2）。
+        """
+        return bool(self.k1_opp_gate and ctx.max_opp_melds > self.k1_opp_max)
 
 
 class SmartV5NoSevenLock(SmartV5Policy):
@@ -867,27 +882,30 @@ class SmartV6Policy(SmartV3Policy):
                 best = (key, d)
         return best[1] if best is not None else fallback
 
+    def _hu_pick(self, ctx, cands, fallback):
+        """v6/v8 的判胡弃张：走形状感知的 `_v6_chase_discard`（保对/刻 + 优先宽爆头摸张）。"""
+        if getattr(self, "shape_decomp", False):
+            return self._v6_chase_discard(ctx, fallback)
+        return super()._hu_pick(ctx, cands, fallback)
+
     def decide_hu(self, ctx):
-        """对齐玄武的判胡点口径（`HZ_V6_HU_ALIGN`，2026-10-02）。
+        """判胡点：默认委托**单一真源** `ev.hu_decision`（2026-10-03 用户口径）。
 
-        真服对拍（玄武-2346，110 手判胡点分歧）得出的分界线**与旧口径相反**：
+        ⚠️ 2026-10-03 修复：v6/v8 此前自带的 `hu_align` 分支在「摸前已爆头」时会
+        `pass` + `_v6_chase_discard(...)`，而该函数**只枚举非白弃张** → ① 丢掉已到手的胡；
+        ② 按平台规则「打出非飘非杠的牌 → 链断清零」，把已累积的飘链 ×2^链 抹掉
+        （smart8 生产事故源；用户 2026-10-03 复现日志 `… 摸=4b → 弃胡12(=4b)`）。
 
-        | 摸牌前是否已在爆头態 | 玄武 | v3/v6 旧口径 |
-        |---|---|---|
-        | **是**（`pending_baotou`） | **弃胡**（48/64） | 立刻胡 |
-        | **否** | **直接胡**（32/32） | 追（`chase_baotou`） |
-
-        道理：**在爆头態下「胡」几乎没有期权价值** —— 任意摸一张都胡，多等一轮的代价≈0，
-        而先暗杠/补杠能把番翻倍。实证 `a_1603b5c17475` b3 第4局：玄武一路摸切保持爆头態，
-        摸到第 4 张 7t → 暗杠，该局最后他赢（winner=座0）。
-
-        ⚠️ 等待期间对手可能先胡，故留 `HZ_V6_HU_ALIGN_WALL` 作活墙下限（默认 0 = 不设）。
-        财飘（`ev.chase`）原样保留在最前面。
-
-        `SmartV8Policy` 继承本类 → **v6/v8 同改**。
+        现在 v3/v5/v6/v8 **共用 `ev.hu_decision` 的一条链**：财飘（任何白数优先）→ 链保护
+        → pb 白数分档 → k0/k1 白数分档。`HZ_V6_HU_ALIGN=0`（或实例置 `hu_align=False`）
+        可回到**旧 v6 口径**做消融对照（旧口径有断链 bug，勿用于生产）。
         """
-        if not getattr(self, "hu_align", False):
+        if getattr(self, "hu_align", True):
             return super().decide_hu(ctx)
+        return self._decide_hu_legacy(ctx)
+
+    def _decide_hu_legacy(self, ctx):
+        """**旧 v6 `hu_align` 口径（2026-10-02）——仅作消融对照**：有断链 bug，勿用于生产。"""
         if getattr(ctx, "catch_play", False):
             return "hu"                      # 别人打白后的抓打圈里 → 护住这一胡
         from hzbot.strategy.ev import chase, chase_baotou

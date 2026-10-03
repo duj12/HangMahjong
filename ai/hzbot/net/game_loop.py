@@ -164,6 +164,10 @@ class GamePlayer:
         self._wall_includes_dead = False  # 已证明 wall_remaining 含牌底 20 张死牌？
         self._tail_for_ev = 0             # 传给策略 ctx 的 tail（=20 时闸门按活墙算）
         self._baotou = False              # 最近快照是否爆头听（pending_baotou 近似）
+        # **未断动作链**（= 平台 `god.chain_count`）：飘与杠各 +1，打出任何非飘非杠的牌清零。
+        # 优先用快照里的 `god.chain_count`（有就覆盖），否则本地按「自己的弃牌/杠事件」维护
+        # ——快照只在局初/重同步/409 拉，链信息必须逐手本地跟，才不至于在判胡点读到陈旧值。
+        self._chain = 0
         self._reset_kyoku = False         # round_ended 后需在下一快照重建本局 trace（一桌多局）
         self._pending_since = None        # 我方摸牌待行动时刻（探测代打/超时）
         self._plan_start = None           # 决策线程开始时刻
@@ -754,6 +758,7 @@ class GamePlayer:
         self._need_discard = False
         if begin:
             self.catch_discarder = -1
+            self._chain = 0                  # 新局：动作链清零
             self._round_t0 = time.monotonic()   # 开局第一手埋点：本局计时/手数起点
             self._my_discards = 0
             self._claimed.clear()
@@ -801,6 +806,11 @@ class GamePlayer:
         self._wall_draws = 0
         self._infer_wall_tail(self._wall_rem, begin)
         self._baotou = bool(board.baotou)
+        # 服务端 `god.chain_count`（指南 §2.1：本人动作链，飘/杠累计、断链清零）是权威值；
+        # 快照里有该键就覆盖本地记账（本地只在两次快照之间兜底）。
+        _god = board.raw.get("god") if isinstance(board.raw, dict) else None
+        if isinstance(_god, dict) and "chain_count" in _god:
+            self._chain = int(_god.get("chain_count") or 0)
         return begin
 
     def _live_wall(self) -> int:
@@ -993,6 +1003,19 @@ class GamePlayer:
                     self._need_discard = False
                     self._last_self_draw = None
                     self._close_window()      # 自己出牌 → 任何响应窗都已结束
+                    # 本地链路记账（快照 `god.chain_count` 覆盖）：
+                    # 爆头圈切白（切后仍任意即胡）= 飘 → 链 +1；打出其它任何牌 → 链断清零。
+                    if tile:
+                        try:
+                            from hzbot.engine.eval_hand import win_any_draw  # noqa: PLC0415
+
+                            if (tile == _BAI_CODE
+                                    and win_any_draw(parse(self.hand), self.melds)):
+                                self._chain += 1
+                            else:
+                                self._chain = 0
+                        except Exception:                             # noqa: BLE001
+                            self._chain = 0
                 else:
                     # 他人出牌：先本地开响应窗（碰窗走满→吃窗），再考虑吃/碰/明杠
                     self._open_window(seat, tile)
@@ -1001,6 +1024,8 @@ class GamePlayer:
                 self._count_meld(ev)
                 self._rec_meld_ev(ev)
                 self._reveal_meld(ev)   # 各家副露都会亮牌（影响绝张判断）
+                if seat == self.seat and etype == "gang":
+                    self._chain += 1     # 杠 = 动作链 +1（本地记账；快照有 chain_count 时被覆盖）
                 if seat == self.seat:
                     key = (self.round_no, etype, tile)
                     if self._booked.get(key, 0) > 0:
@@ -1451,7 +1476,10 @@ class GamePlayer:
                         drawn_white=(self.last_drawn == _BAI_CODE),
                         is_dealer=(self._dealer == self.seat),
                         opp_melds=tuple(self._meld_cnt[i] for i in range(4)
-                                        if i != self.seat))
+                                        if i != self.seat),
+                        # 未断动作链（快照 `god.chain_count` 权威值 / 本地兜底）
+                        chain=self._chain,
+                        drawn=(parse([self.last_drawn])[0] if self.last_drawn else None))
             r = fn(ctx)
             if local_pb:
                 # 判胡点探针（只打日志、不改行为）：把决定「胡 / 弃胡」的**全部输入**打出来，
@@ -1459,9 +1487,9 @@ class GamePlayer:
                 # 2026-10-02：修了 pending_baotou 之后仍有一类「我们胡·真服弃胡」没消掉，
                 # 靠这行定位到底是哪个量（白数 / 活墙 / tail / 手牌）跟重放不一致。
                 _w = sum(1 for c in self.hand if c == _BAI_CODE)
-                log.info("[hu-probe] %s %s 座%d pb=%s 白=%d live=%d(墙=%d tail=%d) "
+                log.info("[hu-probe] %s %s 座%d pb=%s chain=%d 白=%d live=%d(墙=%d tail=%d) "
                          "摸=%s 副露=%d draws=%d 手=%s → %s",
-                         self.cfg.role, self.gid, self.seat, local_pb, _w,
+                         self.cfg.role, self.gid, self.seat, local_pb, self._chain, _w,
                          self._live_wall() - self._tail_for_ev, self._wall_rem,
                          self._tail_for_ev, self.last_drawn, len(self.melds or ()),
                          self._wall_draws,

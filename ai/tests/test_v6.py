@@ -520,9 +520,10 @@ class V6EarlyChaseTest(unittest.TestCase):
         self.assertTrue(SmartV6Policy().early_chase_enabled)
 
     def test_early_chase_when_enabled(self):
-        """`3355667w33378t白白` 摸 3t（活墙 44）：v3 胡；v6 开 §9 则弃胡。"""
+        """`3355667w33378t白白` 摸 3t（活墙 44）：**2026-10-03 起 v3/v6/v8 同口径** ——
+        2 白 + 早旬（活墙≥44）+ 进张够 → 都弃胡追（v6 的 `hu_align` 分叉已删）。"""
         ctx = _hu("3355667w33378t白白", wall=64, tail=20, is_dealer=True)
-        self.assertEqual(SmartV3Policy().decide_hu(ctx), "hu")
+        self.assertEqual(SmartV3Policy().decide_hu(ctx)["action"], "pass")
         self.assertEqual(SmartV6Policy().decide_hu(ctx)["action"], "pass")
         p = SmartV6Policy()
         p.early_chase_enabled = True
