@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>如何启动 smart 进行对战</title><style>
+body{max-width:52rem;margin:2rem auto;padding:0 1.2rem;
+     font:16px/1.75 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#24292f}
+h1{font-size:1.7rem;border-bottom:2px solid #eaecef;padding-bottom:.4rem}
+h2{font-size:1.35rem;border-bottom:1px solid #eaecef;padding-bottom:.3rem;margin-top:2.2rem}
+h3{font-size:1.1rem;margin-top:1.6rem}
+code{background:#f6f8fa;padding:.15em .35em;border-radius:4px;
+     font:87%/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+pre{background:#f6f8fa;padding:.9rem 1rem;border-radius:6px;overflow-x:auto}
+pre code{background:none;padding:0;font-size:87%}
+table{border-collapse:collapse;margin:.8rem 0;display:block;overflow-x:auto}
+th,td{border:1px solid #d0d7de;padding:.4rem .7rem;text-align:left}
+th{background:#f6f8fa}
+blockquote{border-left:4px solid #d0d7de;color:#57606a;margin:.8rem 0;padding:.1rem 1rem}
+hr{border:none;border-top:1px solid #eaecef;margin:1.8rem 0}
+li{margin:.25rem 0}
+</style></head>
+<body>
+<h1>如何启动 smart 进行对战</h1>
+<blockquote><p>本文说明<strong>三种启动方式</strong>（正式锦标赛 / 自由对战 / 测试房对练）与<strong>离线自评</strong>，以及赛前自检与排障。所有命令都在 <strong><code>ai/</code> 目录</strong>下执行。</p></blockquote>
+<hr>
+<h2>一、环境准备</h2>
+<table><thead><tr><th>项</th><th>要求</th></tr></thead><tbody><tr><td>Python</td><td><strong>3.12</strong>（建议 conda 环境取名 <code>hzbot</code>）</td></tr><tr><td>依赖</td><td><strong>仅 <code>httpx</code></strong>（<code>ai/requirements.txt</code>）；参赛路径不需要 torch</td></tr><tr><td>网络</td><td>能访问平台地址（默认 <code>https://10.240.169.190:18080</code>，内网）</td></tr></tbody></table>
+<pre><code class="language-bash">conda create -n hzbot python=3.12 -y
+conda install -n hzbot -c conda-forge httpx -y
+
+cd ai
+python -m unittest discover -s tests     # 594 项，约 65 秒全绿即为可用</code></pre>
+<p><code>run_comp.sh</code> / <code>run_free_forever.sh</code> 内部已写死 <code>/opt/miniconda3/envs/hzbot/bin/python</code>， <strong>不需要手动 activate</strong>；换环境改脚本里的 <code>PY=</code> 一行即可。</p>
+<hr>
+<h2>二、令牌准备</h2>
+<p>平台<strong>一个账号只发一个令牌</strong>，锦标赛与自由对战<strong>共用</strong>同一个文件：</p>
+<pre><code class="language-bash">cd ai
+printf &#x27;&lt;平台领到的令牌&gt;&#x27; &gt; comp_token.txt      # 一行纯文本即可</code></pre>
+<p>自检（返回里 <code>tournament_id</code> 应是<strong>本次赛事</strong>的 id；为空表示尚未绑定，进不了场）：</p>
+<pre><code class="language-bash">curl -sk -H &quot;Authorization: Bearer $(tr -d &#x27; \n&#x27; &lt; comp_token.txt)&quot; \
+  https://10.240.169.190:18080/api/me</code></pre>
+<hr>
+<h2>三、启动方式</h2>
+<h3>① 正式锦标赛（推荐用排程自动入场）</h3>
+<pre><code class="language-bash">cd ai
+nohup ./run_comp.sh &gt;/dev/null 2&gt;&amp;1 &amp;     # 默认策略 smart8
+tail -f logs/comp_run.log                 # 观察：应看到 status=registering → running
+touch ../STOP                             # 停止（只停循环，等当前局打完）</code></pre>
+<ul><li>脚本做的事：校验策略名 → <code>caffeinate</code> 防睡眠 → <code>python -m hzbot.main tournament --token … --role 杭麻AI --policy smart8</code> → 崩溃自动重启，正常终态退出。</li><li><strong>入场时机</strong>：平台要求开赛时"已确认 ∧ 在线"。程序在 <code>registering</code> 阶段会自动 <strong>报名 + 到位</strong>，每个阶段开始还会自动<strong>资格确认</strong>，所以<strong>提前启动即完成确认</strong>，建议<strong>提前 30 分钟</strong>。</li><li>自动排程（crontab，已按赛程挂好）：</li></ul>
+<pre><code>0 19 10 10 * /Users/mac/Code/HangMahjong/ai/run_comp.sh &gt;&gt; .../logs/comp_cron.log 2&gt;&amp;1
+30 14 12 10 * /Users/mac/Code/HangMahjong/ai/run_comp.sh &gt;&gt; .../logs/comp_cron.log 2&gt;&amp;1</code></pre>
+<h3>② 自由对战（无人值守连续跑批）</h3>
+<pre><code class="language-bash">cd ai
+POLICY=smart8 nohup ./run_free_forever.sh logs/free_mysession &gt;/dev/null 2&gt;&amp;1 &amp;
+./stop_free.sh logs/free_mysession        # 软停：只停循环，绝不掐断正在打的那局</code></pre>
+<p>常用参数：<code>POLICY</code>（默认 <code>smart8</code>）、<code>TOKEN_FILE</code>（默认 <code>comp_token.txt</code>）、 <code>MAX_ROUNDS</code>（跑满 N 轮在轮边界停）、<code>MAX_HOURS</code>（兜底时长）、<code>STALL_SECS</code>（看门狗）。</p>
+<h3>③ 测试房对练（多令牌同场）</h3>
+<pre><code class="language-bash">cd ai
+python -m hzbot.main selfplay --tokens tokens_test.json --roles 青龙 白虎 朱雀 玄武 \
+    --policies 青龙=smart8 白虎=smart6 朱雀=smart3 玄武=smart2 --rounds 1</code></pre>
+<p><code>--rounds</code> 恒为 1（桌内局数由房间配置决定）。</p>
+<blockquote><p>该方式需要<strong>自备</strong> <code>tokens_test.json</code>（<code>{"角色名": "令牌", …}</code> 的 JSON，每个令牌一个测试房席位）；单令牌试跑可直接 <code>--token &lt;令牌&gt;</code>。注意平台一号一令牌，多席位需要多个账号的令牌。</p></blockquote>
+<h3>④ 离线自评（不联网、秒级复现）</h3>
+<pre><code class="language-bash">cd ai
+python -m hzbot.eval.bench --n 100 --rounds 16 \
+    --seats smart8 smart8 smart3 smart3 --dealer-rule winner --jobs 8</code></pre>
+<hr>
+<h2>四、赛前自检（go / no-go）</h2>
+<pre><code class="language-bash">cd ai &amp;&amp; ./precomp_check.sh</code></pre>
+<p>逐项检查：令牌文件 → 平台可达与<strong>令牌是否已绑定赛事</strong> → 账号有无进行中对局 → 策略名是否在注册表 → 有无别的 bot 在跑（别两套并存）→ <code>../STOP</code> 残留 → crontab 是否已挂。 <strong>退出码 0 = 可以进场</strong>，1 = 有阻塞项。</p>
+<hr>
+<h2>五、常用开关（环境变量，均可选）</h2>
+<table><thead><tr><th>变量</th><th>默认</th><th>作用</th></tr></thead><tbody><tr><td><code>COMP_POLICY</code> / <code>POLICY</code></td><td><code>smart8</code></td><td>参赛 / 自由对战的策略</td></tr><tr><td><code>HZ_NO_CHI=1</code></td><td>关</td><td>不吃</td></tr><tr><td><code>HZ_NO_CHASE=1</code></td><td>关</td><td>判胡点恒胡，不做财飘/追爆头</td></tr><tr><td><code>HZ_NO_BAOTOU=1</code></td><td>关</td><td>只保留财飘，关掉 k0/k1 追爆头</td></tr><tr><td><code>HZ_V8_BAND</code></td><td><code>0</code></td><td>smart8 弃牌主键链的容差带宽（单位=张）</td></tr><tr><td><code>HZ_SSE_INGEST=0</code></td><td>开</td><td>关掉 SSE 摄入、退回长轮询</td></tr></tbody></table>
+<hr>
+<h2>六、排障与运行纪律</h2>
+<ol><li><strong>绝不 <code>kill -9</code> 正在跑的会话进程</strong> —— 掐断会让该桌剩下几局由服务端代打摸切，直接掉分；要停就 <code>touch ../STOP</code>（比赛）/ <code>./stop_free.sh</code>（自由对战），只停循环、等当前局打完。</li><li><strong>同一账号不要两套并存</strong> —— 会在同点起两个 bot 抢令牌与限频额度。<strong>比赛期间建议只跑比赛</strong>。</li><li>机器<strong>不要睡眠/断网</strong>（脚本已用 <code>caffeinate</code> 兜睡眠，网络断了没救）。</li><li>限速只约束 <code>state</code> 轮询，<code>POST /action</code> 不在其内 —— 多桌并发时别对动作提交节流，否则会错过 1 秒的碰/吃窗口。</li><li>日志里的 <code>429 RATE_LIMITED</code>、<code>409 INVALID_ACTION</code> 属常见噪声； <strong>真正的掉分信号是「超时摸切 / 服务端代打」</strong>，可用 <code>python tools/audit_run.py &lt;run.log&gt;</code> 体检。</li><li>令牌报 <code>401 invalid token</code>：说明令牌已被新令牌顶替或撤销 —— 重新领取并覆盖 <code>comp_token.txt</code>。</li></ol>
+</body></html>
