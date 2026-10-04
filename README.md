@@ -59,7 +59,7 @@ python -m hzbot.main selfplay --tokens tokens_test.json --roles 青龙 白虎 �
     --policies 青龙=smart3 白虎=smart2 朱雀=smart2 玄武=smart1 --rounds 1
 
 # ③ 自由对战（自动匹配，用**全局 token**）
-python -m hzbot.main_free --token <全局token> --policy smart8   # 或 --tokens tokens_free.json
+python -m hzbot.main_free --token <令牌> --policy smart8        # 或 --tokens comp_token.txt
 POLICY=smart8 ./run_free_forever.sh logs/free_smart8_$(date '+%m%d_%H%M')
 ```
 
@@ -107,7 +107,7 @@ POLICY=smart8 nohup ./run_free_forever.sh logs/free_mysession >/dev/null 2>&1 &
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `POLICY` | `smart8` | 策略名 |
-| `TOKEN_FILE` | `tokens_free.json` | 令牌文件（`role→token` 映射） |
+| `TOKEN_FILE` | `comp_token.txt` | 令牌文件（**与锦标赛共用**；纯文本单令牌，也兼容 `role→token` 的 JSON） |
 | `MAX_ROUNDS` | `0`（不限） | 跑满 N 轮后**在轮边界**停 |
 | `MAX_HOURS` | `12` | 兜底时长上限 |
 | `STALL_SECS` | `180` | 看门狗：日志多久无增长即判卡死、重开会话 |

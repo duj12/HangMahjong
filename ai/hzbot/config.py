@@ -23,9 +23,20 @@ def server() -> str:
 
 
 def load_tokens(path: Path | str | None = None) -> dict[str, str]:
-    """从 tokens.json 读 {role: token}；顶层也可直接是 {token} 数组。"""
+    """从 tokens.json 读 {role: token}；顶层也可直接是 {token} 数组。
+
+    同时兼容**纯文本单令牌文件**（如 `comp_token.txt`：一行 64 字符）——解析不出 JSON 时
+    整份内容按单个令牌处理（角色名 `token`）。平台一个账号只发一个令牌，因此自由对战与
+    锦标赛**共用同一个令牌文件**，不必再维护两份。
+    """
     p = Path(path) if path else TOKENS_FILE
-    data = json.loads(p.read_text(encoding="utf-8"))
+    text = p.read_text(encoding="utf-8").strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        if len(text) > 16 and not any(c.isspace() for c in text):
+            return {"token": text}          # 纯文本单令牌
+        raise
     out: dict[str, str] = {}
     if isinstance(data, dict):
         # 允许 {"青龙": "tok...", ...} 或 {"tokens": ["..."]}

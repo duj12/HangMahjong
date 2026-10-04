@@ -31,7 +31,7 @@ set -u
 D="${1:-logs/free_forever_$(date '+%m%d_%H%M')}"
 AI_DIR=/Users/mac/Code/HangMahjong/ai
 PY=/opt/miniconda3/envs/hzbot/bin/python
-TOKEN_FILE="${TOKEN_FILE:-tokens_free.json}"
+TOKEN_FILE="${TOKEN_FILE:-comp_token.txt}"      # 与锦标赛共用（平台一号一令牌）
 POLICY="${POLICY:-smart8}"
 SERVER="${HZ_SERVER:-https://10.240.169.190:18080}"
 
@@ -52,7 +52,17 @@ PENALTY_SECS="${PENALTY_SECS:-60}"    # 上一轮净分 ≤ 0 时的等待（取
 
 cd "$AI_DIR" || { echo "找不到 $AI_DIR" >&2; exit 1; }
 
-_token() { python3 -c "import json;print(list(json.load(open('$TOKEN_FILE')).values())[0])"; }
+# 兼容两种令牌文件：JSON 的 {role: token}，或**纯文本单令牌**（comp_token.txt 那种一行）
+_token() {
+  python3 -c "
+import json, sys
+raw = open('$TOKEN_FILE', encoding='utf-8').read().strip()
+try:
+    print(list(json.loads(raw).values())[0])
+except Exception:
+    print(raw)
+"
+}
 
 # 返回 0=可开局；1=网络不通（退避重试）；2=令牌无效（该退出）
 probe() {

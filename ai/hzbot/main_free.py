@@ -6,10 +6,11 @@
 
 用法（conda env hzbot，在 ai/ 下）：
     python -m hzbot.main_free --token <全局token> --policy smart8
-    python -m hzbot.main_free --tokens tokens_free.json --policy smart8   # tokens 里可多个全局 token
+    python -m hzbot.main_free --tokens comp_token.txt --policy smart8    # 纯文本单令牌（与锦标赛共用）
     HZ_SERVER=https://10.240.169.190:18080 python -m hzbot.main_free --token ... --policy smart8
 
-入席后可用同一全局 token 跑任意次会话（每次新调 /api/match 即新房）；令牌放 tokens_free.json
+入席后可用同一令牌跑任意次会话（每次新调 /api/match 即新房）；令牌放 comp_token.txt
+（平台一号一令牌 → 与锦标赛共用同一个文件；也兼容 role→token 的 JSON）
 （已 gitignore）。
 """
 from __future__ import annotations
@@ -163,7 +164,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="hzbot-free", description="杭州麻将 自由对战(自动匹配) bot")
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--token", help="单个全局 token")
-    ap.add_argument("--tokens", default="tokens_free.json", help="全局 token 文件（role→token）")
+    ap.add_argument("--tokens", default="comp_token.txt",
+                    help="令牌文件：comp_token.txt（纯文本单令牌）或 role→token 的 JSON")
     ap.add_argument("--policy", default="smart8")
     ap.add_argument("--policies", nargs="*", default=[], help="role=policy 覆盖")
     ap.add_argument("--role", default="bot")
@@ -179,7 +181,7 @@ def main(argv=None):
         toks = load_tokens(args.tokens)
         pairs = list(toks.items())
     if not pairs:
-        raise SystemExit("没有可用全局 token（--token 或 tokens_free.json）")
+        raise SystemExit("没有可用全局 token（--token 或 --tokens comp_token.txt）")
 
     async def _all():
         tasks = [_run_one(PlayerConfig(tok, role), _build_policy(policy_map.get(role, args.policy)))
