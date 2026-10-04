@@ -785,7 +785,17 @@ class SmartV6Policy(SmartV3Policy):
                 from hzbot.strategy.seven import seven_lock
 
                 if seven_lock(parse(ctx.conc), has_meld=bool(ctx.melds)):
-                    return None
+                    from hzbot.strategy.claim import any_claim_reaches_tenpai
+
+                    # ★ 2026-10-04（用户口径）：七对保护**只保「已经听牌的七对」** ——
+                    #   开手清确实断掉了那一路，已听牌时照旧拦。
+                    #   但**未听牌**（还在往七对走的半路）时，若这一手副露**正好能听到牌**，
+                    #   就该要 —— 拦它只是白丢一手听（用户："不能影响七对已经听牌的情况"）。
+                    #   `any_claim_reaches_tenpai` 对**向听 0 恒返回 False** ⇒ 已听牌情形不变。
+                    #   真服反例 `a_1603b5c17475_r1_b7_t0` 第8局：`1167788w335b发发发`
+                    #   （1 向听、七对承诺）碰 1w → 弃 5b 即听牌；此前被本门拒（v3 无此门、会碰）。
+                    if not any_claim_reaches_tenpai(ctx):
+                        return None
         from hzbot.strategy.claim import ming_gang_claim, value_claim_v6
 
         # §6 消融臂：死对子恢复 v3 的“绝张不碰”口径。

@@ -6,7 +6,8 @@
 
 > 代码唯一真源：`hzbot/strategy/ev.py::hu_decision_ex`（`hu_decision` 就是取它的 `[0]`）。
 > 阈值全部在 `HuCfg` / `hu_cfg()`，env 可覆盖。本文件**由图对码**，改代码时必须同步改这里。
-> 相关：`docs/STRATEGY.md §4.F`（口径沿革）、`docs/XUANWU_ALIGN.md`（玄武靶子校准依据）。
+> 相关：[DISCARD_DECISION.md](DISCARD_DECISION.md)（**切牌**那层：摸牌后 / 副露后两个入口）、
+> `docs/STRATEGY.md §4.F`（口径沿革）、`docs/XUANWU_ALIGN.md`（玄武靶子校准依据）。
 
 ## 0. 四个出口
 

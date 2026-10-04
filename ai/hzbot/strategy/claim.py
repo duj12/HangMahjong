@@ -580,11 +580,16 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
         # `456t/567t + 55t`，不能用「单骑那一张」当听口 —— 那是错的，踩过）。
         loss = (_wait_value(ids, melds, visible)
                 - _wait_value(after, melds2, visible))
-        if tier1 < tier0 and (not getattr(ctx.v6, "tanki_needs_white", False)
-                              or counts(_ids(ctx.conc))[BAI] > 0):
-            # ⚠️ 2026-10-01：**无白时不走"副露后转单骑"这一路**（单骑只有摸到白才能爆头，
-            # 没白就是纯损进张）→ 落到下面的听口检查。
-            # 有白时才按「追爆头，别人打出自己的胡牌，一定要副露」。
+        if tier1 < tier0:
+            # ★ 2026-10-04（用户口径）：**无白也走交换律**。
+            #   原先这里是 `tier1 < tier0 and (not tanki_needs_white or 白>0)` ——
+            #   无白时把整条路封死，理由是"单骑只有摸到白才能爆头 = 纯损进张"。
+            #   但那是个 **blanket 假设**，实测有反例：真服 `a_1e73456cdb35_r1_b1_t0`
+            #   第7局 `2w3w4w5w6w7w5b5b6b8b`+peng:888w，**碰前已听**（听口 8），
+            #   碰 5b + 弃 8b → tier 2→1、摸张 0→4、听口 8→7（**只损失 1 张**）、白=0
+            #   —— 交换律 `4 ≥ 1` 本就该放行，是白门把它挡了。
+            #   `tanki_needs_white` **仍管弃牌侧**（无白时关掉三个等待罚项，见
+            #   `smart.py` 的 `_needs_white`）—— 那是"弃哪张"的问题，与这里不同，本次不动。
             # 爆头 tier 降 **且摸张变多** = 实打实的爆头升级 → 不为听口损失设限。
             # 真服 `a_0188fa30ef04` b8 第6局：`2245w56789t白`+吃123w（已听 3w/6w/4t/7t/白，
             # 存量 17、爆头 tier2/摸张0），上家打 **6w（正是听张）** → 吃 6w 付 4w5w、
@@ -621,6 +626,63 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
     return False
 
 
+def _claim_candidates(ctx, conc_ids=None, tile=None):
+    """该副露窗口的合法候选 → ``[(act, paid_ids, meld), ...]``（碰 + 吃）。
+
+    `value_claim_v6` 与 `any_claim_reaches_tenpai` **共用同一份枚举** —— 两处各写一遍
+    迟早会漂移（副露口径的坑踩过太多次）。
+    """
+    conc_ids = _ids(ctx.conc) if conc_ids is None else conc_ids
+    tile = ctx.tile if tile is None else tile
+    out = []
+    if conc_ids.count(tile) >= 2:
+        out.append(({"action": "peng", "tile": _code(tile)}, [tile, tile],
+                    {"kind": "peng", "tiles": [_code(tile)] * 3}))
+    if (ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None
+            and getattr(ctx.v6, "enable_chi", True)):
+        for paid in chi_consumes(_code(tile), ctx.conc):
+            pay_ids = [parse([c])[0] for c in paid]
+            tiles3 = sorted([tile] + pay_ids)
+            out.append(({"action": "chi", "tile": _code(tile),
+                         "consumes": [c for c in paid]},
+                        pay_ids, {"kind": "chi", "tiles": [_code(i) for i in tiles3]}))
+    return out
+
+
+def any_claim_reaches_tenpai(ctx) -> bool:
+    """该副露窗口里，是否存在一种吃/碰（+随后一次弃张）把**未听牌**的手打到**听牌**（向听 0）。
+
+    用途：`SmartV6Policy.decide_claim` 的 §7 七对保护（**2026-10-04 用户口径**）——
+    保护只该保**已经听牌的七对**（开手清确实破坏了那一路），**不该拦"还在半路、
+    这一手副露正好能听到牌"**的手 —— 那种保护是白丢一手听。
+
+    ⚠️ **已听牌（向听 0）恒返回 False** ⇒ 调用方的七对保护对"已听牌"**照旧生效**，
+    不会影响「七对已经听牌」的情形。
+    """
+    conc_ids = _ids(ctx.conc)
+    melds = list(ctx.melds)
+    if len(melds) >= 4 or ctx.tile == BAI:
+        return False
+    if shanten(conc_ids, melds).best == 0:
+        return False                       # 已听牌 → 不算"靠副露听到"，仍交回七对保护
+    for _act, paid, meld in _claim_candidates(ctx, conc_ids):
+        rem = list(conc_ids)
+        if any(p not in rem for p in paid):
+            continue
+        for p in paid:
+            rem.remove(p)
+        m2 = melds + [meld]
+        need = 13 - 3 * len(m2)
+        for d in sorted(set(rem)):
+            if d == BAI:
+                continue
+            after = list(rem)
+            after.remove(d)
+            if len(after) == need and shanten(after, m2).best == 0:
+                return True
+    return False
+
+
 def value_claim_v6(ctx: ClaimCtx) -> dict | None:
     """smart6 的统一吃/碰入口：不再回落到 v3 的普通开口决策。"""
     if ctx.tile == BAI or ctx.catch_play or len(ctx.melds) >= 4:
@@ -632,26 +694,43 @@ def value_claim_v6(ctx: ClaimCtx) -> dict | None:
     melds = list(ctx.melds)
     tile = ctx.tile
     n = conc_ids.count(tile)
+
+    # ★ 2026-10-05（用户口径）：**暗刻(手 3 张) + 别家打第 4 张** → 接回 v3 那条
+    #   「留杠」口径（`value_claim` 的 `n>=3` 分支），其余一律仍走 v6 评分。
+    #   - **已听** → 先按**大明杠**处理（`_ming_gang_ok`：杠后仍听才杠；明杠补摸不占摸牌机会）
+    #   - **没听** → 碰、**拿 2 留 1 当浮张**（那张留着将来补杠），只要不退向听
+    #   为什么必须单独接回：v6 的 `_v6_candidate_accepted` 判据里**没有「杠」这个维度**
+    #   （只有 shanten / 爆头 tier / 进张 eff / 听口 value / best_bonus），"留第 4 张等
+    #   补杠"的价值根本算不出来。真服 `a_1e73456cdb35_r1_b2_t0` 第 2 局
+    #   （`88w22279b344789t`，座2 打 2b）：碰+弃 4t 同向听（1→1），但进张 19→15，
+    #   被 `eff1 < eff0` 直接拒 —— 而这正是玄武要的那一手。
+    #   开关：`HZ_V6_TRIP4=0` 回到 v6 原行为（A/B 对照臂）。
+    if n >= 3 and os.environ.get("HZ_V6_TRIP4", "1") != "0":
+        can_draw = has_draw_chance(ctx)
+        s0 = shanten(conc_ids, melds).best
+        tenpai_no_meld = (s0 == 0 and not can_draw)
+        if ctx.wall_remaining > ctx.tail and _ming_gang_ok(conc_ids, melds, tile):
+            return {"action": "gang_ming", "tile": _code(tile)}   # 已听 & 杠后仍听
+        # 明杠不占摸牌机会，故不受 baotou_now 限制；碰则要（见下）
+        if already_baotou(conc_ids, melds) or tenpai_no_meld:
+            return None
+        if full_claim() or s0 >= 1:
+            meld2 = {"kind": "peng", "tiles": [_code(tile)] * 3}
+            s_a, h_a = _open_hand(conc_ids, melds, [tile, tile], meld2)
+            if h_a is not None and s_a <= s0:      # 不退向听（不劣）就碰
+                return {"action": "peng", "tile": _code(tile)}
+        return None                                # 碰后退向听 → 过（不白碰）
+
+    if not has_draw_chance(ctx):
+        return None
+
     if n < 2 and not (ctx.up_player and ctx.chi_count < 2
                       and suit_of(tile) is not None):
         return None
     already = already_baotou(conc_ids, melds)
     sh0 = shanten(conc_ids, melds).best
 
-    candidates = []
-    if n >= 2:
-        act = {"action": "peng", "tile": _code(tile)}
-        meld = {"kind": "peng", "tiles": [_code(tile)] * 3}
-        candidates.append((act, [tile, tile], meld))
-    if (ctx.up_player and ctx.chi_count < 2 and suit_of(tile) is not None
-            and getattr(ctx.v6, "enable_chi", True)):
-        for paid in chi_consumes(_code(tile), ctx.conc):
-            pay_ids = [parse([c])[0] for c in paid]
-            tiles3 = sorted([tile] + pay_ids)
-            meld = {"kind": "chi", "tiles": [_code(i) for i in tiles3]}
-            act = {"action": "chi", "tile": _code(tile),
-                   "consumes": [c for c in paid]}
-            candidates.append((act, pay_ids, meld))
+    candidates = _claim_candidates(ctx, conc_ids, tile)
 
     best = None
     for act, paid, meld in candidates:
