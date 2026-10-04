@@ -316,7 +316,10 @@ def main(argv=None) -> int:
         # ⚠️ 跑批用的是**工作区**代码，HEAD 只代表「最近一次提交」——
         # 有未提交改动时必须标出来，否则文档头会谎称"= 线上实战同一份代码"（2026-10-04 踩过：
         # 文档写 commit dc642d3，实际跑的是那份 + 未提交的 ev.py/smart.py 改动）。
-        dirty = subprocess.run(["git", "status", "--porcelain"],
+        # 只看**代码**路径：正在生成的 docs 自己就是脏的，看全仓会让戳**恒**带
+        # 「＋工作区未提交改动」（2026-10-04 踩到：代码早已提交，只因文档自身未提交而误标）。
+        dirty = subprocess.run(["git", "status", "--porcelain", "--",
+                                "ai/hzbot", "ai/tools"],
                                capture_output=True, text=True, cwd=repo).stdout.strip()
         commit += "（**＋工作区未提交改动**）" if dirty else ""
     except Exception:                                        # noqa: BLE001
