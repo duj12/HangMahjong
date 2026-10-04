@@ -422,6 +422,10 @@ class HuCfg:
     # `飘进张 <= 此值` → 直接胡。**`-1` 才是关闭**（`0` 仍有意义：飘进张=0 时纯冒险）。
     piao_draw_floor: int = 4
     # 非爆头 k1（白=2）的不含白爆头进张门槛。
+    # ⚠️ 2026-10-04 **试过 12 → 14，已回退**：全量判胡靶子 652 手上分歧总数**一动不动**
+    # （39/652），只翻转 1 手；且按 F1 扫二维门，(活墙44, 摸张12) = 0.500 是**全扫最优**，
+    # (44,14) 只有 0.429。根因：白=2 且 k1 的全样本只有 55 手、其中弃胡仅 **9** 手
+    # —— 12 与 14 之间只差 2 手，**调的是噪声**，还会连带改到 v3/v5/v6（阈值共用）。
     k1_draw_min: int = 12
     # 非爆头 k1：手里白 ≥ 此值直接追（玄武实测 k1 弃胡率 白1→4% / 白2→16% / 白3→86%）。
     k1_min_white: int = 3
@@ -616,8 +620,16 @@ def hu_decision_ex(ctx, cfg: HuCfg | None = None, pick=None, k1_veto=None):
         if k1_veto is not None and k1_veto(ctx):
             return "hu", "k1 被 k1_veto 否决（如对手副露过多）→ 不投机"
         if n_white >= cfg.k1_min_white:
-            return ({"action": "pass", "discard": _pick(pick, ctx, cands)},
-                    f"k1 且手里白 {n_white} ≥ {cfg.k1_min_white} → 弃胡追")
+            # ★ 2026-10-04（用户口径）：**与 C5【同一个语义、同一个参数】—— 「能胡不胡去追 ×2」
+            #   的最后期限**。活墙 < `piao_early_wall`(30) 就不追了，能胡直接胡。
+            #   理由：白≥3 的 k1 追爆头 与 白≥3 爆头態追飘 是同一件事（都是拿确定的胡换 ×2），
+            #   不该一个有时限、一个**完全没有活墙门**（此前白≥3 k1 只受 P2 的 活墙≥4 约束）。
+            if live >= cfg.piao_early_wall:
+                return ({"action": "pass", "discard": _pick(pick, ctx, cands)},
+                        f"k1 且手里白 {n_white} ≥ {cfg.k1_min_white}，活墙 {live} ≥ "
+                        f"{cfg.piao_early_wall}（未过追番期限）→ 弃胡追")
+            return "hu", (f"k1 且手里白 {n_white} ≥ {cfg.k1_min_white}，但活墙 {live} < "
+                          f"{cfg.piao_early_wall}（已过追番期限）→ 直接胡")
         if (n_white == 2 and cfg.k1_w2_enabled
                 and live >= cfg.early_wall and draws >= cfg.k1_draw_min):
             return ({"action": "pass", "discard": _pick(pick, ctx, cands)},

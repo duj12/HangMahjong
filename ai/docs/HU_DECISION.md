@@ -65,7 +65,9 @@
 - **D2** `k = 0`（切一张**立刻**进爆头听）→ **弃胡**。
 - **D3** `k = 1`（再摸一张才进爆头听）：
   - **D3a** `k1_veto` 否决（如对手 3 副露以上）→ 胡；
-  - **D3b** 白 ≥ `HZ_K1_MIN_WHITE`(3) → **弃胡**；
+  - **D3b** 白 ≥ `HZ_K1_MIN_WHITE`(3) **且 活墙 ≥ `HZ_HU_PIAO_EARLY_WALL`(30)** → **弃胡**；
+    **活墙 < 30 → 胡**（**2026-10-04**：与 C5 **同一语义、同一参数** —— 都是「能胡不胡去追 ×2」，
+    不该一个有时限、一个完全没有活墙门）。
   - **D3c** 白 = 2 且 活墙 ≥ `HZ_HU_EARLY_WALL`(44) 且 爆头摸张 ≥ `HZ_K1_DRAW_MIN`(12) → **弃胡**；
   - **D3d** 其余 → 胡。
 - **D4** `k ≥ 2` → **胡**。
@@ -107,7 +109,9 @@ flowchart TD
     D3 -- 是 --> D3a{"k1_veto 否决？"}
     D3a -- 是 --> HU10["胡（对手副露过多等）"]
     D3a -- 否 --> D3b{"白 ≥ 3？"}
-    D3b -- 是 --> CHASE1["弃胡"]
+    D3b -- 是 --> D3b2{"活墙 ≥ 30？"}
+    D3b2 -- 是 --> CHASE1["弃胡"]
+    D3b2 -- 否 --> HU13["胡（已过追番期限）"]
     D3b -- 否 --> D3c{"白=2 且 活墙 ≥ 44<br/>且 爆头摸张 ≥ 12？"}
     D3c -- 是 --> CHASE2["弃胡"]
     D3c -- 否 --> HU11["胡"]
@@ -115,7 +119,7 @@ flowchart TD
     classDef hu fill:#e8f5e9,stroke:#2e7d32
     classDef wait fill:#fff3e0,stroke:#ef6c00
     classDef piao fill:#e3f2fd,stroke:#1565c0
-    class HU1,HU2,HU3,HU4,HU5,HU6,HU7,HU8,HU9,HU10,HU11,HU12 hu
+    class HU1,HU2,HU3,HU4,HU5,HU6,HU7,HU8,HU9,HU10,HU11,HU12,HU13 hu
     class WAIT2,WAIT3,CHASE0,CHASE1,CHASE2 wait
     class PIAO piao
 ```
@@ -143,7 +147,8 @@ flowchart TD
     ├─ k = 0 ─────────────── 是 → 弃胡（切一张立刻进爆头听）【追爆头】
     ├─ k = 1？
     │    ├─ k1_veto 否决 ────── 是 → 胡
-    │    ├─ 白 ≥ 3 ─────────── 是 → 弃胡
+    │    ├─ 白 ≥ 3 且 活墙 ≥ 30 ─ 是 → 弃胡
+    │    ├─ 白 ≥ 3 但 活墙 < 30 ─ 是 → 胡（已过追番期限）
     │    ├─ 白=2 且 活墙≥44 且 爆头摸张≥12 → 弃胡
     │    └─ 否则 ──────────────→ 胡
     └─ k ≥ 2 ──────────────── → 胡
@@ -155,7 +160,7 @@ flowchart TD
 | ----------------------------------------------- | ---- | -------------------------------------------------- |
 | `HZ_HU_PIAO_WALL` / `piao_wall`             | 4    | P2 活墙下限（所有弃胡路）                          |
 | `HZ_HU_BAOTOU_W2_WALL` / `baotou_w2_wall`   | 44   | C3/C4 白=2 的早旬门                                |
-| `HZ_HU_PIAO_EARLY_WALL` / `piao_early_wall` | 30   | C5 白≥3 的早旬门                                  |
+| `HZ_HU_PIAO_EARLY_WALL` / `piao_early_wall` | 30   | C5 白≥3 的早旬门 · **D3b 白≥3 k1 的追番期限**（同一语义共用） |
 | `HZ_PIAO_DRAW_MIN` / `piao_draw_min`        | 10   | C6 白≥3 的飘进张门槛（原 14）                     |
 | `HZ_HU_PIAO_FLOOR` / `piao_draw_floor`      | 4    | C2 飘张下限（`-1` 关闭；`0` 仍拦「飘进张=0」） |
 | `HZ_HU_EARLY_WALL` / `early_wall`           | 44   | D3c k1 白=2 的早旬门                               |
