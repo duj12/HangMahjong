@@ -2381,11 +2381,22 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
         from hzbot.strategy.ev import baotou_tier as _bt
         _bt_t = {t: _bt(a, melds, pub, skip_white=skip_white)[1] for t, a in keep}
         bn_ref = max([_bt_t[t] for t, _ in keep if top[t] == tmax] or [0])
+        # ★ 2026-10-04（用户口径）：交换率可调宽 —— `Δ爆头 ≥ Δ听口 − slack`。
+        #   **默认 0 = 原式**（`Δ爆头 ≥ Δ听口`）。
+        #   试过放宽，语料实测单调变差，故回退：
+        #     slack=0 → 玄武一致率 **85.6%**（2253 手）／slack=1 → 82.6%／slack=2 → 79.9%。
+        #   原因：加法 slack 在听口侧**没有上界** —— 收下"丢 4 赚 2"那类手的同时，也放进了
+        #   "丢 15 赚 13"那批，而语料里**听口损失大的一批正是玄武从不换的**。
+        #   另外「改成无白侧同款的容差（听口损失 ≤ 2）」也不可行：会拒掉 2026-10-03 的
+        #   校准范例（`弃5w 听20/爆10` vs `弃4b 听24/爆2`，Δ听口=4 > 2），等于推翻当初口径。
+        #   结论：真服 `a_1603b5c17475_r1_b3_t0` 第4局（Δ听口=4、Δ爆头=2）这类手，
+        #   代价大于收益，**维持让它切 7t**。想再试可 `HZ_V8_BAOTOU_SLACK=N`。
+        _slack = int(os.environ.get("HZ_V8_BAOTOU_SLACK", "0"))
         have = {t for t, _ in band}
         for t, a in keep:
             if t in have:
                 continue
-            if (_bt_t[t] - bn_ref) >= (tmax - top[t]):   # 爆头摸张增量 ≥ 听口损失
+            if (_bt_t[t] - bn_ref) >= (tmax - top[t]) - _slack:
                 band.append((t, a))
     band = band or [(t, a) for t, a in keep if top[t] == tmax]
 
@@ -2441,6 +2452,22 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
             # 曾压过切 2w（听 1w，墙上 4 张）—— 因为旧序让 `cut_loss`/`cut_priority`
             # （"边张先切"）先说话，4 张与 3 张这个差别从头到尾没被比较过。
             k.append(top[t] if tenpai else 0)
+        # ★ 2026-10-04（用户口径）「听牌态追爆头」：**番数潜力提到 `cut_loss` 之前**。
+        # 病根：带被「爆头交换率」放宽之后，放进来的候选本该靠番数潜力说话，可旧序里
+        # `-cut_loss`（第 3 位）排在番数潜力（第 4 位）**前面** ⇒ 交换率放行了、形状又把
+        # 它否掉，第 4 维根本轮不到 —— 等于门槛白开。
+        # 真服实证（玄武-2346，4177 个听牌决策点）：`cut_loss` 置零后一致率
+        # 91.6% → 92.9%（+1.3pp）；其中「玄武打爆头、v8 没打」的 37 手里有 **28 手
+        # 其实已过交换率门槛**，全被这一维否决。
+        # ⚠️ 只对**听牌态**生效：非听牌仍保持「被切那张自身代价」在番数之前 ——
+        # 2026-10-03 那条口径（`2w2w3w6w6w3b7b9b5t5t8t中中发` 进张全平该切字牌【发】，
+        # 别被「剩余手的改良数」判去切 9b）依赖的就是这个次序，动它会改掉普通切牌偏好。
+        _btv = None
+        if v8.chain_baotou:                                  # 2.1 番数潜力
+            from hzbot.strategy.ev import baotou_tier as _bt
+            _btv = _bt(a, melds, pub, skip_white=skip_white)
+            if tenpai:
+                k += [-_btv[0], _btv[1]]                     # tier 越小越好、摸张越多越好
         # 2.0 **被切那张自身**的代价（低者先切）—— 浮张/孤张最便宜、字牌孤张恒 0、
         #     面子最贵（`FACE_LOSS`）。⚠️ 这与 `_shape_terms` **语义不同**：后者量的是
         #     「切完之后**剩余手**好不好」，选切张时它不是主序（2026-10-03 用户指出：
@@ -2448,10 +2475,8 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
         #     却被「剩余手的改良数」判去切 9b）。
         k.append(-round(_cut_loss_v6(t, a, melds, pub,
                                      getattr(v8, "trip_loss", None), v6_decomp), 3))
-        if v8.chain_baotou:                                  # 2.1 番数潜力
-            from hzbot.strategy.ev import baotou_tier as _bt
-            bt, bn = _bt(a, melds, pub, skip_white=skip_white)
-            k += [-bt, bn]                                   # tier 越小越好、摸张越多越好
+        if _btv is not None and not tenpai:                  # 非听牌：番数仍在 cut_loss 之后
+            k += [-_btv[0], _btv[1]]
         # 2.2 弃张优先级：字牌 > 边 > 中（同是浮张时**字牌先切**；与 2.0 配合
         #     `SHAPE_KEY` 的原始口径「字牌靠张恒 0，先切靠张少的」）
         k.append(blocks.cut_priority(t))
