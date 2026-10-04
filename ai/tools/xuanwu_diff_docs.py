@@ -309,10 +309,16 @@ def main(argv=None) -> int:
           f"摸牌后切牌 {len(buckets['discard'])}（因向听 >{args.max_shanten} 收敛掉 {n_scope_drop}）")
 
     try:
+        repo = pathlib.Path(__file__).resolve().parents[2]
         commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
                                 capture_output=True, text=True,
-                                cwd=pathlib.Path(__file__).resolve().parents[2]
-                                ).stdout.strip() or "?"
+                                cwd=repo).stdout.strip() or "?"
+        # ⚠️ 跑批用的是**工作区**代码，HEAD 只代表「最近一次提交」——
+        # 有未提交改动时必须标出来，否则文档头会谎称"= 线上实战同一份代码"（2026-10-04 踩过：
+        # 文档写 commit dc642d3，实际跑的是那份 + 未提交的 ev.py/smart.py 改动）。
+        dirty = subprocess.run(["git", "status", "--porcelain"],
+                               capture_output=True, text=True, cwd=repo).stdout.strip()
+        commit += "（**＋工作区未提交改动**）" if dirty else ""
     except Exception:                                        # noqa: BLE001
         commit = "?"
     head = f"""<!-- 由 `tools/xuanwu_diff_docs.py` 生成，勿手改 -->

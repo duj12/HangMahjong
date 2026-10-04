@@ -403,10 +403,24 @@ class HuCfg:
     piao_wall: int = 4
     # 非爆头 k1（白=2）的早旬门（活墙）。
     early_wall: int = 44
-    # 爆头态（pb）+ 白≥3「摸切等再飘」的早旬门（活墙）。
+    # 爆头态（pb）+ 白≥3「摸切等再飘」的**早旬门**（活墙）。
     piao_early_wall: int = 30
+    # 爆头态（pb）+ **2 白**的早旬门（活墙）。
+    # 2026-10-04（用户口径重定）：白=2 原为「一律胡」，但玄武在**活墙≥44** 时
+    # **15/15 全弃胡**、活墙≤39 只有 ~13%（40-43 是 44% 的过渡带）⇒ 恢复分档。
+    # 依据与全量靶子对照见 `docs/XUANWU_ALIGN.md`「2026-10-04 追加」。
+    baotou_w2_wall: int = 44
     # 爆头态（pb）+ 白≥3 的「飘进张」门槛（不含白口径见 `piao_draw_count`）。
-    piao_draw_min: int = 14
+    # 2026-10-04：14 → 10 —— 该子集错手 8/20 → 4/20；14 会挡掉
+    # 「活墙 43 / 飘进张 12」这类玄武实际弃胡的手。
+    piao_draw_min: int = 10
+    # **飘张下限（保险，2026-10-04 用户口径：这一条刻意不对齐玄武）**：
+    # 爆头态弃胡**不是免费的** —— 弃胡要等下一巡，中间三家各摸一次，任何一家先自摸
+    # 就把这手胡吞掉。飘进张只剩 ≤ 此值时，等到的那个 ×2 几乎不会发生，
+    # 不值得拿确定的胡去换。玄武在这档照样弃胡（白2 他弃胡 31 手里飘进张低到 3），
+    # 但那是他的口径，我们宁可偏离也要收下已经到手的爆头。
+    # `飘进张 <= 此值` → 直接胡。**`-1` 才是关闭**（`0` 仍有意义：飘进张=0 时纯冒险）。
+    piao_draw_floor: int = 4
     # 非爆头 k1（白=2）的不含白爆头进张门槛。
     k1_draw_min: int = 12
     # 非爆头 k1：手里白 ≥ 此值直接追（玄武实测 k1 弃胡率 白1→4% / 白2→16% / 白3→86%）。
@@ -421,7 +435,9 @@ def hu_cfg() -> HuCfg:
         piao_wall=_env_int("HZ_HU_PIAO_WALL", 4),
         early_wall=_env_int("HZ_HU_EARLY_WALL", 44),
         piao_early_wall=_env_int("HZ_HU_PIAO_EARLY_WALL", 30),
-        piao_draw_min=_env_int("HZ_PIAO_DRAW_MIN", 14),
+        piao_draw_min=_env_int("HZ_PIAO_DRAW_MIN", 10),
+        piao_draw_floor=_env_int("HZ_HU_PIAO_FLOOR", 4),
+        baotou_w2_wall=_env_int("HZ_HU_BAOTOU_W2_WALL", 44),
         k1_draw_min=_env_int("HZ_K1_DRAW_MIN", 12),
         k1_min_white=_env_int("HZ_K1_MIN_WHITE", 3),
         k1_w2_enabled=os.environ.get("HZ_HU_K1_W2", "1") != "0",
@@ -496,12 +512,15 @@ def piao_draw_count(conc13_ids, melds, visible=()) -> int:
 def hu_decision(ctx, cfg: HuCfg | None = None, pick=None, k1_veto=None):
     """**判胡点唯一真源**：返回 ``"hu"`` 或 ``{"action": "pass", "discard": id}``。
 
-    决策顺序（写死，见模块顶部三条铁律）：
+    决策顺序（写死；**完整条件 + 流程图见 `docs/HU_DECISION.md`**）：
       1. 抓打圈 → 胡（护）。
-      2. 财飘/续飘（**任何白数**，切白后当下仍 `win_any_draw` 且活墙够）→ 切白。
-      3. 已有未断动作链（`chain>0`）且不能续飘 → 胡。
-      4. 摸前已爆头：白 ≤2 → 胡；白 ≥3 且过「早旬 + 飘进张」双门 → 摸切等，否则胡。
-      5. 普通可胡：k0 → 追；k1 按白数分档（白≤1 胡 / 白=2 双门 / 白≥3 追）。
+      2. 活墙 < `piao_wall`(4) → 胡（弃了也轮不到自己再摸）。
+      3. 财飘/续飘（**任何白数**，切白后当下仍 `win_any_draw`）→ **切白**。
+      4. 已有未断动作链（`chain>0`）且不能续飘 → 胡（弃胡会断链清零 2^链）。
+      5. 摸前已爆头：白≤1 胡；**飘进张 ≤ `piao_draw_floor`(4) → 胡**（保险，刻意不对齐玄武）；
+         白=2 要 活墙≥`baotou_w2_wall`(44)；白≥3 要 活墙≥`piao_early_wall`(30)
+         且 飘进张≥`piao_draw_min`(10)；其余胡。
+      6. 普通可胡：k0 → 追；k1 按白数分档（白≤1 胡 / 白=2 双门 / 白≥3 追）。
 
     ``pick``：可选的弃张选择回调 ``pick(ctx, cands, fallback) -> id``；缺省
     = `_most_expendable`（字牌/孤张/边张先切，保两面活搭）。
@@ -552,19 +571,33 @@ def hu_decision_ex(ctx, cfg: HuCfg | None = None, pick=None, k1_veto=None):
     if chain > 0:
         return "hu", f"断链保护：已有 chain={chain}，弃胡打出非飘非杠会清零 ×2^{chain}"
 
-    # 4) 摸前已爆头
+    # 4) 摸前已爆头 —— 白数分档（2026-10-04 用户口径重定，依据见 docs/XUANWU_ALIGN.md）
     if getattr(ctx, "pending_baotou", False):
-        if n_white <= 2:
-            return "hu", f"摸前已爆头，但白只有 {n_white} 张（≤2）→ 不赌，直接胡"
-        if live < cfg.piao_early_wall:
-            return "hu", (f"摸前已爆头（白 {n_white}），但活墙 {live} < "
-                          f"{cfg.piao_early_wall}（非早旬）→ 直接胡")
         drawn = getattr(ctx, "drawn", None)
         if drawn is None or drawn not in ids:
             drawn = ids[-1]
         back = list(ids)
         back.remove(drawn)                    # 摸切 → 回到摸前的爆头手
         cnt = piao_draw_count(back, melds, visible)
+        if n_white <= 1:
+            return "hu", f"摸前已爆头，但白只有 {n_white} 张 → 不赌，直接胡"
+        # **飘张下限（保险，不对齐玄武）**：弃胡不是免费的 —— 爆头虽"摸任意即胡"，
+        # 但弃胡要**等下一巡**，中间三家各摸一次，任何一家先自摸就把这手胡吞掉。
+        # 飘进张只剩几张时，等到的那个 ×2 几乎不会发生，纯拿确定的胡去换它（用户 2026-10-04）。
+        if cnt <= cfg.piao_draw_floor:
+            return "hu", (f"摸前已爆头（白 {n_white}），但飘进张只剩 {cnt} ≤ "
+                          f"{cfg.piao_draw_floor}：等到的 ×2 基本不会发生，"
+                          f"不拿已经到手的胡去换 → 直接胡")
+        if n_white == 2:
+            if live >= cfg.baotou_w2_wall:
+                return ({"action": "pass", "discard": drawn},
+                        f"摸前已爆头 2 白 + 早旬活墙 {live} ≥ {cfg.baotou_w2_wall}"
+                        f"、飘进张 {cnt} > {cfg.piao_draw_floor} → 弃胡摸切等飘/杠")
+            return "hu", (f"摸前已爆头 2 白，但活墙 {live} < {cfg.baotou_w2_wall}"
+                          f"（非早旬）→ 直接胡")
+        if live < cfg.piao_early_wall:
+            return "hu", (f"摸前已爆头（白 {n_white}），但活墙 {live} < "
+                          f"{cfg.piao_early_wall}（非早旬）→ 直接胡")
         if cnt >= cfg.piao_draw_min:
             return ({"action": "pass", "discard": drawn},
                     f"摸前已爆头（白 {n_white}）+ 早旬活墙 {live} ≥ {cfg.piao_early_wall}"

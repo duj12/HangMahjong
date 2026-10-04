@@ -4,7 +4,11 @@
 
 - **财飘优先、任何白数一视同仁**：切白后当下仍 `win_any_draw` 且活墙 >=4 就切白；
   「白<=2 -> 胡」只是它**不成立**后的兜底。
-- **不硬追财飘**：爆头态白>=3 要「早旬(活墙>=30) + 飘进张>=14」才摸切等，否则胡。
+- **不硬追财飘**：爆头态按白数分档（**2026-10-04 重定**）——
+  白<=1 一律胡；**白=2** 只在**早旬（活墙>=44）**才摸切等；白>=3 要「早旬(活墙>=30)
+  + 飘进张>=10」（原为 >=14）。
+- **飘张下限（保险，刻意不对齐玄武）**：爆头态弃胡要**等下一巡**、中间三家可能先自摸
+  把这手胡吞掉；飘进张 <= 4 时不值得拿确定的胡去换那个几乎不会到的 ×2 → 一律胡。
 - **链保护**：本局已有未断动作链（飘/杠，`chain>0`）时，除续飘外一律胡 ——
   打出非飘非杠的牌会按平台规则断链清零，抹掉 2^链。
 - 非爆头 k1 按白数：白<=1 胡；白=2 需「活墙>=44 且 不含白爆头进张>=12」；白>=3 追。
@@ -14,8 +18,10 @@
 """
 from __future__ import annotations
 
+import os
 import random
 import unittest
+from unittest.mock import patch
 
 from hzbot.engine.scoring import compute_fan_tally
 from hzbot.engine.tiles import BAI, parse, tokenize
@@ -74,13 +80,51 @@ class HuChainCoreTest(unittest.TestCase):
         self.assertEqual(_disc(r), parse(["4w"])[0])
 
     def test_pb3_piao_draw_too_small_hu(self):
-        """活墙 38（>=30）但飘进张只有 13（<14）→ 胡。"""
+        """活墙 38（>=30）但飘进张只有 13。
+
+        **2026-10-04 起门槛 14→10**：13 已够 → 弃胡等。
+        保留旧门槛（`HZ_PIAO_DRAW_MIN=14`）的**消融臂**：同一手应回到「直接胡」。
+        """
         hand = "5w7b白白6w5t6t白4t5b5b"
         vis = {0: 3, 1: 3, 5: 1, 7: 2, 9: 3, 10: 3, 11: 1, 12: 1, 15: 1, 17: 1,
                18: 2, 19: 1, 20: 1, 21: 1, 23: 1, 24: 1, 26: 1, 28: 4, 29: 2,
                30: 2, 32: 2}
         ctx = _ctx(hand, melds=(_meld("peng", "1w1w1w"),), wall=58, drawn="5b",
                    visible=vis, pb=True)
+        self.assertEqual(_act(hu_decision(ctx)), "pass")      # 新门槛：13 >= 10
+        with patch.dict(os.environ, {"HZ_PIAO_DRAW_MIN": "14"}):
+            self.assertEqual(hu_decision(ctx), "hu")          # 旧门槛消融臂
+
+    def test_pb_w2_new_gate(self):
+        """**2026-10-04 新增**：爆头 + **2 白** —— 早旬(活墙>=44)才摸切等，非早旬直接胡。
+
+        原来 2 白一律胡；玄武在活墙>=44 时该档 15/15 全弃胡（见 docs/XUANWU_ALIGN.md）。
+        ⚠️ 同时**关掉飘张下限**（`HZ_HU_PIAO_FLOOR=-1`），否则这手飘进张=0 会被保险先拦下。
+        """
+        hand = "5w7b白白6w5t6t4t5b5b9t"
+        vis = {0: 3, 1: 3, 5: 1, 7: 2, 9: 3, 10: 3, 11: 1, 12: 1, 15: 1, 17: 1,
+               18: 2, 19: 1, 20: 1, 21: 1, 23: 1, 24: 1, 26: 1, 28: 4, 29: 2,
+               30: 2, 32: 2}
+        with patch.dict(os.environ, {"HZ_HU_PIAO_FLOOR": "-1"}):
+            early = _ctx(hand, melds=(_meld("peng", "1w1w1w"),), wall=70,
+                         drawn="9t", visible=vis, pb=True)    # 活墙 50 >= 44 → 等
+            self.assertEqual(_act(hu_decision(early)), "pass")
+            late = _ctx(hand, melds=(_meld("peng", "1w1w1w"),), wall=58,
+                        drawn="9t", visible=vis, pb=True)     # 活墙 38 < 44 → 胡
+            self.assertEqual(hu_decision(late), "hu")
+
+    def test_pb_piao_floor_saves_the_win(self):
+        """**飘张下限（保险）**：同一手飘进张只剩 0（≤4）→ 直接胡，不等。
+
+        这是**刻意不对齐玄武**的一条：弃胡要等下一巡、中间三家可能先自摸把这手胡吞掉，
+        为 0 张飘进张去冒这个险不值（用户 2026-10-04 口径）。
+        """
+        hand = "5w7b白白6w5t6t4t5b5b9t"
+        vis = {0: 3, 1: 3, 5: 1, 7: 2, 9: 3, 10: 3, 11: 1, 12: 1, 15: 1, 17: 1,
+               18: 2, 19: 1, 20: 1, 21: 1, 23: 1, 24: 1, 26: 1, 28: 4, 29: 2,
+               30: 2, 32: 2}
+        ctx = _ctx(hand, melds=(_meld("peng", "1w1w1w"),), wall=70, drawn="9t",
+                   visible=vis, pb=True)                      # 早旬，但飘进张 0
         self.assertEqual(hu_decision(ctx), "hu")
 
     def test_pb3_not_early_hu(self):
