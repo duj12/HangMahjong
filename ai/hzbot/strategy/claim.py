@@ -490,7 +490,7 @@ def _v6_candidate(ctx: ClaimCtx, act: dict, paid: list[int], meld: dict):
     """评估一个 v6 吃/碰候选，返回 (action, 弃张code, 排序key) 或 None。"""
     from hzbot.strategy.smart import (_breaks_pair, _breaks_trip,
                                       _connection_score, _eff_total,
-                                      _pick_discard_v6)
+                                      _pick_discard_v6, _pick_discard_v8)
 
     ids = _ids(ctx.conc)
     rem = list(ids)
@@ -500,8 +500,23 @@ def _v6_candidate(ctx: ClaimCtx, act: dict, paid: list[int], meld: dict):
         rem.remove(p)
     melds2 = list(ctx.melds) + [meld]
     visible = list(ctx.visible) if ctx.visible else [0] * 34
-    d = _pick_discard_v6(rem, melds2, visible, v6=ctx.v6,
-                         claim_tiebreak=True)
+    # ★ 2026-10-04（用户口径，B 方案）：**副露后的切牌与「摸牌后」用同一条规则**。
+    # 此前这里恒调 `_pick_discard_v6` ⇒ smart8 的副露后切牌走的是 **v6 老键**
+    # （听牌键第一位是 `(-爆头tier, 摸张)`，即 `tier1`/`n1` 排在进张 `eff1` **前面**），
+    # 于是出现「拆雀头保爆头、丢听口」—— 与 v8 摸牌后的口径不一致，是**第三套逻辑**
+    # （真服 `a_0188fa30ef04_r1_b0_t0` 第1局：副露后手 `1w3w2b2b7b8b9b白`，
+    #   v6 键选 `弃2b`（听口 9 / 爆头摸张 3），v8 与玄武都选 `弃1w`（听口 19 / 爆头摸张 2））。
+    # v8 的弃牌链本就**把爆头降进带内、听口才是唯一有权淘汰的维度**
+    # （见 `_pick_discard_v8` docstring 与 DISCARD_CHAIN.md §2.1）⇒ 正是要的「听口优先」。
+    # ⚠️ v6 分支**逐字不动**（`claim_tiebreak` 是 v6 专有参数）—— 保证 v6 线上行为不变。
+    eff = ctx.v6._discard_eff() if hasattr(ctx.v6, "_discard_eff") else "v6"
+    if eff == "v8":
+        hold = protected_tiles(ids2codes(rem), melds2, protect_all_quads=True)
+        d = _pick_discard_v8(rem, melds2, visible, hold=hold,
+                             shape=getattr(ctx.v6, "shape_key", True), v8=ctx.v6)
+    else:
+        d = _pick_discard_v6(rem, melds2, visible, v6=ctx.v6,
+                             claim_tiebreak=True)
     if d is None or d not in rem:
         return None
     after = list(rem)
