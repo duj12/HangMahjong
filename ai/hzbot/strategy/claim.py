@@ -683,6 +683,31 @@ def any_claim_reaches_tenpai(ctx) -> bool:
     return False
 
 
+def trip4_chase_route(ctx) -> bool:
+    """暗刻(手 3 张) + 别家打第 4 张、**且要走「碰、留杠」路线**吗？
+
+    路线 ⟺ **有白 且 尚未爆头/飘财态 且 `k1_allowed` 放行**（白数 × 墙深 × 庄闲分档）。
+    命中时**必须拦住入口的 `ming_gang_claim`** —— 否则它先抢明杠，碰那条路永远走不到
+    （用户 2026-10-05 口径：有白是留着第 4 张走 k1 爆头 + 加杠，不是现在就杠掉）。
+
+    其余情形（没白 / 已爆头或飘财 / k1 门不放行）一律 False → 交回原来的明杠判定。
+    `HZ_V6_TRIP4=0` 恒 False（A/B 对照臂）。
+    """
+    if os.environ.get("HZ_V6_TRIP4", "1") == "0":
+        return False
+    ids = _ids(ctx.conc)
+    if ids.count(ctx.tile) < 3:
+        return False
+    n_white = sum(1 for x in ids if x == BAI)
+    if n_white == 0:
+        return False                      # 没白 → 没有爆头路线，直接明杠
+    if already_baotou(ids, list(ctx.melds)):
+        return False                      # 已是爆头/飘财态 → 期权到手，明杠即杠爆
+    from hzbot.strategy.ev import k1_allowed
+
+    return k1_allowed(n_white, ctx.wall_remaining - ctx.tail, ctx.is_dealer)
+
+
 def value_claim_v6(ctx: ClaimCtx) -> dict | None:
     """smart6 的统一吃/碰入口：不再回落到 v3 的普通开口决策。"""
     if ctx.tile == BAI or ctx.catch_play or len(ctx.melds) >= 4:
@@ -709,10 +734,13 @@ def value_claim_v6(ctx: ClaimCtx) -> dict | None:
         can_draw = has_draw_chance(ctx)
         s0 = shanten(conc_ids, melds).best
         tenpai_no_meld = (s0 == 0 and not can_draw)
-        if ctx.wall_remaining > ctx.tail and _ming_gang_ok(conc_ids, melds, tile):
-            return {"action": "gang_ming", "tile": _code(tile)}   # 已听 & 杠后仍听
+        bao = already_baotou(conc_ids, melds)
+        chase = trip4_chase_route(ctx)          # 判据与入口拦 `ming_gang_claim` 同源
+        if (not chase and ctx.wall_remaining > ctx.tail
+                and _ming_gang_ok(conc_ids, melds, tile)):
+            return {"action": "gang_ming", "tile": _code(tile)}
         # 明杠不占摸牌机会，故不受 baotou_now 限制；碰则要（见下）
-        if already_baotou(conc_ids, melds) or tenpai_no_meld:
+        if bao or tenpai_no_meld:
             return None
         if full_claim() or s0 >= 1:
             meld2 = {"kind": "peng", "tiles": [_code(tile)] * 3}

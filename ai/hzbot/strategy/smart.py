@@ -796,7 +796,7 @@ class SmartV6Policy(SmartV3Policy):
                     #   （1 向听、七对承诺）碰 1w → 弃 5b 即听牌；此前被本门拒（v3 无此门、会碰）。
                     if not any_claim_reaches_tenpai(ctx):
                         return None
-        from hzbot.strategy.claim import ming_gang_claim, value_claim_v6
+        from hzbot.strategy.claim import ming_gang_claim, trip4_chase_route, value_claim_v6
 
         # §6 消融臂：死对子恢复 v3 的“绝张不碰”口径。
         if (not self.peng_gate_enabled and ctx.tile != BAI
@@ -811,9 +811,13 @@ class SmartV6Policy(SmartV3Policy):
                 and not self.peng_gate_enabled):
             return super().decide_claim(replace(ctx, v6=None))
 
-        mg = ming_gang_claim(ctx)
-        if mg:
-            return mg
+        # ★ 2026-10-05：有白 + k1 门放行 → 走「碰、留第 4 张」的爆头 + 加杠路线，
+        #   此时**先拦掉 `ming_gang_claim`** —— 否则明杠先抢，碰那条路永远走不到。
+        #   判据与 `value_claim_v6` 里那条 `chase` 同源（同一个 `trip4_chase_route`）。
+        if not trip4_chase_route(ctx):
+            mg = ming_gang_claim(ctx)
+            if mg:
+                return mg
         return value_claim_v6(ctx)
 
     def decide_gang(self, ctx):
