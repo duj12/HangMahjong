@@ -33,7 +33,6 @@
 ├── rule.html               平台规则全文快照
 ├── demo.html               演示说明快照
 ├── bugs/                   用户逐手指出的反例与策略计划（**本地复盘素材，未入库**）
-├── smart_bot.py            单文件独立 bot（**纯标准库零依赖**，可直接跑）
 └── token.txt               参赛令牌（不入库）
 ```
 
@@ -62,9 +61,6 @@ python -m hzbot.main selfplay --tokens tokens_test.json --roles 青龙 白虎 �
 # ③ 自由对战（自动匹配，用**全局 token**）
 python -m hzbot.main_free --token <全局token> --policy smart8   # 或 --tokens tokens_free.json
 POLICY=smart8 ./run_free_forever.sh logs/free_smart8_$(date '+%m%d_%H%M')
-
-# ➃ 零依赖替代：单文件 bot（不需要 conda/httpx）
-cd .. && python smart_bot.py <参赛令牌>
 ```
 
 **限额（门户 §2.3 权威配额，别用旧的经验推断）**：`state` 轮询 **16 次/秒**、
