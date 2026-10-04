@@ -197,5 +197,50 @@ class Smart3DecideHuTest(unittest.TestCase):
         self.assertEqual(p.decide_hu(ctx), "hu")
 
 
+class HuDecisionReasonTest(unittest.TestCase):
+    """`hu_decision_ex`（2026-10-04 加，供对拍文档写「smart8 为什么胡/弃胡」）：
+
+    **决策必须与 `hu_decision` 逐字节一致**（它就是取本函数的 `[0]`），
+    且每条分支都要给出非空的中文依据 —— 依据是给复盘看的，不许参与分支。
+    """
+
+    def _ctx(self, hand, **kw):
+        from hzbot.strategy.base import HuCtx
+
+        kw.setdefault("melds", ())
+        kw.setdefault("visible", _Z)
+        kw.setdefault("wall_remaining", 60)
+        kw.setdefault("tail", 20)
+        return HuCtx(conc14=tuple(hand), **kw)
+
+    def test_reason_matches_decision_on_many_states(self):
+        from hzbot.strategy.ev import hu_decision, hu_decision_ex
+
+        states = [
+            self._ctx(_WIN_2BAI, pending_baotou=True, drawn_white=True),
+            self._ctx(_WIN_2BAI),
+            self._ctx(_PLAIN),
+            self._ctx(_WIN7_WHITE_PATCH),
+            self._ctx(_WIN7_ONE_WHITE),
+            self._ctx(_WIN7_RICH),
+            self._ctx(_WIN_2BAI, catch_play=True),
+            self._ctx(_WIN_2BAI, wall_remaining=22),          # 活墙 2 < piao_wall(4)
+            self._ctx(_WIN_2BAI, chain=2),
+        ]
+        for ctx in states:
+            dec, reason = hu_decision_ex(ctx)
+            self.assertEqual(dec, hu_decision(ctx), f"决策不一致: {ctx.conc14}")
+            self.assertIsInstance(reason, str)
+            self.assertTrue(reason.strip(), f"依据为空: {ctx.conc14}")
+
+    def test_reason_names_the_gate_that_fired(self):
+        from hzbot.strategy.ev import hu_decision_ex
+
+        _d, r = hu_decision_ex(self._ctx(_WIN_2BAI, catch_play=True))
+        self.assertIn("抓打圈", r)
+        _d, r = hu_decision_ex(self._ctx(_WIN_2BAI, wall_remaining=22))
+        self.assertIn("活墙", r)                              # 活墙 2 < 4 → 直接胡
+
+
 if __name__ == "__main__":
     unittest.main()

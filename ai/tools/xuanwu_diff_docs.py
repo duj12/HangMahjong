@@ -120,6 +120,97 @@ def _table(rows: list[tuple], head: tuple) -> str:
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------- 判胡点补料
+
+def _melds_of(rec, i) -> int:
+    """座 i 的副露**副数**（补杠不算新一副，与 `HuCtx.opp_melds` 同口径）。"""
+    if i == rec["seat"]:
+        return len(rec["melds"])
+    return len(rec["others"][i]["melds"])
+
+
+def _meld_counts(rec) -> list:
+    return [_melds_of(rec, i) for i in range(4)]
+
+
+def _is_decline_hu(rec) -> bool:
+    """玄武**摸后可胡、但实际选择打牌**（= 弃胡）。"""
+    return (rec.get("kind") == "draw" and rec.get("win")
+            and not rec.get("actual_action") and rec["actual_discard"] is not None)
+
+
+def _is_real_hu(rec) -> bool:
+    """玄武**实际胡了**这一手。"""
+    return (rec.get("kind") == "draw" and rec.get("win")
+            and not rec.get("actual_action") and rec["actual_discard"] is None)
+
+
+def _hu_extra(rec, policy) -> str:
+    """判胡点补料（用户 2026-10-04 要求）：摸到哪张 / 摸前是否已爆头 /
+    smart8 做这个胡·弃胡**依据哪条闸门** / 玄武**在这桌当时的积分**。"""
+    from hzbot.strategy.ev import hu_decision_ex
+    ctx = rc.hu_ctx_of(rec)
+    dec, reason = hu_decision_ex(ctx, pick=getattr(policy, "_hu_pick", None),
+                                 k1_veto=getattr(policy, "_k1_veto", None))
+    # ⚠️ `hu_decision_ex` 返回的是 "hu" / {"action":"pass"}，而 `_fmt_act` 只认
+    # "胡"/"弃胡"（传裸 "hu" 会 `AttributeError: 'str' has no 'get'`）—— 这里按
+    # `v3_decide` 的同款映射转一道再比，只比**动作类别**（弃张差异不在这条线上）。
+    dec_kind = "胡" if dec == "hu" else "弃胡"
+    v3_act, _p = rc.v3_decide(rec, policy)
+    same = rc._fmt_act(v3_act, rec) == dec_kind
+    out = [f"  　摸到 {rec.get('drawn') or '—'}"
+           f" · 摸前已爆头 {'是' if ctx.pending_baotou else '否'}"
+           f" · 墙余 {ctx.wall_remaining}（**活墙 {ctx.wall_remaining - ctx.tail}**"
+           f" = 墙余 − 牌底 {ctx.tail}）· 链 {ctx.chain} · 手里白 {ctx.white_count}",
+           f"  　smart8 依据 : {reason}"
+           + ("" if same else "  ⚠（复算与上面动作不一致，以动作行为准）")]
+    sb = rec.get("scores_before")
+    if sb:
+        out.append(f"  　玄武积分 {sb[rec['seat']]:+d}（本局开打前的累计）· 四家 "
+                   + " ".join(f"座{i}{sb[i]:+d}" for i in range(4)))
+    return "\n".join(out)
+
+
+def _hu_score_buckets(recs) -> tuple:
+    """① 玄武**实际**判胡/弃胡时，他在本桌的积分分档 → 弃胡率（只看真实动作）。"""
+    b = collections.defaultdict(lambda: [0, 0])          # 积分档 → [胡, 弃胡]
+    for rec in recs:
+        if not (rec.get("kind") == "draw" and rec.get("win")) or rec.get("actual_action"):
+            continue
+        sb = rec.get("scores_before")
+        if not sb:
+            continue
+        s = sb[rec["seat"]]
+        key = "负分" if s < 0 else ("0 分" if s == 0 else "正分")
+        b[key][1 if _is_decline_hu(rec) else 0] += 1
+    rows = []
+    for key in ("负分", "0 分", "正分"):
+        if key not in b:
+            continue
+        hu, dis = b[key]
+        n = hu + dis
+        rows.append((key, n, hu, dis, f"{100 * dis / n:.0f}%"))
+    return rows, b
+
+
+def _hu_timing_pairs(recs) -> list:
+    """② 玄武**先弃胡**、之后**又一次选择胡**的那些对（同一桌内按事件序找下一手胡）。"""
+    per_game = collections.OrderedDict()
+    for rec in recs:
+        per_game.setdefault(rec["game"], []).append(rec)
+    pairs = []
+    for gid, rs in per_game.items():
+        for i, rec in enumerate(rs):
+            if not _is_decline_hu(rec):
+                continue
+            for j in range(i + 1, len(rs)):
+                if _is_real_hu(rs[j]):
+                    pairs.append((rec, rs[j], rs[i + 1:j]))
+                    break
+    return pairs
+
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="xuanwu_diff_docs",
                                  description="把选手 vs 基准的分歧拆成三份 markdown 子文档")
@@ -165,14 +256,19 @@ def main(argv=None) -> int:
         for b in d.get("blocks", []):
             byround.setdefault(b.get("round_no"), []).append(b)
         rmeta = {r["round_no"]: r for r in d.get("rounds", [])}
+        # 积分：平台 `rounds[].scores` 是**逐局增量**（四家求和恒 0），不是累计分 ——
+        # 要「玄武在这桌打这一局时的积分」得自己求前缀和（用户 2026-10-04 要求）。
+        cum = [0, 0, 0, 0]
         for rn, blocks in sorted(byround.items()):
-            if len(blocks[0].get("start_hands") or []) < 4:
-                continue
-            for rec in rc.replay_round(blocks, {**rmeta.get(rn, {}), "round_no": rn},
-                                       seat, d.get("room_id", room), d.get("game_id", batch)):
-                rec["name"] = args.name
-                rec["dealer"] = rmeta.get(rn, {}).get("dealer", -1)
-                recs.append(rec)
+            meta = {**rmeta.get(rn, {}), "round_no": rn, "scores_before": list(cum)}
+            if len(blocks[0].get("start_hands") or []) >= 4:
+                for rec in rc.replay_round(blocks, meta, seat,
+                                           d.get("room_id", room), d.get("game_id", batch)):
+                    rec["name"] = args.name
+                    rec["dealer"] = meta.get("dealer", -1)
+                    recs.append(rec)
+            sc = rmeta.get(rn, {}).get("scores") or [0, 0, 0, 0]
+            cum = [a + b for a, b in zip(cum, sc)]
         hit += 1
     print(f"命中 {hit} 局 / {len(recs)} 个决策点")
 
@@ -312,7 +408,9 @@ def main(argv=None) -> int:
         if total > len(picked):
             lines.append(f"> ⚠️ 仅展示前 {len(picked)}/{total} 例，其余同类略。\n")
         for rec, v3_act, v3_pick, act_act, pub in picked:
-            lines.append(_render(rec, v3_act, v3_pick, pub))
+            extra = _hu_extra(rec, policy) if rc._base_kind(v3_act, rec) == "hu" else ""
+            lines.append(_render(rec, v3_act, v3_pick, pub, extra))
+    lines += _hu_timing_lines(recs, args.name, args.examples)
     (out / "2_hu_gang.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # ---- 文档 3：摸牌后切牌（<=max_shanten 向听）----
@@ -344,6 +442,57 @@ def main(argv=None) -> int:
 
     print(f"已写出 {out}/1_claim.md · 2_hu_gang.md · 3_discard.md")
     return 0
+
+
+def _hu_timing_lines(recs, name, examples) -> list:
+    """2_hu_gang 的两节附录（用户 2026-10-04 提的两个问题）：
+
+    ① 判胡/弃胡时**他在这桌的积分** —— 是不是负分就更倾向弃胡等大的？
+    ② 他**先弃胡**之后再一次选胡的时机 —— 跟**别人副露**有没有关系？
+    """
+    out = ["\n## 附①：判胡/弃胡时，玄武在这桌的积分（负分是否更爱弃胡做大的？）\n"]
+    rows, _b = _hu_score_buckets(recs)
+    if rows:
+        out.append(_table(rows, ("本桌当时积分", "可胡次数", "直接胡", "弃胡", "弃胡率")))
+        out.append("\n> 口径：只取**玄武真实动作**（`win` 且他没杠），不看是否与我们分歧；"
+                   "积分 = 平台 `rounds[].scores` 的**逐局前缀和**（= 本局开打前的累计）。\n")
+    else:
+        out.append("（这批牌谱没有积分字段，跳过）\n")
+
+    out.append(f"\n## 附②：{name} 先弃胡 → 之后**再一次选择胡**的时机（跟别人副露有关吗？）\n")
+    pairs = _hu_timing_pairs(recs)
+    if not pairs:
+        out.append("（没有「先弃胡、后胡」的对子）\n")
+        return out
+
+    rows2, had, added_n = [], 0, 0
+    for dec, win, between in pairs:
+        m0, m1 = _meld_counts(dec), _meld_counts(win)
+        opp0 = [x for i, x in enumerate(m0) if i != dec["seat"]]
+        opp1 = [x for i, x in enumerate(m1) if i != win["seat"]]
+        added = sum(max(0, b - a) for a, b in zip(opp0, opp1))
+        had += max(opp0, default=0) > 0
+        added_n += added > 0
+        s0 = (dec.get("scores_before") or [0] * 4)[dec["seat"]]
+        rows2.append((f"{dec['game'][-6:]}·{dec['round']}→{win['round']}局",
+                      dec.get("drawn") or "—", win.get("drawn") or "—",
+                      f"{dec['wall']}→{win['wall']}", len(between),
+                      f"[{'/'.join(map(str, opp0))}]→[{'/'.join(map(str, opp1))}]",
+                      f"+{added}", f"{s0:+d}"))
+    out.append(f"共 **{len(pairs)}** 对「弃胡 → 再胡」。\n")
+    out.append(_table(rows2[:examples],
+                      ("桌·局", "弃胡摸到", "再胡摸到", "墙余(→)", "中间自家决策",
+                       "别人副露(其余三家)", "期间新增", "弃胡时积分")))
+    if len(pairs) > examples:
+        out.append(f"\n> ⚠️ 仅展示前 {examples}/{len(pairs)} 对，其余同类略。\n")
+    out.append(f"- 弃胡那一刻**别人已有副露**的：**{had}/{len(pairs)}**"
+               f"（{100 * had / len(pairs):.0f}%）")
+    out.append(f"- 弃胡 → 再胡**之间别人又添了副露**的：**{added_n}/{len(pairs)}**"
+               f"（{100 * added_n / len(pairs):.0f}%）")
+    out.append("\n> 「中间自家决策」= 两点之间他自己还做了多少次决策（少 = 很快又摸回来了）。"
+               "「别人副露」按座序列出三家副露**副数**（补杠不计新增）。"
+               "「墙余」是事件流口径的墙余量，**真实活墙 = 墙余 − 20（牌底死牌）**。\n")
+    return out
 
 
 def _claim_sub(x):

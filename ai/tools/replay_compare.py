@@ -377,6 +377,11 @@ def _record(pending, room, game_id, round_meta, seat, actual_discard, claim):
             "others": pending["snap"]["others"],
             "actual_action": claim,
             "actual_discard": actual_discard,
+            # 积分（由调用方把 playground 的前缀和塞进 round_meta；缺省 None = 未知）。
+            # `scores_before` = **本局开打前**四家累计分；`scores` = 本局那一局的得失分
+            # （平台 `rounds[].scores` 是**逐局增量**、四家求和恒 0，不是累计）。
+            "scores_before": round_meta.get("scores_before"),
+            "round_scores": round_meta.get("scores"),
             # 自检：暗牌 + 3×副露 必须等于 14−3M（摸牌后）或 13−3M（副露窗口、未付张）。
             # 重建漂移（庄家首打 / 补杠 / 抓打圈）都会在这里露馅。
             "bad": _count_ok(pending)}
@@ -404,13 +409,8 @@ def _count_ok(pending):
 
 # ---------------------------------------------------------------- v3 决策
 
-def v3_decide(rec, policy):
-    """让 smartv3 在同一状态下决策，返回 (动作, 弃张)。
-
-    - 摸牌后 → `decide`，动作恒为「弃」（`tile == drawn` 时另标摸切）。
-    - 副露后 → `decide_claim`；它若写了 `_forced_discard`（飘财切白、进爆头听等）就用它，
-      否则在**吃完之后**的手上再跑一次 `decide` 取弃张（普通碰/吃走这条）。
-    """
+def visible_of(rec) -> list:
+    """34 维「已亮出」计数 = 其余三家的**副露 + 河**（不含本座、不含暗牌）。"""
     pub = [0] * 34
     for o in rec["others"]:
         for md in o["melds"]:
@@ -418,6 +418,43 @@ def v3_decide(rec, policy):
                 pub[IDX[t]] += 1
         for t in o["pond"]:
             pub[IDX[t]] += 1
+    return pub
+
+
+def hu_ctx_of(rec, pub=None):
+    """判胡点的 `HuCtx` —— `v3_decide` 与对拍文档共用**同一份**，避免两处口径漂移。
+
+    `pending_baotou` = 摸牌前那 13-3M 张是否「摸任意即胡」（= 本胡是不是爆头），
+    与 `ev.hu_decision_ex` 的 pb 分支同源；`drawn` 带上刚摸那张供「摸切等飘」用。
+    """
+    pub = visible_of(rec) if pub is None else pub
+    hand = rec["hand"]
+    melds = rec["melds"]
+    drawn = parse([rec["drawn"]])[0] if rec.get("drawn") else None
+    before = list(parse(list(hand)))
+    if drawn is not None and drawn in before:
+        before.remove(drawn)
+    return HuCtx(conc14=tuple(parse(list(hand))), melds=tuple(melds),
+                 pending_baotou=bool(before) and win_any_draw(before, melds),
+                 visible=tuple(pub), wall_remaining=rec["wall"], tail=20,
+                 catch_play=rec.get("catch", False),
+                 drawn_white=rec.get("drawn_white", False),
+                 is_dealer=(rec.get("dealer", -1) == rec["seat"]),
+                 opp_melds=tuple(rec.get("opp_melds") or ()),
+                 # 2026-10-03：判胡点要「刚摸那张」才能做 pb 摸切/飘进张；
+                 # chain 由本文件从事件流重建（飘/杠 +1、其它弃牌清零）→
+                 # 判胡链的「链保护」在复算里同样生效。
+                 drawn=drawn, chain=rec.get("chain", 0))
+
+
+def v3_decide(rec, policy):
+    """让 smartv3 在同一状态下决策，返回 (动作, 弃张)。
+
+    - 摸牌后 → `decide`，动作恒为「弃」（`tile == drawn` 时另标摸切）。
+    - 副露后 → `decide_claim`；它若写了 `_forced_discard`（飘财切白、进爆头听等）就用它，
+      否则在**吃完之后**的手上再跑一次 `decide` 取弃张（普通碰/吃走这条）。
+    """
+    pub = visible_of(rec)
     dealer_seat = rec.get("dealer", -1)
     is_dealer = dealer_seat == rec["seat"]
 
@@ -429,20 +466,7 @@ def v3_decide(rec, policy):
         if g:
             return ({"action": "gang", "kind": g[0], "tile": g[1]}, None)   # 杠爆先杠
         if rec.get("win"):
-            drawn = parse([rec["drawn"]])[0] if rec.get("drawn") else None
-            before = list(parse(list(hand)))
-            if drawn is not None and drawn in before:
-                before.remove(drawn)
-            ctx = HuCtx(conc14=tuple(parse(list(hand))), melds=tuple(melds),
-                        pending_baotou=bool(before) and win_any_draw(before, melds),
-                        visible=tuple(pub), wall_remaining=rec["wall"], tail=20,
-                        catch_play=rec.get("catch", False),
-                        drawn_white=rec.get("drawn_white", False),
-                        is_dealer=is_dealer, opp_melds=tuple(rec.get("opp_melds") or ()),
-                        # 2026-10-03：判胡点要「刚摸那张」才能做 pb 摸切/飘进张；
-                        # chain 由本文件从事件流重建（飘/杠 +1、其它弃牌清零）→
-                        # 判胡链的「链保护」在复算里同样生效。
-                        drawn=drawn, chain=rec.get("chain", 0))
+            ctx = hu_ctx_of(rec, pub)
             r = policy.decide_hu(ctx)
             if r == "hu":
                 return ("胡", None)

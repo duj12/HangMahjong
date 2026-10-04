@@ -507,15 +507,29 @@ def hu_decision(ctx, cfg: HuCfg | None = None, pick=None, k1_veto=None):
     = `_most_expendable`（字牌/孤张/边张先切，保两面活搭）。
     ``k1_veto``：可选的 k1 否决回调 ``k1_veto(ctx) -> bool``（True = 不做 k1）；
     供 v5 保留「对手 3 副露以上不投机」这类**追加**风控（白数/墙深分档是新口径，不再由它管）。
+
+    只要**决策**时用这个；要看「为什么这么判」用 `hu_decision_ex`（同一份代码）。
+    """
+    return hu_decision_ex(ctx, cfg, pick, k1_veto)[0]
+
+
+def hu_decision_ex(ctx, cfg: HuCfg | None = None, pick=None, k1_veto=None):
+    """`hu_decision` 的**带依据版**：返回 ``(decision, reason)``。
+
+    `reason` 是给复盘/对拍文档看的中文短句（哪条闸门放行/拦下、当时量是多少），
+    **不参与任何分支** —— 决策本身与 `hu_decision` 逐字节一致（同一份代码，
+    `hu_decision` 就是取本函数的 `[0]`）。用户 2026-10-04 要求「每条判胡分歧要写出
+    smart8 做出胡/弃胡的原因（活牌数量是否达到设定值、爆头/财飘进张够不够）」。
     """
     cfg = cfg or hu_cfg()
     melds = list(getattr(ctx, "melds", ()) or ())
     ids = list(ctx.conc14)
     visible = getattr(ctx, "visible", ())
     live = getattr(ctx, "wall_remaining", 0) - getattr(ctx, "tail", 0)
+    n_white = sum(1 for x in ids if x == BAI)
 
     if getattr(ctx, "catch_play", False):
-        return "hu"
+        return "hu", "抓打圈：别家打白把本座圈住 → 护住这一胡"
 
     # **活墙下限（所有弃胡路的公共闸门）** —— 用户 2026-10-03 生产实证：
     # b3 桌第 8 局，手 `3b2t3t4t白` + 3 副露，弃 `3b` 即进爆头（k0），但那一刻**真实活墙只剩 2 张**
@@ -523,7 +537,7 @@ def hu_decision(ctx, cfg: HuCfg | None = None, pick=None, k1_veto=None):
     # 口径（沿用旧 `chase_baotou` 的 `min_wall_after_tail`）：弃张后要轮到自己再摸，中间三家各摸
     # 一张 → **活墙 ≥ 4** 才有意义；不足 4 张一律直接胡（飘 / k0 / k1 都不例外）。
     if live < cfg.piao_wall:
-        return "hu"
+        return "hu", f"活墙 {live} < {cfg.piao_wall}：弃胡后轮不到自己再摸"
 
     # 2) 财飘 / 续飘 —— 最高优先，任何白数一视同仁
     r = chase(ids, melds, pending_baotou=getattr(ctx, "pending_baotou", False),
@@ -531,42 +545,55 @@ def hu_decision(ctx, cfg: HuCfg | None = None, pick=None, k1_veto=None):
               tail=getattr(ctx, "tail", 0),
               cfg=EvConfig(min_wall_after_tail=cfg.piao_wall))
     if r:
-        return r
+        return r, f"财飘/续飘：手里白 {n_white} 张，切白后仍「摸任意即胡」"
 
     # 3) 链保护：有链（飘/杠）且不能续飘 → 断链 = 白扔 ×2^链
-    if int(getattr(ctx, "chain", 0) or 0) > 0:
-        return "hu"
-
-    n_white = sum(1 for x in ids if x == BAI)
+    chain = int(getattr(ctx, "chain", 0) or 0)
+    if chain > 0:
+        return "hu", f"断链保护：已有 chain={chain}，弃胡打出非飘非杠会清零 ×2^{chain}"
 
     # 4) 摸前已爆头
     if getattr(ctx, "pending_baotou", False):
-        if n_white <= 2 or live < cfg.piao_early_wall:
-            return "hu"
+        if n_white <= 2:
+            return "hu", f"摸前已爆头，但白只有 {n_white} 张（≤2）→ 不赌，直接胡"
+        if live < cfg.piao_early_wall:
+            return "hu", (f"摸前已爆头（白 {n_white}），但活墙 {live} < "
+                          f"{cfg.piao_early_wall}（非早旬）→ 直接胡")
         drawn = getattr(ctx, "drawn", None)
         if drawn is None or drawn not in ids:
             drawn = ids[-1]
         back = list(ids)
         back.remove(drawn)                    # 摸切 → 回到摸前的爆头手
-        if piao_draw_count(back, melds, visible) >= cfg.piao_draw_min:
-            return {"action": "pass", "discard": drawn}
-        return "hu"
+        cnt = piao_draw_count(back, melds, visible)
+        if cnt >= cfg.piao_draw_min:
+            return ({"action": "pass", "discard": drawn},
+                    f"摸前已爆头（白 {n_white}）+ 早旬活墙 {live} ≥ {cfg.piao_early_wall}"
+                    f"，飘进张 {cnt} ≥ {cfg.piao_draw_min} → 弃胡摸切等杠/飘")
+        return "hu", (f"摸前已爆头（白 {n_white}）但飘进张 {cnt} < "
+                      f"{cfg.piao_draw_min} → 不够追，直接胡")
 
     # 5) 普通可胡
     k, draws, cands = _chase_metric(ids, melds, visible)
     if not cands:
-        return "hu"
+        return "hu", "无追番候选：弃任何一张都进不了爆头听"
     if k == 0:
-        return {"action": "pass", "discard": _pick(pick, ctx, cands)}
+        return ({"action": "pass", "discard": _pick(pick, ctx, cands)},
+                f"k0：切一张**立刻**进爆头听（弃后爆头摸张 {draws}）→ 弃胡追爆头")
     if k == 1:
         if k1_veto is not None and k1_veto(ctx):
-            return "hu"
+            return "hu", "k1 被 k1_veto 否决（如对手副露过多）→ 不投机"
         if n_white >= cfg.k1_min_white:
-            return {"action": "pass", "discard": _pick(pick, ctx, cands)}
+            return ({"action": "pass", "discard": _pick(pick, ctx, cands)},
+                    f"k1 且手里白 {n_white} ≥ {cfg.k1_min_white} → 弃胡追")
         if (n_white == 2 and cfg.k1_w2_enabled
                 and live >= cfg.early_wall and draws >= cfg.k1_draw_min):
-            return {"action": "pass", "discard": _pick(pick, ctx, cands)}
-    return "hu"
+            return ({"action": "pass", "discard": _pick(pick, ctx, cands)},
+                    f"k1 白=2 双门过（活墙 {live} ≥ {cfg.early_wall} 且 爆头摸张 "
+                    f"{draws} ≥ {cfg.k1_draw_min}）→ 弃胡追")
+        return "hu", (f"k1 门槛未过（白 {n_white}<{cfg.k1_min_white}，活墙 "
+                      f"{live}/{cfg.early_wall}，爆头摸张 {draws}/{cfg.k1_draw_min}）→ 直接胡")
+    return "hu", f"追番价值不足（k={k}、爆头摸张 {draws}）→ 直接胡"
+
 
 
 def _pick(pick, ctx, cands):
