@@ -94,6 +94,10 @@ class GangCtx:
     tail: int
     catch_play: bool
     candidates: tuple               # ((kind, code), ...) kind ∈ gang_an/gang_bu
+    # 本局本座是否为庄（与 HuCtx.is_dealer 同语义）。v6/v8 的杠门要按
+    # `k1_allowed`（白数 × 墙深 × 庄闲）分档，故需要它。默认 False = 不豁免，
+    # 旧调用方（未填该字段）行为逐字节不变。
+    is_dealer: bool = False
     # v6 策略实例（`SmartV6Policy.decide_gang` 注入）。默认 None → v6 分支全关。
     v6: object = None
 
