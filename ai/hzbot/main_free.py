@@ -5,9 +5,9 @@
 **M=10 场并发 × 每场 Rounds=8 局**，打完 settle→finished（~60s 宽限）自动关停。想再打重跑本脚本。
 
 用法（conda env hzbot，在 ai/ 下）：
-    python -m hzbot.main_free --token <全局token> --policy smart3
-    python -m hzbot.main_free --tokens tokens_free.json --policy smart3   # tokens 里可多个全局 token
-    HZ_SERVER=https://10.240.169.190:18080 python -m hzbot.main_free --token ... --policy smart3
+    python -m hzbot.main_free --token <全局token> --policy smart8
+    python -m hzbot.main_free --tokens tokens_free.json --policy smart8   # tokens 里可多个全局 token
+    HZ_SERVER=https://10.240.169.190:18080 python -m hzbot.main_free --token ... --policy smart8
 
 入席后可用同一全局 token 跑任意次会话（每次新调 /api/match 即新房）；令牌放 tokens_free.json
 （已 gitignore）。
@@ -164,7 +164,7 @@ def main(argv=None):
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--token", help="单个全局 token")
     ap.add_argument("--tokens", default="tokens_free.json", help="全局 token 文件（role→token）")
-    ap.add_argument("--policy", default="smart3")
+    ap.add_argument("--policy", default="smart8")
     ap.add_argument("--policies", nargs="*", default=[], help="role=policy 覆盖")
     ap.add_argument("--role", default="bot")
     args = ap.parse_args(argv)

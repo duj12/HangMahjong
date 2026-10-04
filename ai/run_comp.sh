@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # 正式锦标赛参赛守护进程：
 #   - 用参赛令牌文件（默认本目录 comp_token.txt；COMP_TOKEN 环境变量可覆盖）
-#     跑（主推 smart3，正式参数整场验证）完整多阶段锦标赛
-#   - **策略用 COMP_POLICY 环境变量切**（默认 smart3）。换 smart5 参赛只要：
-#         COMP_POLICY=smart5 nohup ./run_comp.sh >/dev/null 2>&1 &
+#     跑（主推 **smart8**，正式参数整场验证）完整多阶段锦标赛
+#   - **策略用 COMP_POLICY 环境变量切**（默认 smart8）。换 smart6 参赛只要：
+#         COMP_POLICY=smart6 nohup ./run_comp.sh >/dev/null 2>&1 &
+#     （2026-10-04 用户口径：smart3「已经不太行了」→ 默认由 smart3 改为 smart8）
 #     启动时会先校验策略名在注册表里 —— 名字写错立刻退出，不会陷入崩溃重启循环。
 #   - 崩溃(exit!=0)自动重启；正常终态(exit=0: finished/closed/void/淘汰)退出
 #   - 创建 ../STOP 文件可手动停止
@@ -11,7 +12,7 @@
 cd "$(dirname "$0")" || exit 1
 mkdir -p logs
 TOKEN_PATH="${COMP_TOKEN:-comp_token.txt}"
-POLICY="${COMP_POLICY:-smart3}"
+POLICY="${COMP_POLICY:-smart8}"
 LOG="logs/comp_run.log"
 PY=/opt/miniconda3/envs/hzbot/bin/python
 

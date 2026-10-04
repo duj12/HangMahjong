@@ -53,7 +53,7 @@ nohup /usr/bin/caffeinate -dims bash -c "
     echo \"\$(date '+%F %T') 到点，但 run_comp.sh 已在跑 → 跳过（不重复起）\" >> '$LOG'
     exit 0
   fi
-  echo \"\$(date '+%F %T') 到点 → 启动参赛：./run_comp.sh（COMP_POLICY=\${COMP_POLICY:-smart3}）\" >> '$LOG'
+  echo \"\$(date '+%F %T') 到点 → 启动参赛：./run_comp.sh（COMP_POLICY=\${COMP_POLICY:-smart8}）\" >> '$LOG'
   exec ./run_comp.sh >> '$LOG' 2>&1
 " >/dev/null 2>&1 &
 

@@ -2,6 +2,7 @@
 # 自由对战·连续轮（无人值守）——带看门狗。
 #
 #   ./run_free_forever.sh [日志目录]     日志目录默认 logs/free_forever_<日期>_<时分>
+#   POLICY=<策略> 切换（默认 smart8，2026-10-04 起）
 #
 # 停止（**只停循环，不动正在跑的那一局**）——三种都行，效果一样：
 #   1) ./stop_free.sh [日志目录]                 ← 推荐，最不容易出错
@@ -31,7 +32,7 @@ D="${1:-logs/free_forever_$(date '+%m%d_%H%M')}"
 AI_DIR=/Users/mac/Code/HangMahjong/ai
 PY=/opt/miniconda3/envs/hzbot/bin/python
 TOKEN_FILE="${TOKEN_FILE:-tokens_free.json}"
-POLICY="${POLICY:-smart3}"
+POLICY="${POLICY:-smart8}"
 SERVER="${HZ_SERVER:-https://10.240.169.190:18080}"
 
 mkdir -p "$D"
