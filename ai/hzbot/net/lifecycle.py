@@ -33,7 +33,18 @@ class TournamentBot:
 
     async def run(self):
         await self._check_guide_version()
-        await self._bootstrap()
+        # ⚠️ 令牌**尚未绑定赛事**时不要抛异常退出：`run_comp.sh` 把非 0 退出当崩溃、每 8s 重启
+        # 一次（日志刷满 traceback），而真正的绑定往往发生在**开赛前**——官方流程是"易网提交 →
+        # 主办方导入名单 → 赛前领令牌"，所以提前用 cron 起 bot 时 `tournament_id` 很可能还是空的。
+        # 这里改成**原地等待 + 明确日志**：一旦绑上就自动继续进场，不会空转退出、也不会刷栈。
+        while True:
+            try:
+                await self._bootstrap()
+                break
+            except ApiExit as e:
+                log.warning("[%s] %s —— 30s 后重试（等赛事把令牌绑上；期间不进任何对局）",
+                            self.cfg.role, e)
+                await asyncio.sleep(30)
         while True:
             t = await self._tournament()
             status = t["status"]
