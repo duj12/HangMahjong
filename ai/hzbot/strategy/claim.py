@@ -891,7 +891,21 @@ def value_gang(ctx: GangCtx) -> dict | None:
 
     v6 = getattr(ctx, "v6", None)
 
-    if kind == "gang_an":
+    # ★ 2026-10-05（用户口径）：**暗杠与补杠同一策略** —— 暗杠**跳过自己的分支**，
+    #   直接走下面的补杠判据（**杠了别拆听**：不杠时弃一张能听牌，且抽掉第 4 张后仍听 → 杠），
+    #   只把返回的 kind 映射回 `gang_an`。
+    #   **为什么原来的"暗杠自有一套"要撤**：那套里最硬的两条在实践中过度压制了杠 ——
+    #     · 「不杠的最优 13 手已『任意摸即胡』→ 捏（弃张进爆头听，不杠）」——
+    #       但**爆头态直接杠就是杠爆**（杠后补摸必胡），捏反而慢一巡；
+    #     · 「承诺七对 → 捏」和「≥2 向听 → 远捏」也把杠挡得比实际该有的多。
+    #   **实测（玄武-2346，真服杠决策点）**：
+    #     · 暗杠子集 78 点：**65.4% → 80.8%（+15.4pp）**
+    #     · 全部 315 点：**83.5% → 87.0%（+3.5pp）**
+    #   `HZ_V6_AN_AS_BU=0` 可回退到暗杠自有一套（A/B 对照臂）。
+    _an_as_bu = (kind == "gang_an"
+                 and os.environ.get("HZ_V6_AN_AS_BU", "1") != "0")
+
+    if kind == "gang_an" and not _an_as_bu:
         # §4 v6：早旬**捏暗刻**，等摸白杠爆
         # （`bugs/gang.txt`：「手里已经有暗刻的情况，如果牌墙还比较深，可以考虑先留着不暗杠，
         #  等摸到白板进行杠爆」）。
@@ -955,7 +969,7 @@ def value_gang(ctx: GangCtx) -> dict | None:
     # 抽掉第 4 张后仍听 → 才补杠；否则继续捏，防“补杠=拆听”。
     if shanten(_remove(conc_ids, tile, 1), melds).best != 0:
         return None
-    return {"kind": "gang_bu", "tile": code}
+    return {"kind": "gang_an" if _an_as_bu else "gang_bu", "tile": code}
 
 
 def _code_has_white(conc_ids) -> bool:
