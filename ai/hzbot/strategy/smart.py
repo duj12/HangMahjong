@@ -1006,52 +1006,22 @@ class SmartV6Policy(SmartV3Policy):
         | 情形 | 动作 | 依据 |
         | --- | --- | --- |
         | ① **爆头/财飘态**（tier 0） | **直接杠** | 杠后补摸必胡 = **杠爆**（杠上花 + 爆头）；真服有白时他杠 **60%** |
-        | ② **未听牌** | **不杠** | 留杠追杠爆；真服「有白·无路径」他只杠 16% |
-        | ③ **k1 态放行** | **不杠** | 留着追杠爆，与 k1 追爆头同一把尺（白数 × 墙深 × 庄闲） |
-        | ④ k1 不过 | **直接杠** | 没在追爆头，留着也没打算用 |
+        | 其余 | 照旧口径（`_gang_has_baotou_path`：`tier ≤ 1` → 不杠） | 真服有白·有路径他只杠 5% |
 
-        与 `_gang_has_baotou_path`（旧口径 `tier ≤ 1` 一律不杠）的关键差别：
-        **tier0 与 tier1 必须分开** —— 有白时 tier0 他杠 60%、tier1 只杠 5%，差 12 倍；
-        旧口径把爆头态也压住了。**实测 315 个杠决策点：80.3% → 83.5%（+3.2pp）**。
+        与旧口径的关键差别：**tier0 与 tier1 必须分开** —— 有白时 tier0 他杠 60%、
+        tier1 只杠 5%，差 12 倍；旧口径把爆头态也压住了。
+        **实测 315 个杠决策点：80.3% → 83.5%（+3.2pp）**。
 
-        ⚠️ **②③ 默认关闭（`HZ_V6_GANG_K1=1` 可开）** —— 试过全线，反而**掉到 73.0%**：
-        - **② 未听牌 → 不杠**：`value_gang` 里**本来就有未听牌的细分**
-          （`s_keep ≥ 2 → 远捏` / `s_keep == 1 且刻"死重" → 杠`），一刀切把它盖掉了。
-        - **③ k1 态 → 不杠**：`k1_allowed` 的分档是给**判胡点**（弃掉到手的胡）定的，
-          代价是"确定的胡"；**杠点的代价完全不同**（暴露 + 消耗牌墙），直接搬过来不成立。
+        ★ 2026-10-05 用户口径：**「远态（未听牌）直接杠」那条已删除**。
+        （曾试过 ②未听牌→不杠 / ③k1态→不杠 / ④k1不过→直接杠，`HZ_V6_GANG_K1=1` 可开；
+        实测**掉到 73.0%**：② 盖掉了 `value_gang` 里本来有的未听牌细分，
+        ③ 把**判胡点**的分档（代价是"确定的胡"）硬搬到**杠点**，代价完全不同。）
+        现在只留 ①，其余一律交回 `value_gang` 的原有判据 —— 它自己已经分好了
+        `s_keep ≥ 2 → 远捏` / `s_keep == 1 且刻"死重" → 杠` 这些情形。
         """
-        from hzbot.strategy.ev import k1_allowed
-
-        mode = os.environ.get("HZ_V6_GANG_K1", "2")
-        if mode == "0":                                       # 旧口径
-            return self._gang_has_baotou_path(ctx)
         if self._gang_is_baotou_now(ctx):
             return False                                      # ① 爆头/财飘态 → 杠
-        if mode != "1":                                       # 默认：只做①
-            return self._gang_has_baotou_path(ctx)
-        ids = parse(list(ctx.conc))
-        n_white = sum(1 for x in ids if x == BAI)
-        if not self._gang_is_tenpai(ctx):
-            return True                                       # ② 未听牌 → 不杠
-        if k1_allowed(n_white, live, getattr(ctx, "is_dealer", False)):
-            return True                                       # ③ k1 态放行 → 留杠追杠爆
-        return False                                          # ④ k1 不过 → 杠
-
-    def _gang_is_tenpai(self, ctx) -> bool:
-        """不杠的话，弃一张（非财神）能否到听牌（13-3M）。"""
-        try:
-            ids = parse(list(ctx.conc))
-            ml = list(ctx.melds)
-            need = 13 - 3 * len(ml)
-            from hzbot.engine.eval_hand import shanten as _sh
-            for d in sorted(set(x for x in ids if x != BAI)):
-                a = list(ids)
-                a.remove(d)
-                if len(a) == need and _sh(a, ml).best == 0:
-                    return True
-            return False
-        except Exception:                                     # noqa: BLE001
-            return False
+        return self._gang_has_baotou_path(ctx)                # 其余：旧口径
 
     def _gang_is_baotou_now(self, ctx) -> bool:
         """14-3M 上存在一种去法使 13-3M **直接**「摸任意即胡」（tier 0）= 爆头/财飘态。

@@ -277,8 +277,21 @@ class ProtectTest(unittest.TestCase):
     def test_protect_bu_fourth_near_tenpai(self):
         self.assertIn(_5B, protected_tiles(_BU_TENPAI, [_PENG_5B]))
 
-    def test_no_protect_when_far(self):
-        self.assertEqual(protected_tiles(_BU_FAR, [_PENG_5B]), set())
+    def test_protect_bu_fourth_kept_until_tenpai(self):
+        """★ 2026-10-05（用户口径）：补杠种子**一路保到听牌** —— 远态也保。
+
+        原断言是 `assertEqual(protected_tiles(_BU_FAR, [_PENG_5B]), set())`
+        （口径「深态不保护，死张照打、不长期占槽」）。那条把**种子**和普通死张混为一谈：
+        种子是「已成碰 + 手里第 4 张」的**确定杠**（+番 + 补摸），价值与向听深浅无关；
+        深态本来就有的是烂牌可打，不差这一张槽。用户原话：「远态也要保护的，先碰了
+        留着杠张，反正有很多烂牌可以打出去的」「应该是保护到需要补杠的决策点」——
+        即保到**听牌**，之后由 `value_gang` 的补杠判据决定什么时机补。
+        真服 `a_2117008b5e35` b9 第 1 局即此：碰「中」后 3 向听，旧写法下每巡都被切。
+        """
+        prot = protected_tiles(_BU_FAR, [_PENG_5B])
+        self.assertIn(_5B, prot)                       # 种子要保
+        # 但**只保种子**、不是把整手锁住 —— 烂牌照打
+        self.assertEqual({x for x in prot if x != _5B}, set())
 
 
 class SimHookTest(unittest.TestCase):

@@ -1059,23 +1059,35 @@ def _best_discard_avoid(hand_ids: list[int], melds, avoid: int) -> tuple[int, li
 def protected_tiles(conc_codes, melds, protect_all_quads: bool = False) -> set[int]:
     """Smart 出牌侧保护集：本轮不该打的“捏着等杠/等窗口”的牌 id。
 
-    仅在浅态（最佳向听 ≤1）保护：
-    - 补杠第 4 张（peng 刻已握 1 张同牌）等窗口补杠；
-    - 决定捏着的暗杠刻（拆了更差，见 value_gang 分支）。
-    深态(≥2向听)不保护——死张照打，不长期占槽。
+    **补杠种子（碰的第 4 张）不受浅态门槛限制，一路保到听牌**；其余（捏着的暗杠刻）
+    仅在浅态保护：
+    - 补杠第 4 张（peng 刻已握 1 张同牌）等窗口补杠 —— **任何向听都保护**；
+    - 决定捏着的暗杠刻（拆了更差，见 value_gang 分支）—— 仅 ≤1 向听。
+    深态(≥2向听)其余不保护——死张照打，不长期占槽。
+
+    ★ 2026-10-05（用户口径）：种子**不能**跟着"深态不保护"一起被放弃 ——
+    它是「已成碰 + 手里第 4 张」的**确定杠**（+番 + 补摸），不是普通浮张；
+    而深态本来就有的是烂牌可打，不差这一张槽。用户原话：「**远态也要保护的，
+    先碰了留着杠张，反正有很多烂牌可以打出去的**」「**应该是保护到需要补杠的决策点**」
+    —— 即：一路保到**听牌**，之后由 `value_gang` 的补杠判据决定什么时机补。
+    真服 `a_2117008b5e35` b9 第 1 局：碰「中」后 3 向听 ⇒ 旧写法返回空集 ⇒
+    副露后那一手切了它、之后每一巡又切（模拟摸 3w/9b/5t 三次都弃「中」），留杠白留；
+    玄武在同样的局面弃的是 1t（留着「中」等杠）。
     """
     conc_ids = _ids(conc_codes)
     melds = list(melds)
-    s_keep, best_pick = _best_after_discard(conc_ids, melds)
-    if s_keep is None or s_keep >= 2:
-        return set()
-    prot: set[int] = set()
+    # 碰的种子：先把这部分算出来 —— 它不进下面的浅态门槛
+    seed: set[int] = set()
     for md in melds:
         if md.get("kind") == "peng":
             xc = (md.get("tiles") or [""])[0]
             xi = parse([xc])[0] if xc else BAI
             if xi != BAI and xi in conc_ids:
-                prot.add(xi)
+                seed.add(xi)
+    s_keep, best_pick = _best_after_discard(conc_ids, melds)
+    if s_keep is None or s_keep >= 2:
+        return seed                        # 深态：只保种子，其余不长期占槽
+    prot: set[int] = set(seed)
     c = counts(parse(list(conc_codes)))
     for i, cnt in enumerate(c):
         if i != BAI and cnt >= 4:
