@@ -1059,39 +1059,39 @@ def _best_discard_avoid(hand_ids: list[int], melds, avoid: int) -> tuple[int, li
 def protected_tiles(conc_codes, melds, protect_all_quads: bool = False) -> set[int]:
     """Smart 出牌侧保护集：本轮不该打的“捏着等杠/等窗口”的牌 id。
 
-    **补杠种子（碰的第 4 张）不受浅态门槛限制，一路保到听牌**；其余（捏着的暗杠刻）
-    仅在浅态保护：
-    - 补杠第 4 张（peng 刻已握 1 张同牌）等窗口补杠 —— **任何向听都保护**；
-    - 决定捏着的暗杠刻（拆了更差，见 value_gang 分支）—— 仅 ≤1 向听。
-    深态(≥2向听)其余不保护——死张照打，不长期占槽。
+    保护两类，**都不看向听深浅**：
 
-    ★ 2026-10-05（用户口径）：种子**不能**跟着"深态不保护"一起被放弃 ——
-    它是「已成碰 + 手里第 4 张」的**确定杠**（+番 + 补摸），不是普通浮张；
-    而深态本来就有的是烂牌可打，不差这一张槽。用户原话：「**远态也要保护的，
-    先碰了留着杠张，反正有很多烂牌可以打出去的**」「**应该是保护到需要补杠的决策点**」
-    —— 即：一路保到**听牌**，之后由 `value_gang` 的补杠判据决定什么时机补。
-    真服 `a_2117008b5e35` b9 第 1 局：碰「中」后 3 向听 ⇒ 旧写法返回空集 ⇒
-    副露后那一手切了它、之后每一巡又切（模拟摸 3w/9b/5t 三次都弃「中」），留杠白留；
-    玄武在同样的局面弃的是 1t（留着「中」等杠）。
+    1. **碰的种子**（`peng` 刻已握 1 张同牌）—— 补杠候选；
+    2. **手里的 4 张刻** —— 暗杠候选（同时也是七对的两对）。
+
+    ★ 2026-10-05（用户口径）：这两类**一路保到听牌**，不看浅态。
+
+    旧写法有一道 `if s_keep >= 2: return set()` 的浅态门槛（口径「深态不保护，
+    死张照打、不长期占槽」）—— 那把它俩和普通死张混为一谈了：它们都是**确定能成杠**
+    的牌（+番 + 补摸），价值与向听深浅无关；而深态本来就有的是烂牌可打，不差这一张槽。
+    用户原话：「**远态也要保护的，先碰了留着杠张，反正有很多烂牌可以打出去的**」
+    「**应该是保护到需要补杠的决策点**」—— 即保到**听牌**，之后由 `value_gang` 的
+    杠判据决定什么时机补。把两类都提到门槛之前后，那道门槛已无物可挡，故一并删除。
+
+    两个真服实例（都是深态被拆）：
+    - `a_2117008b5e35` b9 第 1 局：碰「中」后 **3 向听**，旧写法下副露后切了它、
+      之后每巡又切（模拟摸 3w/9b/5t 三次都弃「中」）—— **留杠白留**；
+    - `a_1603b5c17475` b6 第 2 局：`36w1359b367t西西西西白`，**3 向听**，
+      旧写法返回空集 ⇒ 弃牌链**直接把 `西西西西` 拆了去追进张**（弃西）。
     """
     conc_ids = _ids(conc_codes)
     melds = list(melds)
-    # 碰的种子：先把这部分算出来 —— 它不进下面的浅态门槛
-    seed: set[int] = set()
-    for md in melds:
+    prot: set[int] = set()
+    for md in melds:                       # ① 碰的种子（补杠候选）
         if md.get("kind") == "peng":
             xc = (md.get("tiles") or [""])[0]
             xi = parse([xc])[0] if xc else BAI
             if xi != BAI and xi in conc_ids:
-                seed.add(xi)
-    s_keep, best_pick = _best_after_discard(conc_ids, melds)
-    if s_keep is None or s_keep >= 2:
-        return seed                        # 深态：只保种子，其余不长期占槽
-    prot: set[int] = set(seed)
+                prot.add(xi)
+    _, best_pick = _best_after_discard(conc_ids, melds)
     c = counts(parse(list(conc_codes)))
-    for i, cnt in enumerate(c):
+    for i, cnt in enumerate(c):            # ② 手里的 4 张刻（暗杠候选）
         if i != BAI and cnt >= 4:
-            # 暗杠但决定捏（1~2 向听且拆了更差）→ 保护不拆
             if protect_all_quads or best_pick != i:
                 prot.add(i)
     return prot
