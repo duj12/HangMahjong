@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""导出玄武-2346「摸前已爆头 + 手里白≥2 + 弃胡」那些小局的**完整牌谱**。
+"""导出**某选手**「摸前已爆头 + 手里白≥2 + 弃胡」那些小局的**完整牌谱**。
 
-    python tools/xuanwu_drift_replay.py --out logs/replay_reports/xuanwu-drift.md
+    python tools/drift_replay.py --out logs/replay_reports/xuanwu-drift.md
 
-数据源＝`tools/xuanwu_hu_fixture.py` 建的靶子（含完整 rec，含四家盘面），
+数据源＝`tools/hu_fixture.py` 建的靶子（含完整 rec，含四家盘面），
 所以排版直接用 `replay_compare.report()`，与对拍报告逐字一致。
 
 每局给出：
@@ -110,7 +110,7 @@ def main():
         disc = [x.get("actual_discard") for x in v]
         cai = sum(1 for d in disc if d == "白")
         L += [f"## {gid} · 第{rn}局 —— {rtxt} · 我方得分 {mine}", "",
-              f"- 该局玄武弃胡 **{len(v)}** 次：手里白 {whites}，活墙 {walls}",
+              f"- 该局{NAME}弃胡 **{len(v)}** 次：手里白 {whites}，活墙 {walls}",
               f"- 弃张：{disc}　→ **其中切白（财飘）{cai} 次**", ""]
         for rec in v:
             act, pick = v3_decide(rec, P)

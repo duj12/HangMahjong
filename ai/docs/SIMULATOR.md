@@ -90,5 +90,5 @@
   低优先（MC 默认关闭、未接入 smart3）。
 - ~~**平台 logs 离线重放对拍**：仓库内暂无 replay 工具。~~ **已有**：
   `tools/replay_compare.py`（真服牌谱 → 逐手重放给定策略，列分歧 + 四家盘面；
-  牌谱缓存 `logs/_replay_cache/`，读缓存不打网）+ `tools/xuanwu_hu_fixture.py`
+  牌谱缓存 `logs/_replay_cache/`，读缓存不打网）+ `tools/hu_fixture.py`
   （判胡点固定靶子，`--build` 后 `--eval` 秒级迭代）。

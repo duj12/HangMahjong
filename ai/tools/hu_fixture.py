@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""玄武-2346 判胡/弃胡 **固定靶子**：建一次，之后秒级迭代。
+"""判胡/弃胡 **固定靶子**：给**任意选手**建一次，之后秒级迭代（默认玄武-2346）。
 
-    python tools/xuanwu_hu_fixture.py --build          # 扫牌谱缓存，落 fixture（约 10 分钟）
-    python tools/xuanwu_hu_fixture.py --eval           # 在当前代码上跑，报分歧
+    python tools/hu_fixture.py --build                 # 扫牌谱缓存，落 fixture（约 10 分钟）
+    python tools/hu_fixture.py --eval                  # 在当前代码上跑，报分歧
+    python tools/hu_fixture.py --name 腾蛇-0638 --build  # 换选手（fixture 文件名随选手走）
 
 靶子 = 玄武的**每一个判胡点**（`win=True`），含 `decide_hu` 所需的全部输入
 （conc14 / melds / pub / 活墙 / 庄闲 / 抓打圈 / pending_baotou / drawn_white / opp_melds）
@@ -28,7 +29,18 @@ from replay_compare import (IDX, _actual_act, _fmt_act, replay_round,  # noqa: E
                             v3_decide)
 
 CACHE = os.path.join(AI, "logs", "_replay_cache")
-FIXTURE = os.path.join(AI, "logs", "_replay_cache", "_xuanwu_hu_fixture.json")
+def _fixture_path(name: str) -> str:
+    """靶子文件按选手命名 —— `_hu_fixture_<选手>.json`。
+
+    ⚠️ 旧的 `_xuanwu_hu_fixture.json` 仍会被默认名（玄武-2346）优先复用，
+    避免作废已建好的靶子（见 `_ensure_fixture`）。
+    """
+    safe = "".join(c for c in name if c.isalnum() or c in "-_")
+    return os.path.join(AI, "logs", "_replay_cache", f"_hu_fixture_{safe}.json")
+
+
+LEGACY_FIXTURE = os.path.join(AI, "logs", "_replay_cache", "_xuanwu_hu_fixture.json")
+FIXTURE = LEGACY_FIXTURE
 NAME = "玄武-2346"
 ROOMS_FILE = "/tmp/rooms.txt"
 
@@ -146,7 +158,15 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--build", action="store_true")
     ap.add_argument("--eval", action="store_true")
+    ap.add_argument("--name", default=NAME, help="目标选手名（默认 玄武-2346）")
     a = ap.parse_args()
+    NAME = a.name
+    FIXTURE = _fixture_path(NAME)
+    if not os.path.exists(FIXTURE) and os.path.exists(LEGACY_FIXTURE) \
+            and NAME == "玄武-2346":
+        FIXTURE = LEGACY_FIXTURE          # 旧靶子直接复用，不作废
+    globals()["NAME"] = NAME
+    globals()["FIXTURE"] = FIXTURE
     if a.build or not os.path.exists(FIXTURE):
         build()
     if a.eval or not a.build:

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""把玄武-2346 对拍里**判胡/弃胡**与**杠/不杠**的分歧点导出成一份独立文档。
+"""把**某选手**对拍里**判胡/弃胡**与**杠/不杠**的分歧点导出成一份独立文档。
 
-    python tools/xuanwu_align_report.py            # → logs/replay_reports/xuanwu-2346.hu-gang.md
+    python tools/align_report.py            # → logs/replay_reports/xuanwu-2346.hu-gang.md
 
-驱动数据是 `tools/xuanwu_hu_fixture.py` 建的靶子（920 个决策点：652 判胡点 + 268 杠点），
+驱动数据是 `tools/hu_fixture.py` 建的靶子（920 个决策点：652 判胡点 + 268 杠点），
 用 `replay_compare.report()` 原样排版，所以块格式与全量对拍报告**逐字一致**。
 
 > ⚠️ 块里显示的「活墙」是 `WALL_AFTER_DEAL(83) − 摸牌数`；**引擎口径的活墙还要再减 20**
@@ -28,6 +28,7 @@ from replay_compare import _actual_act, _fmt_act, report, v3_decide   # noqa: E4
 
 FIXTURE = os.path.join(AI, "logs", "_replay_cache", "_xuanwu_hu_fixture.json")
 OUT = os.path.join(AI, "logs", "replay_reports", "xuanwu-2346.hu-gang.md")
+NAME = "玄武-2346"
 IDX = None
 
 
@@ -67,9 +68,9 @@ def block(rec, a, pick, base):
 
 
 def main():
-    from hzbot.strategy.smart import SmartV8Policy
+    from tools import replay_compare as rc
     recs = json.load(open(FIXTURE))
-    P = SmartV8Policy()
+    P = rc.BASE_POLICIES[POLICY]()
 
     hu = [r for r in recs if r.get("win")]
     gang = [r for r in recs if r.get("gangs") and not r.get("win")]
@@ -88,7 +89,7 @@ def main():
             out[tag].append(block(rec, a, pick, P.name))
         stat[tag] = (n_bad, len(rows))
 
-    L = ["# 玄武-2346 对拍：**判胡/弃胡** 与 **杠/不杠** 分歧明细", "",
+    L = [f"# {NAME} 对拍：**判胡/弃胡** 与 **杠/不杠** 分歧明细", "",
          f"> 基准策略 **smart8**（v6 的副露/杠/判胡 + v8 的弃牌链；本轮只含判胡与杠，"
          f"**不含副露**）。", ">",
          "> **口径：只看动作**（胡/弃胡、杠/不杠）——**弃张差异不计**。", ">",
@@ -116,4 +117,13 @@ def main():
     print(f"  判胡/弃胡 {stat['hu'][0]}/{stat['hu'][1]}   杠/不杠 {stat['gang'][0]}/{stat['gang'][1]}")
 
 
-main()
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(prog="align_report")
+    ap.add_argument("--name", default=NAME, help="目标选手名（默认 玄武-2346）")
+    ap.add_argument("--policy", default="smart8", choices=["smart3", "smart5", "smart6", "smart8"])
+    ap.add_argument("--fixture", default=FIXTURE)
+    ap.add_argument("--out", default=OUT)
+    a = ap.parse_args()
+    NAME, POLICY, FIXTURE, OUT = a.name, a.policy, a.fixture, a.out
+    main()

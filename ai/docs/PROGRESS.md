@@ -88,7 +88,7 @@
 3. **判胡单一真源带来的口径反转**（用户 2026-10-03 拍板，都是刻意）：v3 的「爆头态摸真牌必胡」取消
    （先看能不能切白续飘）；v5 的 `k1_enabled` 不再否决 k1；v6/v8 的 `hu_align` 分支降级为
    `_decide_hu_legacy`（仅 `HZ_V6_HU_ALIGN=0` 消融可走，**生产不用**）。
-   锚点：玄武 652 手判胡靶子**复跑**（`tools/xuanwu_hu_fixture.py --eval`）= 动作级分歧
+   锚点：玄武 652 手判胡靶子**复跑**（`tools/hu_fixture.py --eval`）= 动作级分歧
    **96 → 49**，其中**唯一危险方向「他胡·我们弃胡」32 → 5 手**；分歧大头是 pb·白≤2 那一群
    （「2 白爆头直接胡」的刻意选择）。
 
@@ -1021,7 +1021,7 @@ GET_bucket / GET_conc / GET_net   令牌桶等待 / 并发槽排队 / 实际网�
 `strategy/claim.py`(副露/杠) · `strategy/ev.py`(判胡追番) · `strategy/smart.py`(弃牌三档+策略族) · `strategy/smart7.py`(别人 bot 的移植臂) ·
 `sim/game.py`(离线整局引擎) · `eval/bench.py`(A/B) · `net/game_loop.py`(真服事件/窗口/限频韧性) ·
 `net/http.py`(令牌桶/并发闸) · `main_free.py`(自由对战) ·
-`tools/replay_compare.py`(真服逐手对账) · `tools/xuanwu_hu_fixture.py`(判胡靶子) ·
+`tools/replay_compare.py`(真服逐手对账) · `tools/hu_fixture.py`(判胡靶子) ·
 `tools/probe_live.py`+`probe_ratelimit.py`(限频探测) · `tools/order_matrix.py`+`pool_bench.py`(多环序合并) ·
 `engine/state.py`(手牌/副露记账单一实现) · `engine/scoring.py`(番型得点)
 
@@ -1177,7 +1177,7 @@ POLICY=smart8 ./run_free_forever.sh logs/free_smart8_$(date '+%m%d_%H%M')   # �
 # 真服逐手对账 / 复盘（读 logs/_replay_cache，缺的自动去平台取，免认证）
 python tools/replay_compare.py --rooms a_573794da2329 --name "<昵称>" --policy smart8
 #   判胡靶子（玄武 652 手判胡点；--build 约 10 分钟，之后 --eval 秒级迭代）：
-python tools/xuanwu_hu_fixture.py --eval      # 见 STRATEGY §4.F 的校准数据
+python tools/hu_fixture.py --eval      # 见 STRATEGY §4.F 的校准数据
 
 # 真服限频探测 / 结算离线自检
 python tools/probe_live.py <全局token>

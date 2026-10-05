@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """把「某选手 vs 基准策略」的逐手分歧，按三类拆成三份 markdown 子文档。
 
-    python tools/xuanwu_diff_docs.py --name 玄武-2346 --policy smart8 \
-        --out-dir docs/xuanwu [--rooms <逗号分隔>] [--max-shanten 1] [--examples 12]
+    python tools/opponent_diff_docs.py --name 玄武-2346 --policy smart8 \
+        --out-dir logs/xuanwu [--rooms <逗号分隔>] [--max-shanten 1] [--examples 12]
 
 三类（用户 2026-10-03 口径）：
   1. `1_claim.md`  **副露选择**：要/不要、吃/碰/杠的选择、**同一副露但切张不同**
@@ -141,10 +141,13 @@ def _code_fp() -> str:
 
     宁可多失效（改个注释也重算），**不可复用错的结果** —— 一旦漏掉某个影响决策的文件，
     缓存会悄悄给出过期答案，那比慢 25 分钟糟得多。
+
+    ⚠️ **不含本工具自己**：渲染/分桶改动不影响 `v3_decide` 的输出，不该让缓存失效；
+    决策链路的真源是 `hzbot/**` + `replay_compare`。
     """
     h = hashlib.sha1()
     root = pathlib.Path(__file__).resolve().parents[1]           # ai/
-    for pat in ("hzbot/**/*.py", "tools/replay_compare.py", "tools/xuanwu_diff_docs.py"):
+    for pat in ("hzbot/**/*.py", "tools/replay_compare.py"):
         for p in sorted(root.glob(pat)):
             h.update(p.name.encode())
             h.update(p.read_bytes())
@@ -190,7 +193,8 @@ def _decide(rec, policy):
     global _DIRTY
     if _CACHE_FILE is None:
         return rc.v3_decide(rec, policy)
-    k = _rec_fp(rec)
+    # ⚠️ 键里**必须带策略名** —— 否则换 `--policy` 会读到上一个策略的决策（真 bug）。
+    k = f"{getattr(policy, 'name', '?')}:{_rec_fp(rec)}"
     hit = _CACHE.get(k)
     if hit is not None:
         return hit[0], hit[1]
@@ -295,7 +299,7 @@ def _hu_timing_pairs(recs) -> list:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="xuanwu_diff_docs",
+    ap = argparse.ArgumentParser(prog="opponent_diff_docs",
                                  description="把选手 vs 基准的分歧拆成三份 markdown 子文档")
     ap.add_argument("--name", required=True)
     ap.add_argument("--policy", default="smart8", choices=sorted(rc.BASE_POLICIES))
@@ -306,7 +310,7 @@ def main(argv=None) -> int:
     ap.add_argument("--max-shanten", type=int, default=1,
                     help="第 3 份文档（摸牌后切牌）只收拢到该向听之内（默认 1）")
     ap.add_argument("--examples", type=int, default=12, help="每类最多贴几例代表")
-    ap.add_argument("--out-dir", default="docs/xuanwu")
+    ap.add_argument("--out-dir", default="logs/xuanwu")
     ap.add_argument("--hands", action="store_true", help="代表例里附四家暗牌")
     args = ap.parse_args(argv)
 
@@ -408,12 +412,13 @@ def main(argv=None) -> int:
         commit += "（**＋工作区未提交改动**）" if dirty else ""
     except Exception:                                        # noqa: BLE001
         commit = "?"
-    head = f"""<!-- 由 `tools/xuanwu_diff_docs.py` 生成，勿手改 -->
+    head = f"""<!-- 由 `tools/opponent_diff_docs.py` 生成，勿手改 -->
 # {{title}}
 
-> 生成命令：`python tools/xuanwu_diff_docs.py --name {args.name} --policy {args.policy} \\
+> 生成命令：`python tools/opponent_diff_docs.py --name {args.name} --policy {args.policy} \\
 >   --max-shanten {args.max_shanten} --examples {args.examples}`
-> 数据源：{len(rooms)} 房 / {hit} 局（与 `xuanwu-2346.smart8.1shanten.txt` 同一批）·
+> 数据源：{len(rooms)} 房 / {hit} 局（**`--rooms` 指定的那一批**；默认是 2026-10-02 的
+>   22 房 / 220 局，与 `xuanwu-2346.smart8.1shanten.txt` 同一批）·
 > 决策点 {len(recs)} · 基准 `{args.policy}` = **commit {commit}**（= 线上实战同一份代码）
 >
 > **进张口径**：一律 `ukeire(..., visible=已现)` 的**存量加权** ——
@@ -437,7 +442,7 @@ def main(argv=None) -> int:
                 sub["同一副露·切张不同"] += 1
             else:
                 sub["副露姿势不同（吃/碰/杠）"] += 1
-    lines = [head.format(title="玄武-2346 vs smart8：① 副露选择差异",
+    lines = [head.format(title=f"{args.name} vs smart8：① 副露选择差异",
                          extra=f"\n> 口径：副露窗口的全部决策（{len(claim) + 0} 处分歧）。\n"
                                "> **副露后的切张**用「副露之后」的手牌补算了**切后进张数**"
                                "（工具自带的 `_efficiency` 在副露记录上用吃前手牌，口径不对）。\n")]
@@ -532,7 +537,7 @@ def main(argv=None) -> int:
             sub2["他胡·我们弃胡 ⚠"] += 1
         else:
             sub2["双方都弃胡·切张不同"] += 1
-    lines = [head.format(title="玄武-2346 vs smart8：② 判胡差异",
+    lines = [head.format(title=f"{args.name} vs smart8：② 判胡差异",
                          extra="\n> ⚠️ 「他胡·我们弃胡」是**危险方向**（丢番/丢胡），优先看。\n"
                                "> **杠**的差异在 [1_claim.md](1_claim.md) 的「附：杠」小节。\n")]
     lines.append("## 汇总\n")
@@ -559,7 +564,7 @@ def main(argv=None) -> int:
                  ("smart8 更好" if (a[0], -a[1]) < (b[0], -b[1]) else "对方更好")] += 1
         else:
             sub3["无法比较"] += 1
-    lines = [head.format(title="玄武-2346 vs smart8：③ 摸牌后切牌差异（≤ "
+    lines = [head.format(title=f"{args.name} vs smart8：③ 摸牌后切牌差异（≤ "
                                f"{args.max_shanten} 向听）",
                          extra=f"\n> 口径：只收拢**弃后向听 ≤ {args.max_shanten}** 的摸牌后弃牌；"
                                f"向听过深的 {n_scope_drop} 处已略。\n")]
