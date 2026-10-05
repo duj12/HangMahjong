@@ -539,7 +539,7 @@ def _v6_candidate(ctx: ClaimCtx, act: dict, paid: list[int], meld: dict):
         return act, dcode, (99, 0, 0, 0, 0)
     tier1, n1 = _baotou_tier_visible(after, melds2, visible)
     eff1 = _eff_total(after, melds2, visible)
-    sh0 = shanten(ids, list(ctx.melds)).best
+    sh0 = _claim_shanten(ids, list(ctx.melds))          # ★ 七对远态用面子手向听
     tier0, _ = _baotou_tier_visible(ids, list(ctx.melds), visible)
     shape_decomp = getattr(ctx.v6, "shape_decomp", False)
     if (_breaks_pair(d, after, shape_decomp)
@@ -560,13 +560,64 @@ def _baotou_tier_visible(conc_ids, melds, visible):
     return baotou_tier(conc_ids, melds, visible)
 
 
+
+def _back_to_own_meld(d, paid) -> bool:
+    """副露后要切的 `d`，与**付出去的那两张**是否构成一个完整面子 —— 是 ⇒ 白开。
+
+    用户 2026-10-05 口径：**「用一副『原来就是面子』的牌去副露，再把面子剩下的那张打出去」**。
+    三个范例（自摸已成型的面子被拆成明面子 + 一张废牌）：
+
+    | 手里原本 | 副露                     | 剩下 | |
+    | -------- | ------------------------ | ---- | - |
+    | `789`  | 吃 6 付 `7,8` → 明 `678` | `9` | 吃6打9 |
+    | `678`  | 吃 6 付 `7,8` → 明 `678` | `6` | 吃6打6 |
+    | `666`  | 碰 6 付 `6,6` → 明 `666` | `6` | 碰6打6 |
+
+    ⚠️ 判据是 **`d` + 付张**（不是 `d` + 明面子的三张）—— 后者会把 `4b`+`567b`→`456b`
+    也误判成白开（`4b` 本是手里另一张，不在被拆的那副里）。
+    ⚠️ **不是** 3/6/9 立直「筋牌」—— 那个会误伤 `6679w45799b78t白白` 打 `6b`
+    期望吃 6b 后弃 `9b` 那手。
+    """
+    s = sorted(list(paid) + [d])
+    if len(s) != 3:
+        return False
+    if s[0] == s[1] == s[2]:                       # 刻子（碰 6 付 6,6 打 6）
+        return True
+    return (suit_of(s[0]) is not None
+            and suit_of(s[0]) == suit_of(s[1]) == suit_of(s[2])
+            and s[1] == s[0] + 1 and s[2] == s[1] + 1)      # 顺子（吃 6 付 7,8 打 9 / 打 6）
+
+
+def _claim_shanten(conc_ids, melds) -> int:
+    """副露判据里用的**基准向听**：七对**远态**时不按七对的向听数算。
+
+    用户 2026-10-05 口径：**七对的 2 向听（4 对子）比面子手的 2 向听本身就更远**
+    （七对要凑齐 7 对、只能自摸，面子手 2 向听却有大量进张与副露加成）。
+    拿 `min(normal, seven)` 当基准，会让"**碰掉七对、走面子手**"看起来像**退向听**
+    或**亏进张** ⇒ 副露被白拒。
+
+    真服 `a_2b89273b4d89` b9 第 3 局：`11225889w3566b南`（4 对子）
+      · `best=2`（来自七对）/ `normal=3`（面子手）/ `seven=2`
+      · 碰 1w 弃南后 `normal=2` ⇒ 用 **normal** 基准是 `2 < 3` **严格推进** ✓
+      用 best 基准则是 `2 == 2`、再撞"进张 −1"那条门 ⇒ 误拒（玄武碰了）。
+
+    ⚠️ **七对近态（`seven <= 1`，一向听 / 听牌）必须保持 `best`** —— 那时开手清
+    是真断掉一条路，七对保护必须原样生效。所以只在 `seven >= 2` 时改用 `normal`。
+    （`seven is None` = 七对已不可能，`best` 本来就等于 `normal`，无需处理。）
+    """
+    s = shanten(conc_ids, melds)
+    if s.seven is not None and s.seven >= 2:
+        return s.normal
+    return s.best
+
+
 def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
     from hzbot.strategy.smart import _eff_total
 
     ids = _ids(ctx.conc)
     melds = list(ctx.melds)
     visible = list(ctx.visible) if ctx.visible else [0] * 34
-    sh0 = shanten(ids, melds).best
+    sh0 = _claim_shanten(ids, melds)                    # ★ 七对远态用面子手向听
     sh1 = shanten(after, melds2).best
     if sh1 > sh0:
         return False
@@ -624,9 +675,24 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
         # （吃掉 9w 又把手里那张 9w 打回去）。
         if n1 > n0 or eff1 >= eff0 + _retune_loss_budget():
             return True
-        if eff1 < eff0:
+        # 到这里 eff1 < eff0 + budget。分两段判（2026-10-05 修正）：
+        if eff1 != eff0:
+            # ★ 进张**变了但没够 budget** —— 变少（`< eff0`）或**只多 1 张**（`eff0 < eff1`）——
+            #   都**不算改善**，仍不收。
+            #   ⚠️ 这一条是用户 2026-10-01 的口径，原来写在上一行（`if eff1 < eff0`），
+            #   我 2026-10-05 加"持平就收"时把**只多 1 张**那半段漏到了 `return True` 里 ⇒
+            #   把 `56789w335b3478t白` + 打 9w 那手翻成了「吃」。
+            #   吃 9w 付 7w8w 后向听仍 1、进张 **25→26（+1）** ⇒ 白开一次副露
+            #   （而且吃了**只能切回 9w**，见 `value_claim_v6` 的白开门）。
+            #   注：`n1 > n0`（爆头摸张变多）在上面已经放行了，所以这里不误伤爆头升级。
             return False
-        return blocks.best_bonus(after) > blocks.best_bonus(ids)
+        # eff1 == eff0：**严格持平**才收 —— 原版还要求 `best_bonus(after) > best_bonus(ids)`
+        # （形状必须变好），于是"向听/爆头/进张全平、只是形状分不涨"的**纯开手副露被一律拒**。
+        # 实测「他要我们没要」60 手里约 30 手死在那一行，且全是闲家/早旬。
+        # `HZ_V6_OPEN_NEEDS_SHAPE=1` 回到旧口径。
+        if os.environ.get("HZ_V6_OPEN_NEEDS_SHAPE", "0") == "1":
+            return blocks.best_bonus(after) > blocks.best_bonus(ids)
+        return True
     return False
 
 
@@ -810,7 +876,7 @@ def value_claim_v6(ctx: ClaimCtx) -> dict | None:
                       and suit_of(tile) is not None):
         return None
     already = already_baotou(conc_ids, melds)
-    sh0 = shanten(conc_ids, melds).best
+    sh0 = _claim_shanten(conc_ids, melds)               # ★ 七对远态用面子手向听
 
     candidates = _claim_candidates(ctx, conc_ids, tile)
 
@@ -829,6 +895,15 @@ def value_claim_v6(ctx: ClaimCtx) -> dict | None:
         after = list(rem)
         after.remove(d)
         if already and key[0] < 100:
+            continue
+        # ★ 2026-10-05（用户口径）：**白开门** —— 副露后要切回「刚被提出的那张」（或它同筋张）
+        #   就等于"用一组面子开了手清、再把面子里的牌打回去"，净亏一次摸牌机会+门清。
+        #   真服/fixture `56789w335b3478t白` + 别家打 `9w`：吃 9w 付 7w8w，手里还剩
+        #   5w6w**9w** ⇒ 最好的弃张就是那张 9w ⇒ 白开。用户原话：「**这个吃了只能切 9w**」
+        #   「看看是不是和他是同一张或者是筋牌，也就是一组面子直接副露用掉，切出面子中的牌」。
+        #   判据：`d` 与**刚形成的面子**（`meld.tiles`）本来就构成一个完整面子 ⇒ 白开。
+        #   ⚠️ 不是 3/6/9 筋牌（那个会误伤 `6679w45799b78t白白` 打 6b 期望弃 9b 那手）。
+        if d in rem and _back_to_own_meld(d, paid):
             continue
         if (key[0] < 99 and shanten(after, melds + [meld]).best == sh0
                 and not getattr(ctx.v6, "open_same_enabled", True)):

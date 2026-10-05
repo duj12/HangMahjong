@@ -784,7 +784,21 @@ class SmartV6Policy(SmartV3Policy):
             if not any_meld_reaches_baotou(ctx):
                 from hzbot.strategy.seven import seven_lock
 
-                if seven_lock(parse(ctx.conc), has_meld=bool(ctx.melds)):
+                # ★ 2026-10-05（用户口径）：**七对保护收窄到「只听牌态」** ——
+                #   保护的对象是"**已经听牌的七对**"（开手清就真没了）；"还在往七对走的半路"
+                #   不该拦 —— 玄武大量副露正是发生在**七对没听牌**的时候（实测「他要我们没要」
+                #   60 手里 **19 手(32%)** 死在这道门上，且全是闲家/早旬）。
+                #   `HZ_V6_SEVEN_LOCK_TENPAI_ONLY=0` 回到旧的"一律拦"。
+                _seven_tenpai_only = os.environ.get(
+                    "HZ_V6_SEVEN_LOCK_TENPAI_ONLY", "1") != "0"
+                _sh0 = shanten(parse(ctx.conc), list(ctx.melds)).best
+                # ⚠️ 2026-10-05 生产事故：这里原来写的是 `_ids(ctx.conc)` —— `_ids` 定义在
+                #   `claim.py`、**本模块没导入** ⇒ 每次走到这道门都 `NameError` ⇒
+                #   该桌异常退出 → 重连循环 → **重连期间服务端摸切**
+                #   （真服 `a_d98761e62940_r1_b7_t0` 17:55 连崩 2 次）。
+                #   改用本模块已有的 `parse`（紧邻下一行的 `seven_lock` 就用它）。
+                if seven_lock(parse(ctx.conc), has_meld=bool(ctx.melds)) \
+                        and (not _seven_tenpai_only or _sh0 == 0):
                     from hzbot.strategy.claim import any_claim_reaches_tenpai
 
                     # ★ 2026-10-04（用户口径）：七对保护**只保「已经听牌的七对」** ——
@@ -1299,20 +1313,27 @@ def _has_ryanmen_wait(after_ids, melds) -> bool:
     口径与 `claim._is_ryanmen`（"邻张、且不在边 12/89"）、`seven.py`（"两面搭子 23~78"）对齐。
     真服反例 `a_0188fa30ef04_r1_b6_t0` 第 1 局：`12789w444t` + 吃 789b/123t，
     切 4t 留 `12w` 听 3w（边张 4 枚）被读成两面 → 该走单骑的没走。
+
+    ★ 2026-10-05（用户口径）**第二次修**：光排掉 12/89 还不够 —— 判据必须看
+    **自由搭子**，不能只看"手里有没有那两张"。上一条用的还是 `own[t±1] and own[t±2]`
+    这种**存在性**判法，而手里那两张可能**已经被面子吃掉了**。
+    真服反例 `a_4884d7ad14d5` b7 第 6 局：`1w2w 456w 3b3b 666t` + 碰西，听 3w
+    （真听口来自 `12w`，是**边张**）—— 但手上有 4w5w ⇒ 被读成「45w 搭子听 3w = 两面」
+    ⇒ **愚形门被误关** ⇒ 该走单骑的没走、反而去拆刻子（弃 3b：听口 8 但爆头 tier 2）。
+    改用 `blocks.decompose` 判 —— 它读得对：`penchan(12w) + face(456w) + pair + face`。
+    **只认拆分里真的存在 `RYANMEN` 块、且它的完成张就是当前听张**：
+    若某 ryanmen 块的完成张不是我们的听张（如 `kanchan(24w)+ryanmen(56w)` 听 2w 单骑），
+    也不算 —— 因为我们的听口不是两面。
     """
-    own = counts(after_ids)
-    for t in tenpai_waits(after_ids, melds):
-        if t == BAI or is_honor(t):
+    waits = set(tenpai_waits(after_ids, melds))
+    if not waits:
+        return False
+    for b in blocks.decompose(after_ids):
+        if b.kind != blocks.RYANMEN:
             continue
-        lo = 0 if t < 9 else (9 if t < 18 else 18)
-        hi = lo + 8
-        # 搭子 {t+1,t+2} 的两面区：低张 ≥ lo+1（不是 12）且高张 ≤ hi-1（不是 89）
-        #   ⇒ t ≥ lo 且 t+2 ≤ hi-1 ⇒ t ≤ hi-3
-        if (lo <= t <= hi - 3 and own[t + 1] and own[t + 2]):
-            return True
-        # 搭子 {t-2,t-1} 同理：t-2 ≥ lo+1 且 t-1 ≤ hi-1 ⇒ lo+3 ≤ t ≤ hi
-        if (lo + 3 <= t <= hi and own[t - 1] and own[t - 2]):
-            return True
+        for w in blocks._waits_of(b):
+            if w in waits:
+                return True
     return False
 
 
