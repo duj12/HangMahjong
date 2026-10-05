@@ -4,7 +4,7 @@
 > 生成命令：`python tools/xuanwu_diff_docs.py --name 玄武-2346 --policy smart8 \
 >   --max-shanten 1 --examples 12`
 > 数据源：22 房 / 220 局（与 `xuanwu-2346.smart8.1shanten.txt` 同一批）·
-> 决策点 16380 · 基准 `smart8` = **commit 372dbe5（**＋工作区未提交改动**）**（= 线上实战同一份代码）
+> 决策点 16380 · 基准 `smart8` = **commit adeb616**（= 线上实战同一份代码）
 >
 > **进张口径**：一律 `ukeire(..., visible=已现)` 的**存量加权** ——
 > `weight = 4 − 已现 − 自持`（"自持"含暗牌 + **全部副露**，见 `eval_hand.ukeire` 2026-10-01 修正）。
