@@ -478,14 +478,22 @@ class UserReportedHandsTest(unittest.TestCase):
             self.assertEqual(got, exp, f"{hand} / {ev}")
 
     def test_hold_gang_fixtures(self):
-        """留杠判据 = 早旬 **且** 杠完单骑（2026-10-01）。"""
+        """留杠判据 = 早旬 **且** 杠完单骑（2026-10-01）。
+
+        ⚠️ 2026-10-05：原本还有第三例 `("44555w234789b", 48, "gang_an")`（注释"非单骑 → 杠"），
+        **已删** —— 它三重无效：① 手里只有 **3** 张 5w，暗杠需要 4 张；② 该形态是**明杠**
+        场景（副露窗口 `ClaimCtx`），不是 `GangCtx`；③ **这手牌本身已经胡了**
+        （`234b + 789b + 555w + 碰东 + 44w 将`，引擎 `win_from_state` = True）⇒
+        自家回合先判胡，根本走不到"要不要暗杠"。它以前能过，只是因为旧实现也用
+        「抽 1 张、不加副露」的错账，**和用例共享了同一个错误假设**（见 claim.py 里
+        暗杠/补杠分开算的那段注释）。明杠那条路由 `value_claim_v6` 的 `n>=3` 分支覆盖。
+        """
         from hzbot.strategy.claim import GangCtx
 
         east = M("peng:东东东")
         for hand, wall_live, want in (
                 ("5555w2346789b", 48, None),          # 早旬·单骑 → 捏着（Astra）
-                ("45555w234789b", 20, "gang_an"),     # 晚旬·单骑 → 杠（等不到了）
-                ("44555w234789b", 48, "gang_an")):    # 非单骑 → 杠
+                ("45555w234789b", 20, "gang_an")):    # 晚旬·单骑 → 杠（等不到了）
             ctx = GangCtx(conc=tuple(C(hand)), melds=(east,), visible=tuple(_Z),
                           wall_remaining=wall_live + 20, tail=20, catch_play=False,
                           candidates=(("gang_an", "5w"),))

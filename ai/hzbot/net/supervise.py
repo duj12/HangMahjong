@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import traceback
 import logging
 import os
 import time
@@ -106,6 +107,14 @@ async def supervise_tables(spawn, gids, *, role: str, fails: dict[str, int],
             else:
                 log.error("[%s] %s 单桌异常退出 → 立即重连（第 %d/%d 次）: %r",
                           role, gid, fails[gid], max_fails, exc)
+                # ★ 2026-10-05：**补打调用栈** —— 此前只记 `%r`（异常消息），
+                #   于是 `ValueError('conc 张数须为 13-3M，得 9')` 这类**记账漂移**
+                #   只知道"崩了"、不知道崩在哪条路径（真服 10-05 那轮 21 次全无线索）。
+                #   栈里 `_booked` / `_apply_events` / `_decide` / `_sync` 谁在最内层，
+                #   直接指向漂移来源。异常对象上带 `__traceback__`，不需要改动上抛路径。
+                log.error("[%s] %s 异常调用栈:\n%s", role, gid,
+                          "".join(traceback.format_exception(
+                              type(exc), exc, exc.__traceback__)).rstrip())
                 pending.add(_spawn(gid))
         for tk in list(pending):                  # 心跳：活着但僵死 → 取消并重连
             if tk not in live:

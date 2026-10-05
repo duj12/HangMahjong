@@ -953,6 +953,18 @@ def value_gang(ctx: GangCtx) -> dict | None:
     # gang_bu：等窗口（已听才补杠博杠上花）
     if ctx.catch_play or ctx.wall_remaining <= ctx.tail:
         return None
+    # ★ 2026-10-05：**杠后的形状要把"暗杠"和"补杠"分开算** —— 两者账法不同：
+    #     补杠：碰**升格**为杠 ⇒ 副露数 **M 不变**，只把手里的第 4 张上桌（抽 **1** 张）
+    #     暗杠：**新增**一副杠面子 ⇒ **M+1**，手里 4 张全上桌（抽 **4** 张）
+    #   抽掉的张数要和"新增的副露"配套，否则 `13-3M` 对不上、算出来的是**另一个形状**：
+    #   暗杠若照抄补杠的 `_remove(..., 1)`，手里会剩 3 张（那是**碰**的形状）、
+    #   而且少算了一副杠 ⇒ 判据完全失真。（曾这么错过一版，见 commit 372dbe5。）
+    if kind == "gang_an":
+        rest = _remove(conc_ids, tile, 4)
+        melds2 = melds + [{"kind": "gang", "tiles": [code] * 4}]
+    else:
+        rest = _remove(conc_ids, tile, 1)
+        melds2 = melds
     # §4 v6 补杠的留杠判据是**听牌形状**，不是墙深（用户 2026-10-01）：
     # 「这个杠主要是要等摸到白板的杠爆机会 —— **不是单骑听牌可以直接杠，
     #   是单骑听牌就要等到摸白板的杠爆机会**」。
@@ -960,14 +972,14 @@ def value_gang(ctx: GangCtx) -> dict | None:
     # **单骑 1w** → 该捏着（Astra 弃 1w）；v6 原先「已听就补」照补了。
     if v6 is not None and getattr(v6, "hold_trip_enabled", False):
         if (ctx.wall_remaining - ctx.tail) >= getattr(v6, "hold_trip_wall", 40):
-            if _tanki_wait(_remove(conc_ids, tile, 1), melds) is not None:
+            if _tanki_wait(rest, melds2) is not None:
                 return None             # 早旬 + 单骑 → 捏着等摸白杠爆
     s_keep, _ = _best_after_discard(conc_ids, melds)
     if s_keep != 0:
         return None
-    # 已听才考虑补杠；但第 4 张不能承载听牌（如 碰5b + 手 5b 正作 345 顺/单钓部件）。
-    # 抽掉第 4 张后仍听 → 才补杠；否则继续捏，防“补杠=拆听”。
-    if shanten(_remove(conc_ids, tile, 1), melds).best != 0:
+    # 已听才考虑杠；但杠张不能承载听牌（如 碰5b + 手 5b 正作 345 顺/单钓部件）。
+    # 按上面 kind 配套的 `rest`/`melds2` 算：杠掉之后**仍听**才杠；否则继续捏，防"杠=拆听"。
+    if shanten(rest, melds2).best != 0:
         return None
     return {"kind": "gang_an" if _an_as_bu else "gang_bu", "tile": code}
 
