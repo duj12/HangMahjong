@@ -712,6 +712,44 @@ def trip4_chase_route(ctx) -> bool:
     return k1_allowed(n_white, ctx.wall_remaining - ctx.tail, ctx.is_dealer)
 
 
+def _quad_keep_discard(ctx, conc_ids, melds2, paid, keep_id) -> str | None:
+    """「留杠碰」之后该弃哪张 —— **把留下的第 4 张显式 hold 住**，返回弃张的 code。
+
+    与 `_v6_candidate` 的正常碰/吃路径走**同一条**弃牌入口（v8/v6 按 `_discard_eff()` 分派），
+    唯一区别是 `hold` 里多塞了 `keep_id`。原因：`protected_tiles` 的门槛是
+    「**浅态（≤1 向听）才保护**」，而 `n>=3` 的留杠碰常常在深态发生 ——
+    真服 `a_2117008b5e35` b9 第 1 局碰「中」后是 3 向听，`protected_tiles` 返回**空集**，
+    副露后的弃牌层就把刚留的补杠种子当孤张切了（**留杠白留**）。
+
+    ⚠️ 传进来的是 **`conc_ids`（14-3M，含待弃的那张）**，本函数自己扣掉 `paid`——
+    弃牌入口要的是 14-3M。**不能传 `_open_hand` 的返回值**：那是 13-3M（10 张，含它
+    自己挑的弃张），再让弃牌入口扣一张会变 9 张 ⇒ 候选全被跳过 ⇒ 走 `cands[0]` 兜底、
+    返回一张没算过的牌（踩过）。
+
+    取不到合法弃张（`None` / 不在手里）→ 返回 `None`，由调用方走正常路径。
+    """
+    from hzbot.strategy.smart import _pick_discard_v6, _pick_discard_v8
+
+    rem = list(conc_ids)
+    for p in paid:
+        if p not in rem:
+            return None
+        rem.remove(p)
+    visible = list(ctx.visible) if ctx.visible else [0] * 34
+    v6 = getattr(ctx, "v6", None)
+    eff = v6._discard_eff() if hasattr(v6, "_discard_eff") else "v6"
+    hold = protected_tiles(ids2codes(rem), melds2, protect_all_quads=True) | {keep_id}
+    if eff == "v8":
+        d = _pick_discard_v8(rem, melds2, visible, hold=hold,
+                             shape=getattr(v6, "shape_key", True), v8=v6)
+    else:
+        d = _pick_discard_v6(rem, melds2, visible, hold=hold, v6=v6,
+                             claim_tiebreak=True)
+    if d is None or d not in rem:
+        return None
+    return ids2codes([d])[0]
+
+
 def value_claim_v6(ctx: ClaimCtx) -> dict | None:
     """smart6 的统一吃/碰入口：不再回落到 v3 的普通开口决策。"""
     if ctx.tile == BAI or ctx.catch_play or len(ctx.melds) >= 4:
@@ -750,6 +788,18 @@ def value_claim_v6(ctx: ClaimCtx) -> dict | None:
             meld2 = {"kind": "peng", "tiles": [_code(tile)] * 3}
             s_a, h_a = _open_hand(conc_ids, melds, [tile, tile], meld2)
             if h_a is not None and s_a <= s0:      # 不退向听（不劣）就碰
+                # ★ 2026-10-05（用户口径）：碰完之后**必须把剩下的第 4 张留住**（补杠种子）。
+                #   这里**不能**指望 `protected_tiles` —— 它的门槛是「浅态（≤1 向听）才保护」，
+                #   而 `n>=3` 的留杠碰常常发生在**深态**：真服 `a_2117008b5e35` b9 第 1 局
+                #   碰「中」后是 **3 向听** → `protected_tiles` 返回**空集** → 副露后的弃牌层
+                #   把刚留的那张「中」当孤张切了（**留杠白留**，而玄武弃的是 1t）。
+                #   所以在这里**直接把弃张算好**（显式 `hold={tile}`），照抄 `_v6_candidate`
+                #   正常碰/吃路径的绑法，用 `_forced_discard` 交给副露后的那一次弃牌。
+                dkeep = _quad_keep_discard(ctx, conc_ids, melds + [meld2],
+                                           [tile, tile], tile)
+                if dkeep is not None:
+                    ctx.v6._forced_discard = dkeep
+                    ctx.v6._forced_expect_melds = len(melds) + 1
                 return {"action": "peng", "tile": _code(tile)}
         return None                                # 碰后退向听 → 过（不白碰）
 
