@@ -35,6 +35,16 @@ TOKEN_FILE="${TOKEN_FILE:-comp_token.txt}"      # 与锦标赛共用（平台一
 POLICY="${POLICY:-smart8}"
 SERVER="${HZ_SERVER:-https://10.240.169.190:18080}"
 
+# ---- 冻结代码（默认开）----------------------------------------------------
+# 为什么：脚本每轮会重开会话，而会话 `import` 的是**当时工作区**的代码 —— 跑批期间改工作区
+# （调策略/修 bug/切分支）会从**下一轮**起悄悄改变行为，事后没法对账。
+# 故默认把 HEAD 打成一个**只读快照**再跑；令牌仍读工作区那份（轮换令牌要生效）。
+#   NO_FREEZE=1            → 旧行为：直接跑工作区（调试用）
+#   CODE_DIR=<目录>        → 复用已有目录（默认 dist/prod-<包日期>）
+#   默认优先用 dist/ 里**打好的包**（解压即跑）；没有包才现场从 HEAD 打一个
+NO_FREEZE="${NO_FREEZE:-0}"
+CODE_DIR="${CODE_DIR:-}"
+
 mkdir -p "$D"
 D="$(cd "$D" && pwd)"                 # 转绝对路径：脚本会 cd 到 ai/
 LOG="$D/run.log"
@@ -51,6 +61,57 @@ WIN_GAP_SECS="${WIN_GAP_SECS:-0}"     # 上一轮净分 > 0 时的轮间间隔�
 PENALTY_SECS="${PENALTY_SECS:-60}"    # 上一轮净分 ≤ 0 时的等待（取代上面那个间隔；=0 关闭该逻辑）
 
 cd "$AI_DIR" || { echo "找不到 $AI_DIR" >&2; exit 1; }
+ROOT="$(cd "$AI_DIR/.." && pwd)"
+
+# 令牌解析成**绝对路径**：快照里没有令牌（gitignore 排除），且会话 cwd 会切到快照里
+TOKEN_FILE="$(cd "$(dirname "$TOKEN_FILE")" && pwd)/$(basename "$TOKEN_FILE")"
+[ -f "$TOKEN_FILE" ] || { echo "找不到令牌文件 $TOKEN_FILE" >&2; exit 1; }
+
+if [ "$NO_FREEZE" = "1" ]; then
+  CODE_DIR="$AI_DIR"
+  SNAP_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo '?')-dirty(工作区)"
+else
+  if [ -z "$CODE_DIR" ]; then
+    # ★ 优先解压 dist/ 里**已打包过的**代码（用户 2026-10-05 口径：跑批别用工作区最新代码，
+    #   用打过包、可复现的那一份）。只有一个 dist 目录：包与解压出来的快照都放这儿。
+    PKG="$(ls -t "$ROOT"/dist/HangMahjong-AI-src-*.zip 2>/dev/null | grep -v withgit | head -1)"
+    [ -n "$PKG" ] || PKG="$(ls -t "$ROOT"/dist/HangMahjong-AI-src-*.zip 2>/dev/null | head -1)"
+    if [ -n "$PKG" ]; then
+      _pkg="$(basename "$PKG")"
+      CODE_DIR="$ROOT/dist/prod-$(echo "$_pkg" | sed 's/^HangMahjong-AI-src-//; s/\.zip$//')"
+      SNAP_COMMIT="pkg:${_pkg}"
+      # 同名的 prod 目录若已存在且来源就是这份包 → 直接复用（不重复解压，也保住你在里面放的东西）
+      if [ ! -f "$CODE_DIR/.from_pkg" ] || [ "$(cat "$CODE_DIR/.from_pkg" 2>/dev/null)" != "$_pkg" ]; then
+        rm -rf "$CODE_DIR" && mkdir -p "$CODE_DIR"
+        unzip -q "$PKG" -d "$CODE_DIR" || { echo "解压 $PKG 失败" >&2; exit 1; }
+        echo "$_pkg" > "$CODE_DIR/.from_pkg"
+      fi
+    else
+      # 没有现成包 → 现场从 HEAD 打一个（同样不含工作区未提交改动）
+      SNAP_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD)"
+      CODE_DIR="$ROOT/dist/frozen_${SNAP_COMMIT}_$(date '+%m%d_%H%M')"
+      if ! "$ROOT/package.sh" --extract "$CODE_DIR" >/dev/null; then
+        echo "⚠️  快照失败 → 退回工作区代码（$AI_DIR）" >&2
+        CODE_DIR="$AI_DIR"
+        SNAP_COMMIT="${SNAP_COMMIT}-snapfail"
+      fi
+    fi
+  else
+    CODE_DIR="$(cd "$CODE_DIR" && pwd)"
+    SNAP_COMMIT="$(cat "$CODE_DIR/COMMIT" 2>/dev/null || echo '?')"
+  fi
+  [ -d "$CODE_DIR/ai/hzbot" ] || { echo "快照目录不对（缺 ai/hzbot）: $CODE_DIR" >&2; exit 1; }
+fi
+
+if [ "${DRY_RUN:-0}" = "1" ]; then
+  echo "=== DRY_RUN 计划 ==="
+  echo "  代码（冻结）: $CODE_DIR"
+  echo "  快照 commit : $SNAP_COMMIT"
+  echo "  令牌        : $TOKEN_FILE"
+  echo "  策略        : $POLICY   日志: $LOG"
+  echo "  （未启动任何会话）"
+  exit 0
+fi
 
 # 兼容两种令牌文件：JSON 的 {role: token}，或**纯文本单令牌**（comp_token.txt 那种一行）
 _token() {
@@ -71,7 +132,7 @@ probe() {
           -H "Authorization: Bearer $(_token)" "$SERVER/api/me" 2>/dev/null)
   case "$code" in
     200) return 0 ;;
-    401|403) echo "令牌无效（HTTP $code）——请更新 $TOKEN_FILE" >&2; return 2 ;;
+    401|403) echo "令牌无效（HTTP ${code}）——请更新 $TOKEN_FILE" >&2; return 2 ;;
     *) return 1 ;;
   esac
 }
@@ -85,11 +146,11 @@ run_one_session() {
   #   （2026-09-15 两次踩过）。
   if [ "${PROTECT_SESSION:-1}" = "1" ]; then
     ( trap '' TERM
-      exec /usr/bin/caffeinate -dims "$PY" -m hzbot.main_free \
+      cd "$CODE_DIR/ai" && exec /usr/bin/caffeinate -dims "$PY" -m hzbot.main_free \
         --tokens "$TOKEN_FILE" --policy "$POLICY" ) >> "$LOG" 2>&1 &
   else
-    /usr/bin/caffeinate -dims "$PY" -m hzbot.main_free \
-        --tokens "$TOKEN_FILE" --policy "$POLICY" >> "$LOG" 2>&1 &
+    ( cd "$CODE_DIR/ai" && exec /usr/bin/caffeinate -dims "$PY" -m hzbot.main_free \
+        --tokens "$TOKEN_FILE" --policy "$POLICY" ) >> "$LOG" 2>&1 &
   fi
   local pid=$! last=0 stall=0 size
   while kill -0 "$pid" 2>/dev/null; do
@@ -122,7 +183,7 @@ on_stop() {
 }
 trap on_stop TERM INT
 
-echo "================ 连续对战启动 $(date '+%F %T') · commit=$(git -C "$AI_DIR/.." rev-parse --short HEAD) · policy=$POLICY · 上限 ${MAX_HOURS}h ================" >> "$LOG"
+echo "================ 连续对战启动 $(date '+%F %T') · commit=${SNAP_COMMIT} · code=${CODE_DIR} · policy=$POLICY · 上限 ${MAX_HOURS}h ================" >> "$LOG"
 
 while :; do
   [ -f "$STOP" ] && { echo "================ 检测到 STOP：不再开新轮（已完成 $round 轮）$(date '+%F %T') ================" >> "$LOG"; break; }
