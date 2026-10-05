@@ -1170,7 +1170,7 @@ HZ_SEVEN_GUARD=1  python -m hzbot.eval.bench ...   # 恢复护七对闸门（默
 # mortal A/B（hzbot-mortal env）
 /opt/miniconda3/envs/hzbot-mortal/bin/python -m hzbot.eval.bench --n 600 --seats smart4 smart3 smart3 smart3 --jobs 1
 
-# 自由对战（全局 token；默认 smart3）
+# 自由对战（令牌与锦标赛共用 comp_token.txt；默认 smart8）
 python -m hzbot.main_free --token <全局token>
 POLICY=smart8 ./run_free_forever.sh logs/free_smart8_$(date '+%m%d_%H%M')   # 连续轮守护（当前主力验证臂）
 

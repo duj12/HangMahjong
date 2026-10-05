@@ -413,14 +413,17 @@ class HuCfg:
     # 爆头态（pb）+ 白≥3 的「飘进张」门槛（不含白口径见 `piao_draw_count`）。
     # 2026-10-04：14 → 10 —— 该子集错手 8/20 → 4/20；14 会挡掉
     # 「活墙 43 / 飘进张 12」这类玄武实际弃胡的手。
-    piao_draw_min: int = 10
+    piao_draw_min: int = 7
     # **飘张下限（保险，2026-10-04 用户口径：这一条刻意不对齐玄武）**：
     # 爆头态弃胡**不是免费的** —— 弃胡要等下一巡，中间三家各摸一次，任何一家先自摸
     # 就把这手胡吞掉。飘进张只剩 ≤ 此值时，等到的那个 ×2 几乎不会发生，
     # 不值得拿确定的胡去换。玄武在这档照样弃胡（白2 他弃胡 31 手里飘进张低到 3），
     # 但那是他的口径，我们宁可偏离也要收下已经到手的爆头。
-    # `飘进张 <= 此值` → 直接胡。**`-1` 才是关闭**（`0` 仍有意义：飘进张=0 时纯冒险）。
+    # `飘进张 <= 此值` → 直接胡（**白≥3** 用这个）。**`-1` 才是关闭**。
     piao_draw_floor: int = 4
+    # ★ 2026-10-05（用户口径）：**白=2 专用**的飘张下限（3）—— 白只有 2 张时飘进张更难得，
+    #   门槛压低一档（4→3）；超过它就交给活墙门（`baotou_w2_wall`）。
+    piao_floor_w2: int = 3
     # 非爆头 k1（白=2）的不含白爆头进张门槛。
     # ⚠️ 2026-10-04 **试过 12 → 14，已回退**：全量判胡靶子 652 手上分歧总数**一动不动**
     # （39/652），只翻转 1 手；且按 F1 扫二维门，(活墙44, 摸张12) = 0.500 是**全扫最优**，
@@ -439,8 +442,9 @@ def hu_cfg() -> HuCfg:
         piao_wall=_env_int("HZ_HU_PIAO_WALL", 4),
         early_wall=_env_int("HZ_HU_EARLY_WALL", 44),
         piao_early_wall=_env_int("HZ_HU_PIAO_EARLY_WALL", 30),
-        piao_draw_min=_env_int("HZ_PIAO_DRAW_MIN", 10),
+        piao_draw_min=_env_int("HZ_PIAO_DRAW_MIN", 7),
         piao_draw_floor=_env_int("HZ_HU_PIAO_FLOOR", 4),
+        piao_floor_w2=_env_int("HZ_HU_PIAO_FLOOR_W2", 3),
         baotou_w2_wall=_env_int("HZ_HU_BAOTOU_W2_WALL", 44),
         k1_draw_min=_env_int("HZ_K1_DRAW_MIN", 12),
         k1_min_white=_env_int("HZ_K1_MIN_WHITE", 3),
@@ -588,9 +592,10 @@ def hu_decision_ex(ctx, cfg: HuCfg | None = None, pick=None, k1_veto=None):
         # **飘张下限（保险，不对齐玄武）**：弃胡不是免费的 —— 爆头虽"摸任意即胡"，
         # 但弃胡要**等下一巡**，中间三家各摸一次，任何一家先自摸就把这手胡吞掉。
         # 飘进张只剩几张时，等到的那个 ×2 几乎不会发生，纯拿确定的胡去换它（用户 2026-10-04）。
-        if cnt <= cfg.piao_draw_floor:
+        _floor = cfg.piao_floor_w2 if n_white == 2 else cfg.piao_draw_floor
+        if cnt <= _floor:
             return "hu", (f"摸前已爆头（白 {n_white}），但飘进张只剩 {cnt} ≤ "
-                          f"{cfg.piao_draw_floor}：等到的 ×2 基本不会发生，"
+                          f"{_floor}（白{n_white} 档的下限）：等到的 ×2 基本不会发生，"
                           f"不拿已经到手的胡去换 → 直接胡")
         if n_white == 2:
             if live >= cfg.baotou_w2_wall:
