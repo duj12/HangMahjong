@@ -74,18 +74,22 @@ else
   if [ -z "$CODE_DIR" ]; then
     # ★ 优先解压 dist/ 里**已打包过的**代码（用户 2026-10-05 口径：跑批别用工作区最新代码，
     #   用打过包、可复现的那一份）。只有一个 dist 目录：包与解压出来的快照都放这儿。
-    PKG="$(ls -t "$ROOT"/dist/HangMahjong-AI-src-*.zip 2>/dev/null | grep -v withgit | head -1)"
+    # 生产用**带 .git 的那份包**（用户 2026-10-05 指定）：快照里自带版本历史，
+    # 于是能直接报出精确 commit，也能在快照里 diff/查历史。没有才退到不带 git 的包。
+    PKG="$(ls -t "$ROOT"/dist/HangMahjong-AI-src-*-withgit.zip 2>/dev/null | head -1)"
     [ -n "$PKG" ] || PKG="$(ls -t "$ROOT"/dist/HangMahjong-AI-src-*.zip 2>/dev/null | head -1)"
     if [ -n "$PKG" ]; then
       _pkg="$(basename "$PKG")"
       CODE_DIR="$ROOT/dist/prod-$(echo "$_pkg" | sed 's/^HangMahjong-AI-src-//; s/\.zip$//')"
-      SNAP_COMMIT="pkg:${_pkg}"
       # 同名的 prod 目录若已存在且来源就是这份包 → 直接复用（不重复解压，也保住你在里面放的东西）
       if [ ! -f "$CODE_DIR/.from_pkg" ] || [ "$(cat "$CODE_DIR/.from_pkg" 2>/dev/null)" != "$_pkg" ]; then
+        chmod -R u+w "$CODE_DIR" 2>/dev/null      # 包内 .git 的对象是只读，先放开再删
         rm -rf "$CODE_DIR" && mkdir -p "$CODE_DIR"
         unzip -q "$PKG" -d "$CODE_DIR" || { echo "解压 $PKG 失败" >&2; exit 1; }
         echo "$_pkg" > "$CODE_DIR/.from_pkg"
       fi
+      # ★ 取 commit 必须在**解压之后**（先前写在解压前，目录还不存在 → 恒退回包名）
+      SNAP_COMMIT="$(git -C "$CODE_DIR" rev-parse --short HEAD 2>/dev/null || echo "pkg:${_pkg}")"
     else
       # 没有现成包 → 现场从 HEAD 打一个（同样不含工作区未提交改动）
       SNAP_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD)"

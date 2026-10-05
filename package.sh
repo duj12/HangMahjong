@@ -45,7 +45,8 @@ fi
 
 # ---- 出 zip ----
 mkdir -p "$OUT_DIR"
-ZIP="$OUT_DIR/HangMahjong-AI-src-$(date +%Y%m%d)$([ "$WITH_GIT" = "1" ] && echo -withgit).zip"
+# 包名带 commit id（用户 2026-10-05）：一眼能看出是哪个提交打的
+ZIP="$OUT_DIR/HangMahjong-AI-src-$(date +%Y%m%d)-${COMMIT}$([ "$WITH_GIT" = "1" ] && echo -withgit).zip"
 rm -f "$ZIP"                                  # ⚠️ 必须删：`zip` 对已存在的包是**追加**不是重建
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
