@@ -316,7 +316,25 @@ class Client:
         主循环再也转不动（实测 0914 夜場冻结期那两桌触发 `心跳僵死 60s/74s`）。
         现在超时即抛 `ApiError(0)`，让上层退避重试 —— 宁可少打一次，不可全局僵死。
         """
-        to = self.default_timeout if timeout is None else timeout
+        # ★ 2026-10-05：`timeout` 传 **float** 时，语义是「**读**超时」（调用方只想说
+        #   "这段时间没事件就算了"），但 httpx 收到 float 会包成 `Timeout(t)` ——
+        #   **connect/read/write/pool 四个一起变 t**。于是短拉的 pool 超时被压到
+        #   1.5s（`_poll_short` 默认）甚至 0.6s（`_CURSOR_BACKFILL_SECS`），
+        #   而客户端默认 pool 是 45s ⇒ **池子一忙，短拉立刻 PoolTimeout**；
+        #   `_poll_short` 又把它当"没有新事件"静默吞掉 ⇒ 该桌什么都收不到 ⇒ **服务端摸切**。
+        #   真服 2026-10-05 16:58 房 `a_fe5b96a46092`：一分钟内 10 桌集体失联、
+        #   提交 62/min → 1/min、代打 27/min，PoolTimeout 累计 100。
+        #   ⚠️ **urgent（动作 POST）不采用这套** —— 出牌窗只有 3s，给它 45s 的 pool 等待
+        #   毫无意义（等到也丢窗），保持原样（float 全套）。
+        if timeout is None:
+            to = self.default_timeout
+        elif urgent or isinstance(timeout, httpx.Timeout):
+            to = timeout
+        else:
+            to = httpx.Timeout(timeout,
+                               connect=self.default_timeout.connect,
+                               write=self.default_timeout.write,
+                               pool=self.default_timeout.pool)
         if not urgent:
             t0 = time.monotonic()
             try:
