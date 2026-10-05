@@ -5,10 +5,10 @@
         --out-dir docs/xuanwu [--rooms <逗号分隔>] [--max-shanten 1] [--examples 12]
 
 三类（用户 2026-10-03 口径）：
-  1. `1_claim.md`  **副露选择**：要/不要、吃/碰/杠的选择、以及**同一副露但切张不同**
-     —— 后者必须补「切后进张数」（用**副露之后**的手牌算；工具自带的 `_efficiency`
-     对副露记录用的是吃前手牌，口径不对，见 `_claim_efficiency`）。
-  2. `2_hu_gang.md` **判胡/弃胡 + 杠**：与前两类分开，便于单独盯危险方向。
+  1. `1_claim.md`  **副露选择**：要/不要、吃/碰/杠的选择、**同一副露但切张不同**
+     （后者必须补「切后进张数」，用**副露之后**的手牌算），
+     **外加「附：杠」小节** —— 玄武有刻子（≥3 张）却只碰不杠的全部窗口（用户 2026-10-05）。
+  2. `2_hu.md` **判胡/弃胡**：单独一份，便于盯「他胡·我们弃胡」这个危险方向。
   3. `3_discard.md` **摸牌后切牌**：只收拢到 `--max-shanten`（默认 1）向听之内。
 
 复用 `tools/replay_compare` 的加载 / 回放 / 比较 / 渲染，不重写一遍牌谱解析。
@@ -19,7 +19,10 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import hashlib
 import io
+import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -104,10 +107,10 @@ def _claim_efficiency(rec, act, pick, pub):
     return _eff(hand, melds, pub, pick)
 
 
-def _render(rec, v3_act, v3_pick, pub, extra: str = "") -> str:
+def _render(rec, v3_act, v3_pick, pub, extra: str = "", same: bool = False) -> str:
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc.report(rec, v3_act, v3_pick, pub, False, False, base="smart8")
+        rc.report(rec, v3_act, v3_pick, pub, False, same, base="smart8")
         if extra:
             print(extra)
     return buf.getvalue()
@@ -118,6 +121,86 @@ def _table(rows: list[tuple], head: tuple) -> str:
     for r in rows:
         out.append("| " + " | ".join(str(x) for x in r) + " |")
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------- 决策缓存
+# 全量跑一次 = 16,380 个决策点 × ~40ms ≈ 11 分钟的**策略求值**（瓶颈），而其中绝大部分
+# 在「只改渲染/分类」时是**纯重复计算**。这里把 `v3_decide` 的结果按
+# **(策略代码指纹, 决策点指纹)** 落盘 —— 代码没变就直接读缓存，改文档 25 分钟 → 秒级。
+#   `HZ_DIFF_CACHE=0` 关闭（消融/调试上怀疑缓存时用）。
+# ⚠️ 只对**确定性策略**安全。smart8 的弃牌链末端是 `max(band, key=...)` + 确定性打分，
+#    无随机；若将来接带随机流的策略（如 v5 的平手随机），用前先确认或直接关缓存。
+_CACHE_DIR = pathlib.Path("logs/_scratch/_decide_cache")
+_CACHE: dict = {}
+_CACHE_FILE: pathlib.Path | None = None
+_DIRTY = 0
+
+
+def _code_fp() -> str:
+    """**代码指纹**：把整条决策链路的源码一起哈希（`hzbot/**` + 两个工具）。
+
+    宁可多失效（改个注释也重算），**不可复用错的结果** —— 一旦漏掉某个影响决策的文件，
+    缓存会悄悄给出过期答案，那比慢 25 分钟糟得多。
+    """
+    h = hashlib.sha1()
+    root = pathlib.Path(__file__).resolve().parents[1]           # ai/
+    for pat in ("hzbot/**/*.py", "tools/replay_compare.py", "tools/xuanwu_diff_docs.py"):
+        for p in sorted(root.glob(pat)):
+            h.update(p.name.encode())
+            h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def _rec_fp(rec) -> str:
+    """**决策点指纹** = 整个 `rec` 的规范化 JSON。
+
+    它含 `others`（四家的副露/河/暗牌），而 `visible` 正是从那里推出来的 ——
+    所以覆盖了决策真正读到的全部输入（手牌/副露/墙/庄闲/抓打圈/链…）。
+    """
+    return hashlib.sha1(json.dumps(rec, sort_keys=True, ensure_ascii=False,
+                                   default=str).encode()).hexdigest()
+
+
+def _cache_load():
+    global _CACHE_FILE
+    if os.environ.get("HZ_DIFF_CACHE", "1") == "0":
+        return
+    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _CACHE_FILE = _CACHE_DIR / f"{_code_fp()}.json"
+    if _CACHE_FILE.exists():
+        try:
+            _CACHE.update(json.loads(_CACHE_FILE.read_text()))
+        except Exception:                                        # noqa: BLE001
+            _CACHE.clear(); _CACHE_FILE = None                   # 坏了就当没有
+    print(f"决策缓存：{len(_CACHE)} 条命中可用"
+          f"（{_CACHE_FILE.name if _CACHE_FILE else '已关闭'}）")
+
+
+def _cache_save():
+    if _CACHE_FILE is None:
+        return
+    try:
+        _CACHE_FILE.write_text(json.dumps(_CACHE, ensure_ascii=False))
+    except Exception:                                            # noqa: BLE001
+        pass
+
+
+def _decide(rec, policy):
+    """`replay_compare.v3_decide` 的**带缓存版** —— 返回值与它逐字节相同。"""
+    global _DIRTY
+    if _CACHE_FILE is None:
+        return rc.v3_decide(rec, policy)
+    k = _rec_fp(rec)
+    hit = _CACHE.get(k)
+    if hit is not None:
+        return hit[0], hit[1]
+    v = rc.v3_decide(rec, policy)
+    _CACHE[k] = [v[0], v[1]]
+    _DIRTY += 1
+    if _DIRTY % 2000 == 0:                       # 跑一半崩了也别全丢
+        _cache_save()
+    return v
+
 
 
 # ---------------------------------------------------------------- 判胡点补料
@@ -156,7 +239,7 @@ def _hu_extra(rec, policy) -> str:
     # "胡"/"弃胡"（传裸 "hu" 会 `AttributeError: 'str' has no 'get'`）—— 这里按
     # `v3_decide` 的同款映射转一道再比，只比**动作类别**（弃张差异不在这条线上）。
     dec_kind = "胡" if dec == "hu" else "弃胡"
-    v3_act, _p = rc.v3_decide(rec, policy)
+    v3_act, _p = _decide(rec, policy)
     same = rc._fmt_act(v3_act, rec) == dec_kind
     out = [f"  　摸到 {rec.get('drawn') or '—'}"
            f" · 摸前已爆头 {'是' if ctx.pending_baotou else '否'}"
@@ -232,6 +315,7 @@ def main(argv=None) -> int:
     if not rooms:
         print("没有房间 id 可扫")
         return 1
+    _cache_load()
     print(f"扫 {len(rooms)} 个房间，找 「{args.name}」（基准 {args.policy}）…")
     plan = []
     for room in rooms:
@@ -277,13 +361,13 @@ def main(argv=None) -> int:
     n_scope_drop = 0
     for rec in recs:
         pub = _pub_of(rec)
-        v3_act, v3_pick = rc.v3_decide(rec, policy)
+        v3_act, v3_pick = _decide(rec, policy)
         act_act = rc._actual_act(rec)
         base = rc._base_kind(v3_act, rec)
         kind = rec["kind"]
         # ⚠️ `rec["kind"]` 只有 draw/claim/pass —— **判胡点与杠都在 draw 里**，
         # 必须按 `_base_kind()`（= 基准这一步实际选的动作）分流，否则判胡会被
-        # 当成「摸牌后切牌」、还会被向听门收掉（2026-10-03 踩过：2_hu_gang 判胡 0 例）。
+        # 当成「摸牌后切牌」、还会被向听门收掉（2026-10-03 踩过：判胡 0 例）。
         if kind in ("claim", "pass"):
             cls = "claim"
         elif base in ("hu", "gang"):
@@ -386,12 +470,58 @@ def main(argv=None) -> int:
                              f"对方 向听{b[0]} 进张{b[1]} → {tag}"
                              f"\n  　候选张已现数 : {' / '.join(seen)}")
             lines.append(_render(rec, v3_act, v3_pick, pub, extra))
+
+    # ---- 文档 1 附：杠 ·「有刻子却只碰不杠」----
+    # 口径（用户 2026-10-05）：**玄武手里已有 ≥3 张被提出张**（= 已满足明杠条件），
+    # 而他那一手**只碰、没杠** —— 这类窗口**全额列出**（不只分歧），
+    # 供「留杠（暗刻 + 第 4 张走碰留杠）/ 杠时机」两条口径校准。
+    # ⚠️ 为什么单列：明杠是**一次性动作**（面子立即成型、牌就没了），而「碰下来留着
+    # 第 4 张走 k1 爆头」是另一条路 —— 两者只有在这种局面上分岔。
+    only_peng = []
+    for rec in recs:
+        if rec["kind"] != "claim":
+            continue
+        if (rec.get("actual_action") or {}).get("action") != "peng":
+            continue                                # 只看「实际碰了」
+        tile = rec.get("tile")
+        if not tile or list(rec["hand"]).count(tile) < 3:
+            continue                                # 手里不到 3 张 → 本来就不能明杠
+        only_peng.append(rec)
+    lines.append("\n## 附：杠\n")
+    lines.append("### A. 玄武有刻子（≥3 张）却**只碰不杠**\n")
+    rows = []
+    for rec in only_peng:
+        v3_act, v3_pick = _decide(rec, policy)
+        pub = _pub_of(rec)
+        ours = rc._fmt_act(v3_act, rec) if v3_act is not None else "过"
+        # ⚠️ `_fmt_act` 返回**带牌名**的串（"碰 2b"），不能直接和 "碰" 比 ——
+        #    必须只比动作类别（与 `_claim_sub` 同款写法）。第一版就是这么栽的：
+        #    43/43 全被判成分歧、且渲染全标 ❌。
+        div = ours.split(" ")[0] != "碰"
+        rows.append((rec, v3_act, v3_pick, pub, div))
+    nd = sum(1 for r in rows if r[4])
+    lines.append(f"共 **{len(rows)}** 处：玄武手里有 3 张及以上被提出张、够明杠，却只碰。"
+                 f"其中**我们没跟着碰**（= 分歧）**{nd}** 处。\n")
+    for rec, v3_act, v3_pick, pub, div in rows[:args.examples]:
+        lines.append(_render(rec, v3_act, v3_pick, pub, "", same=not div))
+    if len(rows) > args.examples:
+        lines.append(f"\n> ⚠️ 仅展示前 {args.examples}/{len(rows)} 处，其余同类略。\n")
+
+    # B. 反方向：**我们杠 · 玄武没杠**。
+    # 这类原来在 `2_hu_gang.md` 的「杠（我们与他不同）」子类里；杠挪到本附录后
+    # 必须显式承载，否则它们**两份文档都不收**（2026-10-05 实测漏 3 处）。
+    gang_diff = [x for x in buckets["hu_gang"] if rc._base_kind(x[1], x[0]) == "gang"]
+    lines.append(f"\n### B. 我们**杠** · 玄武没杠（{len(gang_diff)} 处）\n")
+    if not gang_diff:
+        lines.append("（本批无）\n")
+    for rec, v3_act, v3_pick, act_act, pub in gang_diff[:args.examples]:
+        lines.append(_render(rec, v3_act, v3_pick, pub))
+    if len(gang_diff) > args.examples:
+        lines.append(f"\n> ⚠️ 仅展示前 {args.examples}/{len(gang_diff)} 处，其余同类略。\n")
     (out / "1_claim.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # ---- 文档 2：判胡 / 杠 ----
-    hg = buckets["hu_gang"]
-    hg_hu = [x for x in hg if rc._base_kind(x[1], x[0]) == "hu"]
-    hg_gang = [x for x in hg if rc._base_kind(x[1], x[0]) == "gang"]
+    # ---- 文档 2：判胡（杠已挪到 `1_claim.md` 的「附：杠」小节）----
+    hg_hu = [x for x in buckets["hu_gang"] if rc._base_kind(x[1], x[0]) == "hu"]
     sub2 = collections.Counter()
     for rec, v3_act, v3_pick, act_act, pub in hg_hu:
         ours = rc._fmt_act(v3_act, rec)
@@ -402,25 +532,21 @@ def main(argv=None) -> int:
             sub2["他胡·我们弃胡 ⚠"] += 1
         else:
             sub2["双方都弃胡·切张不同"] += 1
-    sub2["杠（我们与他不同）"] = len(hg_gang)
-    lines = [head.format(title="玄武-2346 vs smart8：② 判胡 / 杠 差异",
-                         extra="\n> ⚠️ 「他胡·我们弃胡」是**危险方向**（丢番/丢胡），优先看。\n")]
+    lines = [head.format(title="玄武-2346 vs smart8：② 判胡差异",
+                         extra="\n> ⚠️ 「他胡·我们弃胡」是**危险方向**（丢番/丢胡），优先看。\n"
+                               "> **杠**的差异在 [1_claim.md](1_claim.md) 的「附：杠」小节。\n")]
     lines.append("## 汇总\n")
     lines.append(_table([(k, v) for k, v in sub2.most_common()], ("子类", "分歧数")))
     for name in sub2:
-        if name.startswith("杠"):
-            picked, total = hg_gang[:args.examples], len(hg_gang)
-        else:
-            pick_all = [x for x in hg_hu if _hu_sub(x) == name]
-            total, picked = len(pick_all), pick_all[:args.examples]
+        pick_all = [x for x in hg_hu if _hu_sub(x) == name]
+        total, picked = len(pick_all), pick_all[:args.examples]
         lines.append(f"\n## {name}（{total} 例，展示 {len(picked)}）\n")
         if total > len(picked):
             lines.append(f"> ⚠️ 仅展示前 {len(picked)}/{total} 例，其余同类略。\n")
         for rec, v3_act, v3_pick, act_act, pub in picked:
-            extra = _hu_extra(rec, policy) if rc._base_kind(v3_act, rec) == "hu" else ""
-            lines.append(_render(rec, v3_act, v3_pick, pub, extra))
+            lines.append(_render(rec, v3_act, v3_pick, pub, _hu_extra(rec, policy)))
     lines += _hu_timing_lines(recs, args.name, args.examples)
-    (out / "2_hu_gang.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out / "2_hu.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # ---- 文档 3：摸牌后切牌（<=max_shanten 向听）----
     disc = buckets["discard"]
@@ -449,12 +575,13 @@ def main(argv=None) -> int:
             lines.append(_render(rec, v3_act, v3_pick, pub))
     (out / "3_discard.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    print(f"已写出 {out}/1_claim.md · 2_hu_gang.md · 3_discard.md")
+    _cache_save()
+    print(f"已写出 {out}/1_claim.md · 2_hu.md · 3_discard.md")
     return 0
 
 
 def _hu_timing_lines(recs, name, examples) -> list:
-    """2_hu_gang 的两节附录（用户 2026-10-04 提的两个问题）：
+    """`2_hu.md` 的两节附录（用户 2026-10-04 提的两个问题）：
 
     ① 判胡/弃胡时**他在这桌的积分** —— 是不是负分就更倾向弃胡等大的？
     ② 他**先弃胡**之后再一次选胡的时机 —— 跟**别人副露**有没有关系？
