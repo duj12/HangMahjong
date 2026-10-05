@@ -77,6 +77,13 @@ ORDER = ids2codes(range(34))
 IDX = {c: i for i, c in enumerate(ORDER)}
 ROOM_RE = re.compile(r"\b([at]_[0-9a-f]{12})\b")
 WALL_AFTER_DEAL = 83          # 136 − 4×13
+# 牌底死牌（发牌后扣死、不参与摸牌）。**引擎口径的活墙 = 墙余 − TAIL**。
+# ★ 2026-10-05：提成常量 —— 此前 `tail=20` 在构造 ctx 的三处**硬编码**，
+#   而报告表头那句 `活墙 {rec['wall']}` **忘了减它**，于是同一个词「活墙」
+#   在一条记录里出现两个数（表头 54 / 详情 34）、跨记录看还会"上下跳"
+#   （不同房的墙余本来就不一样，读起来像墙变多了）。
+#   现在四处共用本常量，标签与 ctx 不可能再对不上。
+TAIL = 20
 
 
 # ---------------------------------------------------------------- 取数
@@ -436,7 +443,7 @@ def hu_ctx_of(rec, pub=None):
         before.remove(drawn)
     return HuCtx(conc14=tuple(parse(list(hand))), melds=tuple(melds),
                  pending_baotou=bool(before) and win_any_draw(before, melds),
-                 visible=tuple(pub), wall_remaining=rec["wall"], tail=20,
+                 visible=tuple(pub), wall_remaining=rec["wall"], tail=TAIL,
                  catch_play=rec.get("catch", False),
                  drawn_white=rec.get("drawn_white", False),
                  is_dealer=(rec.get("dealer", -1) == rec["seat"]),
@@ -474,7 +481,7 @@ def v3_decide(rec, policy):
             return ({"action": "弃胡", "kind": "hu"}, ids2codes([d])[0] if d is not None else None)
         if rec.get("gangs"):
             gc = GangCtx(conc=tuple(hand), melds=tuple(melds), visible=tuple(pub),
-                         wall_remaining=rec["wall"], tail=20,
+                         wall_remaining=rec["wall"], tail=TAIL,
                          catch_play=rec.get("catch", False),
                          candidates=tuple((k, t) for k, t in rec["gangs"]))
             try:
@@ -490,7 +497,7 @@ def v3_decide(rec, policy):
     discarder = rec.get("discarder", -1)
     ctx = ClaimCtx(conc=tuple(rec["pre"]), melds=tuple(rec["pre_melds"]),
                    tile=parse([rec["tile"]])[0], visible=tuple(pub),
-                   wall_remaining=rec["wall"], tail=20, catch_play=rec["catch"],
+                   wall_remaining=rec["wall"], tail=TAIL, catch_play=rec["catch"],
                    up_player=(discarder + 1) % 4 == rec["seat"],
                    chi_count=rec["chi_count"], is_dealer=is_dealer)
     policy._forced_discard = None
@@ -720,7 +727,10 @@ def report(rec, v3_act, v3_pick, pub, show_hands, same, base="基准"):
         label = f"副露窗口（座{rec.get('discarder')} 打 {rec['tile']}）· 实际没要"
     print(f"\n── 房 {rec.get('room', '?')} · {rec['game']} · 第{rec['round']}局 · "
           f"{label} · {'一致' if same else '★分歧'} ──")
-    print(f"  活墙 {rec['wall']} · "
+    # ★ 2026-10-05：此前这里印的是 `活墙 {rec['wall']}` —— **少减了牌底**。
+    # `rec['wall']`（= `WALL_AFTER_DEAL − 摸牌数`）是**墙余**，引擎口径的活墙还要减
+    # `TAIL`(20)。同一个词两种口径 ⇒ 同一条记录里「活墙」出现两个数、跨记录看还像墙变多。
+    print(f"  墙余 {rec['wall']}（活墙 {rec['wall'] - TAIL}）· "
           f"{'庄家' if rec.get('dealer') == rec['seat'] else '闲家'} · "
           f"抓打圈 {'是' if rec.get('catch') else '否'}")
     print(f"  {rec['name']}(座{rec['seat']}) 暗牌[{len(rec['hand'])}] {fmt_tiles(rec['hand'])}")
