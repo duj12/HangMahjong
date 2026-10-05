@@ -99,13 +99,17 @@ class HuChainCoreTest(unittest.TestCase):
         """**2026-10-04 新增**：爆头 + **2 白** —— 早旬(活墙>=44)才摸切等，非早旬直接胡。
 
         原来 2 白一律胡；玄武在活墙>=44 时该档 15/15 全弃胡（见 docs/XUANWU_ALIGN.md）。
-        ⚠️ 同时**关掉飘张下限**（`HZ_HU_PIAO_FLOOR=-1`），否则这手飘进张=0 会被保险先拦下。
+        ⚠️ 同时**关掉飘张下限**，否则这手飘进张=0 会被保险先拦下。
+        ⚠️ 2026-10-05：飘张下限**按白数分档**（白=2 用 `piao_floor_w2`，见 `HZ_HU_PIAO_FLOOR_W2`），
+        所以**两个开关都要关**（只关旧的那个，白=2 仍会被新下限拦成「直接胡」——
+        本用例 2026-10-05 正是这么红的）。
         """
         hand = "5w7b白白6w5t6t4t5b5b9t"
         vis = {0: 3, 1: 3, 5: 1, 7: 2, 9: 3, 10: 3, 11: 1, 12: 1, 15: 1, 17: 1,
                18: 2, 19: 1, 20: 1, 21: 1, 23: 1, 24: 1, 26: 1, 28: 4, 29: 2,
                30: 2, 32: 2}
-        with patch.dict(os.environ, {"HZ_HU_PIAO_FLOOR": "-1"}):
+        with patch.dict(os.environ, {"HZ_HU_PIAO_FLOOR": "-1",
+                                     "HZ_HU_PIAO_FLOOR_W2": "-1"}):
             early = _ctx(hand, melds=(_meld("peng", "1w1w1w"),), wall=70,
                          drawn="9t", visible=vis, pb=True)    # 活墙 50 >= 44 → 等
             self.assertEqual(_act(hu_decision(early)), "pass")
