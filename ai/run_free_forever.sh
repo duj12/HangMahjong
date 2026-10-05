@@ -45,6 +45,10 @@ SERVER="${HZ_SERVER:-https://10.240.169.190:18080}"
 NO_FREEZE="${NO_FREEZE:-0}"
 CODE_DIR="${CODE_DIR:-}"
 
+# 相对日志路径按 **ai/** 解析（文档里的用法都是 `cd ai && ./run_free_forever.sh logs/x`）；
+# 不这么写的话，从仓库根调用会把日志落在 `<仓库根>/logs/` 而不是 `ai/logs/`，
+# `stop_free.sh` 的"自动挑最近 free_* 目录"就会找不到它。
+case "$D" in /*) ;; *) D="$AI_DIR/$D" ;; esac
 mkdir -p "$D"
 D="$(cd "$D" && pwd)"                 # 转绝对路径：脚本会 cd 到 ai/
 LOG="$D/run.log"

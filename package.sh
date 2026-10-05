@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# 打包"完整可运行源码"（提交物 / 跑批冻结快照，两用）。
+# 打包"完整可运行源码"（易网提交物 / 跑批冻结快照，两用）。
 #
-#   ./package.sh                       # 出 dist/HangMahjong-AI-src-<YYYYMMDD>.zip
-#   ./package.sh --extract <目录>       # 只解压快照到 <目录>（供 run_free_forever.sh 冻结运行）
-#   ./package.sh --out <目录>           # 指定 zip 输出目录（默认 dist/）
+#   ./package.sh                                # 出带 git 的包（默认，用户 2026-10-05 口径：
+#                                               #   易网提交与生产跑批**都用带 git 的那份**）
+#   ./package.sh --no-git                       # 只要干净源码（不带 .git；一般用不到）
+#   ./package.sh --extract <目录>                # 只解压快照到 <目录>（供 run_free_forever.sh 冻结运行）
+#   ./package.sh --out <目录>                    # 指定 zip 输出目录（默认 dist/）
 #
 # 三条设计要点：
 #   1. **只打 git 已跟踪文件** ⇒ 令牌(`comp_token.txt`)/`tokens_*.json`/`logs/`/`bugs/`
@@ -17,10 +19,11 @@ ROOT="$(pwd)"
 
 EXTRACT=""
 OUT_DIR="dist"
-WITH_GIT="${WITH_GIT:-0}"
+WITH_GIT="${WITH_GIT:-1}"      # 默认**带 git**（提交与生产共用同一份）
 while [ $# -gt 0 ]; do
   case "$1" in
     --with-git) WITH_GIT=1; shift ;;
+    --no-git)   WITH_GIT=0; shift ;;
     --extract) EXTRACT="${2:-}"; shift 2 ;;
     --out)     OUT_DIR="${2:-}"; shift 2 ;;
     -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
