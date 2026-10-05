@@ -112,6 +112,19 @@ POLICY=smart8 nohup ./run_free_forever.sh logs/free_mysession >/dev/null 2>&1 &
 | `MAX_HOURS` | `12` | 兜底时长上限 |
 | `STALL_SECS` | `180` | 看门狗：日志多久无增长即判卡死、重开会话 |
 
+**打包与冻结运行**（跑批改代码不再影响正在跑的那一轮）：
+
+```bash
+cd .. && ./package.sh          # 出 dist/HangMahjong-AI-src-<日期>-<commit>-withgit.zip（默认带 .git）
+                               #   --no-git 只要干净源码；--extract <目录> 只解压
+```
+
+`run_free_forever.sh` **默认就跑 dist 里最新那份包解压出来的代码**
+（`dist/prod-<日期>-<commit>-withgit/`，同包已解压则复用），工作区的未提交改动**不会**影响它；
+令牌仍读工作区 `ai/comp_token.txt`（轮换令牌照常生效）。启动日志首行会记
+`commit=<sha> · code=<快照目录>`，事后可对账。要跑工作区代码（调试）加 `NO_FREEZE=1`；
+指定别的快照用 `CODE_DIR=<目录>`；只看计划不启动用 `DRY_RUN=1`。
+
 ### 策略开关（环境变量，全部可选）
 
 | 变量 | 默认 | 作用 |
@@ -123,6 +136,7 @@ POLICY=smart8 nohup ./run_free_forever.sh logs/free_mysession >/dev/null 2>&1 &
 | `HZ_V8_BAND` | `0` | v8 弃牌主键链的容差带宽（单位=张） |
 | `HZ_V8_SHAPE`/`HZ_V8_BLOCKS`/`HZ_V8_CONNECT`/`HZ_V8_BAOTOU` | 均开 | v8 链上各维度（消融用） |
 | `HZ_NET_TAIL` | `20` | 覆盖牌底死牌数（规则恒为 20，仅对拍/回滚用） |
+| `HZ_WALL_RESYNC_DRAWS` | `40` | 每消耗这么多张牌拉一次全量快照重锚。**一局最多消耗 63 张** ⇒ 40 = 每局恰好一次；调小会更频繁地打 `seq=0` 全量快照（20 时实测 10 桌 45 分钟 505 次 → 612 个 429 → 出牌 POST 排队 1.1s → 超窗代打）；≥64 等价于关掉（局内丢事件就带错到本局结束） |
 
 ### 运行纪律（踩过的坑）
 

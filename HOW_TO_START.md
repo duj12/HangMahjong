@@ -69,6 +69,12 @@ touch ../STOP                             # 停止（只停循环，等当前局
 
 ### ② 自由对战（无人值守连续跑批）
 
+> **跑的是打包好的代码，不是工作区**：脚本默认解压 `../dist/` 里最新那份
+> `HangMahjong-AI-src-<日期>-<commit>-withgit.zip` 到 `dist/prod-<日期>-<commit>-withgit/` 再跑
+> ⇒ 跑批期间改工作区**不会**影响正在跑的那一轮。打包用 `cd .. && ./package.sh`。
+> 想看/改这一行为：`DRY_RUN=1 ./run_free_forever.sh`（只打印计划）、`NO_FREEZE=1`（跑工作区，调试）、
+> `CODE_DIR=<目录>`（指定快照）。令牌始终读工作区 `comp_token.txt`（轮换生效）。
+
 ```bash
 cd ai
 POLICY=smart8 nohup ./run_free_forever.sh logs/free_mysession >/dev/null 2>&1 &
