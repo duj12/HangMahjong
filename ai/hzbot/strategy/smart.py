@@ -1266,6 +1266,13 @@ class SmartV8Policy(SmartV6Policy):
     #   `HZ_V8_BAND_FAR_ALL=1`（或臂 `smart8bf`）可复现当时那版，供后续形状课题对照。
     chain_band_far = _env_int("HZ_V8_BAND_FAR", 2)
     chain_band_far_all = os.environ.get("HZ_V8_BAND_FAR_ALL", "0") != "0"
+    # ★ 2026-10-07：把 `chain_band_far` 的适用范围**收窄到近态**的消融开关。
+    #   `-1` = 关（维持 2026-10-03 的口径：只有 `best >= 3` 才用宽带）
+    #   `1`  = `best == 1` 的**非听牌**也用宽带
+    #   动机：H4（`127889w7b222677t白`）在 `best == 1`，而 `smart8bf`（全部非听牌放宽）
+    #   在 4 房上 145→177 太贵。既然**只扩带、不加形状键**的 `smart8bf` 已经拿下 H4，
+    #   就该问「把带宽限制在 H4 所在的那一档，代价能省多少」。
+    chain_band_far_near = _env_int("HZ_V8_BAND_FAR_NEAR", -1)
     # ★ 2026-10-07（用户口径）：「**进张损失不超过 2 枚的情况下，更重视形状，
     #   多保留好形进张**」——真服 H4（`127889w7b222677t白`，旧选 `6t` / 玄武 `8w`）
     #   就是靠这条落地。
@@ -1282,6 +1289,13 @@ class SmartV8Policy(SmartV6Policy):
     #     玄武的 `8w`；**只有只看两面才分得开**（19 / 15 / 12）。推导见 `_good_shape_total`。
     chain_good_shape = os.environ.get("HZ_V8_GOOD_SHAPE", "0") != "0"
     chain_good_shape_band = _env_int("HZ_V8_GOOD_SHAPE_BAND", 2)
+    # 形状键在 `chain_key` 里的**位置**（消融用；`chain_key` 是越大越好）：
+    #   `top`       = 带内**头号**键，压在 `-cut_loss` 之前（默认）—— 权力最大，也最可能
+    #                 把「两面多 1 张、但整体更差」的候选抬上来（4 房实测：197 vs 只扩带 177）。
+    #   `after_cut` = 只当 `-cut_loss` **打平**时的次级序 —— 权力最小。
+    chain_good_shape_pos = os.environ.get("HZ_V8_GOOD_SHAPE_POS", "top")
+    # 只在这些向听数上生效（默认 99 = 全部非听牌）。收窄到 `1` 就只碰 H4 所在的那一档。
+    chain_good_shape_max_shanten = _env_int("HZ_V8_GOOD_SHAPE_MAX_SHANTEN", 99)
     # 2.1 番数潜力（爆头 tier / 摸张）是否进链
     chain_baotou = os.environ.get("HZ_V8_BAOTOU", "1") != "0"
     # **不把「摸白」算成爆头进张**（用户 2026-10-01 口径；见 DISCARD_CHAIN §12）
@@ -1407,6 +1421,43 @@ class SmartV8GoodShape(SmartV8Policy):
 
     name = "smart8gs"
     chain_good_shape = True
+
+
+class SmartV8GoodShapeLate(SmartV8Policy):
+    """v8 `smart8gs` 的**弱位置**版：形状键挪到 `-cut_loss` **之后**。
+
+    只当 `cut_loss` 打平时才由「两面进张张数」分高下 —— 用来区分
+    「这个概念不成立」还是「权重放太前了」（`smart8gs` 是带内头号键）。
+    """
+
+    name = "smart8gl"
+    chain_good_shape = True
+    chain_good_shape_pos = "after_cut"
+
+
+class SmartV8GoodShapeNear(SmartV8Policy):
+    """v8 `smart8gs` 的**收窄**版：形状键仍居带内首位，但**只在 `best == 1`** 生效。
+
+    H4（`127889w7b222677t白`）就在 `best == 1`。用来区分「这条口径只在近态成立」
+    还是「一放到全部非听牌就失控」。
+    """
+
+    name = "smart8gs1"
+    chain_good_shape = True
+    chain_good_shape_max_shanten = 1
+
+
+class SmartV8BandFarNear(SmartV8Policy):
+    """v8 **只**在 `best == 1`（近态）把 ΔE 带放宽到 `chain_band_far` —— **不给形状键**。
+
+    ⚠️ 关键事实：`smart8bf`（全部非听牌放宽）**只靠扩带**就已经拿下 H4（四手 4/4），
+    形状键对 H4 **不是必需的**。所以真正要回答的是「扩带能不能收窄」：
+      · `smart8bn` vs `smart8bf` → 「扩带的**适用范围**」值多少代价；
+      · `smart8gs1` vs `smart8bn` → 「形状键」在这个窄范围内的**净贡献**（正负都算）。
+    """
+
+    name = "smart8bn"
+    chain_band_far_near = 1
 
 
 class SmartPolicyControl(SmartPolicy):
@@ -2661,11 +2712,14 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
     #   「对方更好」19→271）—— 详见类体 `chain_band_far_all` 那段注释。
     #   终态：**维持 2026-10-03 的旧谓词**；`chain_band_far_all=1` 可复现被否决那版。
     _far = (not tenpai
-            and (best >= 3 or getattr(v8, "chain_band_far_all", False)))
+            and (best >= 3
+                 or getattr(v8, "chain_band_far_all", False)
+                 or (0 <= best <= getattr(v8, "chain_band_far_near", -1))))
     _band = getattr(v8, "chain_band_far", 2) if _far else v8.chain_band
     # ★ 2026-10-07 好形进张优先（用户口径，见类体 `chain_good_shape`）：
     #   非听牌把带放到「进张损失 ≤ chain_good_shape_band」，带内再由新维度按两面进张排序。
-    _gs_on = bool(not tenpai and getattr(v8, "chain_good_shape", False))
+    _gs_on = bool(not tenpai and getattr(v8, "chain_good_shape", False)
+                  and best <= getattr(v8, "chain_good_shape_max_shanten", 99))
     if _gs_on:
         _band = max(_band, getattr(v8, "chain_good_shape_band", 2))
     band = [(t, a) for t, a in keep if tmax - top[t] <= _band]
@@ -2817,7 +2871,8 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
         #   降序（越多越好）。位置在 `_keep_baotou` 的存在性之后、`-cut_loss` 之前 ——
         #   即「能转爆头」这条硬口径仍然压在最上面，形状只压 `cut_loss`/`keep_blocks`/
         #   `shape`/`connect` 那一组（它们都是按 `band=0` 标定的，见 `chain_good_shape`）。
-        if _gs_on:
+        _gs_late = _gs_on and getattr(v8, "chain_good_shape_pos", "top") == "after_cut"
+        if _gs_on and not _gs_late:
             k.append(_gs.get(t, 0))
         # ★ 2026-10-04（用户口径）「听牌态追爆头」：**番数潜力提到 `cut_loss` 之前**。
         # 病根：带被「爆头交换率」放宽之后，放进来的候选本该靠番数潜力说话，可旧序里
@@ -2842,6 +2897,8 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
         #     却被「剩余手的改良数」判去切 9b）。
         k.append(-round(_cut_loss_v6(t, a, melds, pub,
                                      getattr(v8, "trip_loss", None), v6_decomp), 3))
+        if _gs_late:                                         # 形状键的弱位置：只破 cut_loss 的平局
+            k.append(_gs.get(t, 0))
         if _btv is not None and not tenpai:                  # 非听牌：番数仍在 cut_loss 之后
             k += [-_btv[0], _btv[1]]
         # 2.2 弃张优先级：字牌 > 边 > 中（同是浮张时**字牌先切**；与 2.0 配合

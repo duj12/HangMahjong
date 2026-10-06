@@ -26,7 +26,9 @@ from hzbot.strategy.smart import (SmartPolicy, SmartV3Policy, SmartV5NoDrift,
                                   SmartV6No1, SmartV6No2, SmartV6No3, SmartV6No4,
                                   SmartV6No5, SmartV6No6, SmartV6No7, SmartV6No8,
                                   SmartV6No9, SmartV6Policy, SmartV8BandFarAll,
-                                  SmartV8GoodShape, SmartV8NoKeepPairTenpai,
+                                  SmartV8BandFarNear, SmartV8GoodShape,
+                                  SmartV8GoodShapeLate, SmartV8GoodShapeNear,
+                                  SmartV8NoKeepPairTenpai,
                                   SmartV8NoKeepPair, SmartV8NoRatio, SmartV8Policy)
 
 POLICIES: dict[str, type[Policy]] = {
@@ -63,6 +65,9 @@ POLICIES: dict[str, type[Policy]] = {
     "smart8nr": SmartV8NoRatio,         # 关 E3 听牌损听口换爆头（消融臂）
     "smart8nt": SmartV8NoKeepPairTenpai,  # 关「听牌态保对二择」（默认已开，消融臂）
     "smart8gs": SmartV8GoodShape,       # 开「进张损失≤2 时按两面进张排序」（H4 课题对照臂）
+    "smart8gl": SmartV8GoodShapeLate,   # 同上，但形状键挪到 cut_loss **之后**（更弱）
+    "smart8gs1": SmartV8GoodShapeNear,  # 同上，但只在 best==1 生效（更窄）
+    "smart8bn": SmartV8BandFarNear,     # 只在 best==1 扩带、**不给形状键**（对照臂）
     # 旧名兼容别名
     "hz": HzPolicy,
     "smart": SmartPolicy,
