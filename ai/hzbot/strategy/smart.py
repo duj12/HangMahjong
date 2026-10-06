@@ -47,6 +47,14 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    """读浮点型 env 覆盖（坏值回落默认）。比例/阈值类开关用。"""
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
 def _board_is_dealer(board) -> bool:
     """board 的庄位是否为本座。
 
@@ -1245,8 +1253,19 @@ class SmartV8Policy(SmartV6Policy):
     chain_band = _env_int("HZ_V8_BAND", 0)
     # ★ 2026-10-03（用户口径）：「**三向听以上**在容忍 2 张进张差异的情况下，优先形状质量
     # 和搭子」—— 远态进张的意义模糊（离听牌还远），形状/搭子更值钱；近态仍以进张为准。
-    # 仅对 `best >= 3` 的**非听牌**生效；`HZ_V8_BAND_FAR` 可调（设成与 `HZ_V8_BAND` 同值即关）。
+    # `HZ_V8_BAND_FAR` 调带宽（设成与 `HZ_V8_BAND` 同值即等于关掉差异）。
+    # ★ 2026-10-06 试过把这条放宽到**全部非听牌**（`chain_band_far_all`），**实测否决**：
+    #   玄武-2346 全量 22 房 / 16380 决策点 —— 切牌分歧 943→**1103**、
+    #   「对方更好」19→**271**（占全部分歧 25%）。单独跑这一项就贡献了 +252。
+    #   病因：`band` 是**唯一有淘汰权**的维度，放宽到 Δ≤2 ⇒ 29% 的决策点都被放进带内，
+    #   而链上其余维度（cut_loss / keep_blocks / shape）都是按 `band=0` 的紧口径调的，
+    #   一旦放开就在没有玄武口径支持的地方大量推翻进张最大的那张 ⇒ 系统性选进张更差的牌。
+    #   它唯一的好处是拿下真服 H4（`127889w7b222677t白`，弃 `8w` 29 张 vs `6t` 31 张）——
+    #   但 H4 的三个候选爆头 tier/摸张**完全相同**（都是 tier2/0），是纯**形状**判断，
+    #   不该用放宽 ΔE 带来做。**H4 另立课题**，见 DISCARD_CHAIN.md §20.5。
+    #   `HZ_V8_BAND_FAR_ALL=1`（或臂 `smart8bf`）可复现当时那版，供后续形状课题对照。
     chain_band_far = _env_int("HZ_V8_BAND_FAR", 2)
+    chain_band_far_all = os.environ.get("HZ_V8_BAND_FAR_ALL", "0") != "0"
     # 2.1 番数潜力（爆头 tier / 摸张）是否进链
     chain_baotou = os.environ.get("HZ_V8_BAOTOU", "1") != "0"
     # **不把「摸白」算成爆头进张**（用户 2026-10-01 口径；见 DISCARD_CHAIN §12）
@@ -1265,14 +1284,53 @@ class SmartV8Policy(SmartV6Policy):
     keep_baotou_tol = _env_int("HZ_V8_KEEP_BAOTOU_TOL", 2)
     # 「**保对二择**」（用户 2026-10-06 口径）：切浮张保对子 优先于 拆对子换边/坎搭
     #   —— 对子能碰（三家皆可喂）+ 能摸成刻/杠，这部分价值 `_eff_total` 完全没算。
-    #   只在**非听牌**生效（听牌态链顶是听口 `_wait_quality`，单位不同）；
+    #   默认只在**非听牌**生效（听牌态链顶是听口 `_wait_quality`，单位不同）；
+    #   听牌态由 `chain_keep_pair_tenpai`（默认**开**，tol=0）单独放开，见下。
     #   代价上界 = `keep_pair_tol` 张进张。识别与变换见 `_pair_over_partial` / `_pick_discard_v8`。
-    #   ⚠️ 容差默认 **1**（不是 2）：玄武-2346 全量语料（22 房 / 16380 决策点）实测，
-    #     tol=1 修掉非听牌分歧 **10** 条且**新增「对方更好」0 条**；tol=2 修 16 条
-    #     却新增 **9** 条「对方更好」—— 后 6 条修复的代价是 9 条损伤，交换率不划算。
-    #     （与 §17.4 爆头 slack 同一个教训：**放宽容差单调变差**。）
+    #   ⚠️ 容差默认 **1**。加「块判」分支后**重测过**（玄武-2346 全量 22 房 / 16380 决策点）：
+    #     切牌分歧 943 → **927**（净少 16 条 ⇒ 多同意玄武 16 手），「对方更好」19 → **22**（+3）。
+    #     净收益为正，这是本轮唯一一个**单独看就是赚的**改动。
+    #   ⚠️ tol=2 在**新识别规则下没有全量测**（臂已停）：旧「干净二择」口径下 tol=2 是
+    #     修 16 条却新增 9 条「对方更好」——**放宽容差单调变差**（与 §17.4 爆头 slack 同款教训）。
+    #     没有正面证据就不动默认，维持 1。
     chain_keep_pair = os.environ.get("HZ_V8_KEEP_PAIR", "1") != "0"
     keep_pair_tol = _env_int("HZ_V8_KEEP_PAIR_TOL", 1)
+    # ★ 2026-10-06 用户口径：「**听牌态、听口相同时，不是更应该保留对子吗？**」
+    #   反例（真服 `a_0188fa30ef04_r1_b0_t0 第1局 座2`）：`1377w122789b白` + 吃345t，
+    #     分解 = kanchan(1w3w) · pair(7w7w) · float(1b) · pair(2b2b) · face(7b8b9b)。
+    #     弃 `2b`（拆 `2b2b`）与弃 `1b`（保对）**听口都是 9** ⇒ 平；玄武弃 `1b`。
+    #   `_pair_over_partial` 对这手**返回了 `(2b, 1b)`** —— 识别没问题，
+    #   是上面那句 `not tenpai` 把整条规则挡在听牌态之外（E2 原计划只动非听牌；
+    #   听牌态当时交给了 E3 爆头相对门，而 E3 的 `bn_ref` 在「唯一 tmax 候选」时自比自
+    #   ⇒ `_elig` 为空 ⇒ 两条规则在这手上**都不动**）。
+    #   ⚠️ 与 `keep_pair_tol` **分开**取值：非听牌那 1 张进张的容差有全量语料背书（见上），
+    #     听牌态的容差**没有任何背书**，默认 **0** —— 只允许「听口**完全相同**才换」，
+    #     不引入新的「损听口」口子（那正是 E3 的职责，别在这里再开一个）。
+    #   ⚠️ **这不是一条新规则**，是上面 §18「保对二择」（E2）的**听牌分支**：
+    #     同一个 `_pair_over_partial` 识别、同一套「剔 p 纳 y」变换，一行没改，
+    #     只是把外层那道 `not tenpai` 作用域门改成可配。
+    #     当初不加听牌是计划里拍的一句「E2 只动非听牌，E3 只动听牌」（理由是听牌态链顶
+    #     是听口 `_wait_quality`、单位不同）——**那条 scoping 是错的**：本口径比的是
+    #     「保对侧 `y` 自己是不是 `tmax`」，跟链顶单位无关，听牌态用同一个 `top[]` 照样成立。
+    #   ⚠️ 容差 `keep_pair_tol_tenpai` 仍取 **0**（只允许听口完全相同的目标），
+    #     4 房实测（玄武-2346 同 4 房 / 157 决策点）：分歧 157 → **144**，
+    #     **新增分歧 0 条**、零分类迁移，消解的 13 条全部是「听口相等」且全部改成玄武的牌
+    #     （含 1 条原本「对方更好」的 13→16 张，是这条规则把 E3 丢掉的听口捡了回来）。
+    #     正式默认由 22 房全量背书，见 DISCARD_CHAIN.md §20.7。
+    chain_keep_pair_tenpai = os.environ.get("HZ_V8_KEEP_PAIR_TENPAI", "1") != "0"
+    keep_pair_tol_tenpai = _env_int("HZ_V8_KEEP_PAIR_TOL_TENPAI", 0)
+    # 听牌态「**损听口比例 ≤ R 就最大爆头**」（用户 2026-10-06 口径）：
+    #   「听牌损张不超过所有听牌的 25%……如果听牌损失低于这个比例，那么我直接追求爆头进张最大化。」
+    #   与 `HZ_V8_BAOTOU_SLACK`（加法 slack）的**本质区别**：加法 slack 在听口侧没有上界，
+    #   会连同「丢15赚13」一起收下（实测 85.6%→82.6%→79.9%）；这里损失被锁在 ≤ R × 听口最好值。
+    #   且有「爆头摸张必须严格增加」硬门。判据见 `_pick_discard_v8` 听牌分支。
+    #   标定：玄武自身让牌 13 次（4.0%）里 9 次为爆头，p90=25.0% ⇒ 默认 0.25。
+    #   ⚠️ **实测单价（全量 22 房）：E2 只动非听牌、E3 只动听牌，两者决策集合不相交 ⇒ 可加。**
+    #     E2 单独 927 / 对方更好 22；E2+E3 936 / 对方更好 34
+    #     ⇒ **E3 的边际 = 多 9 条分歧 + 多 12 条进张更差的牌**，换真服 H3 一手（用户指定靶子）。
+    #   这是"用户口径 vs 牌效一致性"的取舍，**保留是用户的决定**；想回退一行 `=0`。
+    #   `HZ_V8_BAOTOU_RATIO=0` 关闭。
+    chain_baotou_ratio = _env_float("HZ_V8_BAOTOU_RATIO", 0.25)
 
     def _discard_eff(self) -> str:
         return "v3" if self.v3_equivalent else "v8"
@@ -1290,6 +1348,37 @@ class SmartV8NoKeepPair(SmartV8Policy):
 
     name = "smart8np"
     chain_keep_pair = False
+
+
+class SmartV8BandFarAll(SmartV8Policy):
+    """v8 **打开**「非听牌放宽 ΔE 带」（2026-10-06 E1）——**已被语料否决**的版本。
+
+    留作对照臂：H4（`127889w7b222677t白`，弃 `8w` 29 张 vs `6t` 31 张）只有这版能拿下，
+    而它的代价是全量分歧 943→1103、「对方更好」19→271。后续做 H4 的**形状**课题时，
+    可以用它当"过宽"的参照点。
+    """
+
+    name = "smart8bf"
+    chain_band_far_all = True
+
+
+class SmartV8NoRatio(SmartV8Policy):
+    """v8 关「听牌损听口比例换爆头」（2026-10-06 E3）——离线消融对照臂。"""
+
+    name = "smart8nr"
+    chain_baotou_ratio = 0.0
+
+
+class SmartV8NoKeepPairTenpai(SmartV8Policy):
+    """v8 只关「**听牌态**保对二择」（§20.7）——离线消融对照臂。
+
+    **不是新规则的开关**：§18「保对二择」（E2）的听牌分支，默认已开。
+    这个臂用来把 E2 的贡献拆成「非听牌」与「听牌」两块分别量。
+    容差 `keep_pair_tol_tenpai = 0`（只允许听口完全相同才换）。
+    """
+
+    name = "smart8nt"
+    chain_keep_pair_tenpai = False
 
 
 class SmartPolicyControl(SmartPolicy):
@@ -1800,17 +1889,35 @@ def _pair_over_partial(ids, pub):
 
     即 `_eff_total` 只数**自摸**进张，把对子的「三家皆可碰 + 可摸成刻/杠」整块漏掉了。
 
-    触发条件（三条全满足）：
+    两个**并集**分支：
+
+    **A. 干净二择**（§18 原式，2026-10-06 上午的窄口径；语料基线就是它）：
       1. **对碰还有**：`p` 是活对子（`_pair_has_stock`，即 `4 − 已现 − 自持 > 0`）；
       2. **同花边/坎**：`|p − y| == 2`（坎张），或 `{p%9, y%9} ∈ {(0,1), (7,8)}`（边张）；
       3. **干净二择**：同花窗口 `[p−2, p+2]`（截到本花色内）里，除 `p`（2 张）与 `y`（1 张）
-         外**再无任何牌** —— 这条排掉「拆对做面子」（`788w9w` 切 8w 成 `789w`）与一切复合形，
-         保证只在用户列举的 `889/886/224/221/335/331` 那类净二择上触发。
+         外**再无任何牌** —— 这条排掉「拆对做面子」（`788w9w` 切 8w 成 `789w`）与一切复合形。
 
-    只管**序数牌**（字牌没有边/坎之说）；返回顺序不定，调用方只当集合用。
+    **B. 块判**（用户 2026-10-06 傍晚的宽口径：「留坎、边张和留活对子之间，**基本都要
+    选留对子不要坎边张**」）。分支 A 的「窗口内再无他牌」把它自己限制在了**孤立的**二择上，
+    真服里绝大多数分歧手牌都是复合形，压根触发不到。分支 B 改用 `blocks.decompose` 的
+    **块类型**判身份，不再要求干净窗口：
+
+      - 对子侧 `p`：`decompose(ids)` 里存在 `PAIR` 块含 `p` ∧ `_pair_has_stock(p, ids, pub)`；
+      - 被换侧 `y`：`KANCHAN`/`PENCHAN` 块含 `y` ∧ `counts(ids)[y] == 1`（弃掉即真拆掉该搭子）
+        ∧ **与 `p` 同花**（跨花色不是二择，两个都能留 —— 见下）。
+
+    ⚠️ **必须是块类型，不能退化成「手里有 2 张」**。真服反例 H4
+    （`1w2w 7w8w8w9w 7b 2t2t2t 6t7t7t 白`）：手里 `8w` 明明有 2 张，但 `decompose` 把它读成
+    `ryanmen(7w8w) + penchan(8w9w)` —— **一个 `PAIR` 块都没有**（正是用户说的「7889 的 8
+    是已经完成了一个面子」）。用计数判会误伤这手（实测把 `8w` 挡掉、选回 `6t`），
+    用块判则规则天然不触发。反过来 H1 `kanchan(4w6w) pair(8b8b) kanchan(3t5t) pair(7t7t)`
+    里 `7t7t` **是** `PAIR` 块 ⇒ 正确触发。
+
+    只管**序数牌**（字牌没有边/坎之说）；返回 `sorted(set(...))`，调用方只当集合用。
     """
     c = counts(ids)
-    out = []
+    out = set()
+    # ---- 分支 A：§18 原式「干净二择」----
     for p in range(27):
         if c[p] != 2 or not _pair_has_stock(p, ids, pub):
             continue
@@ -1825,8 +1932,30 @@ def _pair_over_partial(ids, pub):
             lo, hi = max(base, p - 2), min(base + 8, p + 2)
             if any(c[j] for j in range(lo, hi + 1) if j != p and j != y):
                 continue
-            out.append((p, y))
-    return out
+            out.add((p, y))
+
+    # ---- 分支 B：块判（宽口径）----
+    pairs, partials = set(), set()
+    for b in blocks.decompose(ids):
+        if b.kind == blocks.PAIR:
+            for t in b.tiles:
+                if t < 27 and c[t] == 2 and _pair_has_stock(t, ids, pub):
+                    pairs.add(t)
+        elif b.kind in (blocks.KANCHAN, blocks.PENCHAN):
+            for t in b.tiles:
+                if t < 27 and c[t] == 1:
+                    partials.add(t)
+    for p in pairs:
+        for y in partials:
+            # ★ 2026-10-06（用户口径）「肯定要限定花色啊」：**必须同花**。
+            #   跨花色的 (对子, 坎/边搭) 根本不是二择 —— 两者在不同花色里可以**同时留**，
+            #   弃哪张都不是「拆对子换边/坎」。不加这条，规则就退化成一个比用户口径**更宽**的
+            #   「只要有张替代牌不比拆对差就别拆对」，会在无关花色上误触发。
+            #   反例（判据手 `1377w122789b白`）：宽口径下多配出 `(2b,1w)` `(2b,3w)`
+            #   —— `2b` 对子配 `1w3w` 坎张，八竿子打不着；真命中只有同花的 `(2b,1b)`。
+            if y != p and p // 9 == y // 9:
+                out.add((p, y))
+    return sorted(out)
 
 
 def _is_isolated(t, ids) -> bool:
@@ -2500,8 +2629,12 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
     # ★ 2026-10-03（用户口径）：「**三向听以上**，在容忍 2 张进张差异的情况下，
     # 优先形状质量和搭子」。远态进张的意义本就模糊（离听牌还远、进张集合会变），
     # 形状/搭子的价值更高；近态（≤2 向听）仍以进张为准。
-    _band = (getattr(v8, "chain_band_far", 2) if (not tenpai and best >= 3)
-             else v8.chain_band)
+    # ★ 2026-10-06 试过放宽到**全部非听牌**，全量语料实测**否决**（分歧 943→1103、
+    #   「对方更好」19→271）—— 详见类体 `chain_band_far_all` 那段注释。
+    #   终态：**维持 2026-10-03 的旧谓词**；`chain_band_far_all=1` 可复现被否决那版。
+    _far = (not tenpai
+            and (best >= 3 or getattr(v8, "chain_band_far_all", False)))
+    _band = getattr(v8, "chain_band_far", 2) if _far else v8.chain_band
     band = [(t, a) for t, a in keep if tmax - top[t] <= _band]
 
     # ★ 2026-10-03 听牌态**交换率**（用户口径，与副露侧同源）：
@@ -2518,10 +2651,17 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
     # 17 张听口）；**交换率**正好是两者的折中，且副露侧已用同一判据验证过。
     # 无白时 `n` 恒 0 ⇒ 越不了级 ⇒ 自动退化成 ΔE 带，符合「没有白就没有爆头」。
     _bt_t = {}
-    if tenpai and getattr(v8, "chain_baotou", False) and counts(ids)[BAI] > 0:
+    _baotou_ratio = getattr(v8, "chain_baotou_ratio", 0.0)
+    # 计算条件里带 `or _baotou_ratio > 0`：E3 相对门只看「爆头摸张」，与 chain_baotou 无关，
+    # 关掉交换率块时也必须能拿到 `_bt_t`（否则 E3 静默失效）。
+    if (tenpai and counts(ids)[BAI] > 0
+            and (getattr(v8, "chain_baotou", False) or _baotou_ratio > 0)):
         from hzbot.strategy.ev import baotou_tier as _bt
         _bt_t = {t: _bt(a, melds, pub, skip_white=skip_white)[1] for t, a in keep}
+    bn_ref = 0
+    if _bt_t:                       # 非听牌/无白 ⇒ `_bt_t` 为空，此时 `bn_ref` 无意义
         bn_ref = max([_bt_t[t] for t, _ in keep if top[t] == tmax] or [0])
+    if _bt_t and getattr(v8, "chain_baotou", False):
         # ★ 2026-10-04（用户口径）：交换率可调宽 —— `Δ爆头 ≥ Δ听口 − slack`。
         #   **默认 0 = 原式**（`Δ爆头 ≥ Δ听口`）。
         #   试过放宽，语料实测单调变差，故回退：
@@ -2572,6 +2712,25 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
                 band = band + [(t, a) for t, a in keep
                                if t in _keep_baotou and t not in have]
 
+    # ★ 2026-10-06（用户口径）听牌态「**损听口比例 ≤ R ⇒ 直接最大爆头**」：
+    #   「听牌损张不超过所有听牌的 25%……如果听牌损失低于这个比例，那么我直接追求爆头进张最大化。」
+    #   与上面交换率块是**两条独立通道**，不互相取代：
+    #     交换率 = 逐张比增量（`Δ爆头 ≥ Δ听口`）；E3 = 只问「这手损失得起吗」，损失得起就整组切到
+    #     爆头摸张最大的那几张。
+    #   **为什么相对阈值不会重演 slack 的退化**（slack 实测 85.6%→82.6%→79.9%）：slack 在听口侧
+    #   **没有上界**，「丢4赚2」和「丢15赚13」一起收；这里 `(tmax − w_t) ≤ R × tmax` 把损失锁死，
+    #   听口本身越多容得越多 —— 正是用户说的「本身如果听牌多，损了1/4还剩很多」。
+    #   硬门 `_bt_t[t] > bn_ref`：爆头摸张必须**严格增加**，纯亏的让牌一律进不来。
+    #   ⚠️ `bn_ref` 是「听口最好那一组」的最大爆头 ⇒ **听口最好的候选永远进不了 `_elig`**，
+    #   E3 一旦触发就是真让听口（这正是本口径的本意，不是 bug）。
+    #   无白局面 `_bt_t` 为空（`baotou_tier` 在 `skip_white=1` 下恒 0）⇒ 整块自动跳过。
+    if tenpai and _baotou_ratio > 0 and _bt_t:
+        _elig = {t for t, a in keep
+                 if (tmax - top[t]) <= _baotou_ratio * tmax and _bt_t[t] > bn_ref}
+        if _elig:
+            _bt_max = max(_bt_t[t] for t in _elig)
+            band = [(t, a) for t, a in keep if t in _elig and _bt_t[t] == _bt_max]
+
     # ★ 2026-10-06（用户口径）「**保对二择**」：切浮张保对子 优先于 拆对子换边/坎搭。
     #   病根：`_eff_total` 只数**自摸**进张，对子的「三家可碰 + 可摸成刻/杠」整块漏掉。
     #   真服反例 `a_9120ed3bffcb … 56w133b44889t白` + 吃123w（向听 1）：
@@ -2580,8 +2739,10 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
     #   这里做成**口径变换**（不是新维度、不改 `chain_key` 维序）：
     #   识别见 `_pair_over_partial`；**只有当"拆对侧"真在带内**（=真在选的那一对）才管，
     #   把拆对侧剔出带内、把保对侧纳入 —— 保对侧**不必**自己满足 ΔE，代价上界 = `keep_pair_tol` 张。
-    if not tenpai and getattr(v8, "chain_keep_pair", True):
-        _kp_tol = getattr(v8, "keep_pair_tol", 1)
+    if getattr(v8, "chain_keep_pair", True) and (
+            not tenpai or getattr(v8, "chain_keep_pair_tenpai", False)):
+        _kp_tol = (getattr(v8, "keep_pair_tol", 1) if not tenpai
+                   else getattr(v8, "keep_pair_tol_tenpai", 0))
         _kp_have = {t for t, _ in band}
         _kp_drop, _kp_add = set(), set()
         for p, y in _pair_over_partial(ids, pub):
