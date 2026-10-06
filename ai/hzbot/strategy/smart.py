@@ -1263,12 +1263,33 @@ class SmartV8Policy(SmartV6Policy):
     # `HZ_V8_KEEP_BAOTOU=0` 关；`HZ_V8_KEEP_BAOTOU_TOL` 调容差。
     keep_baotou_on_gyokei = os.environ.get("HZ_V8_KEEP_BAOTOU", "1") != "0"
     keep_baotou_tol = _env_int("HZ_V8_KEEP_BAOTOU_TOL", 2)
+    # 「**保对二择**」（用户 2026-10-06 口径）：切浮张保对子 优先于 拆对子换边/坎搭
+    #   —— 对子能碰（三家皆可喂）+ 能摸成刻/杠，这部分价值 `_eff_total` 完全没算。
+    #   只在**非听牌**生效（听牌态链顶是听口 `_wait_quality`，单位不同）；
+    #   代价上界 = `keep_pair_tol` 张进张。识别与变换见 `_pair_over_partial` / `_pick_discard_v8`。
+    #   ⚠️ 容差默认 **1**（不是 2）：玄武-2346 全量语料（22 房 / 16380 决策点）实测，
+    #     tol=1 修掉非听牌分歧 **10** 条且**新增「对方更好」0 条**；tol=2 修 16 条
+    #     却新增 **9** 条「对方更好」—— 后 6 条修复的代价是 9 条损伤，交换率不划算。
+    #     （与 §17.4 爆头 slack 同一个教训：**放宽容差单调变差**。）
+    chain_keep_pair = os.environ.get("HZ_V8_KEEP_PAIR", "1") != "0"
+    keep_pair_tol = _env_int("HZ_V8_KEEP_PAIR_TOL", 1)
 
     def _discard_eff(self) -> str:
         return "v3" if self.v3_equivalent else "v8"
 
     def _discard_kwargs(self, board=None):
         return {} if self.v3_equivalent else {"v8": self}
+
+
+class SmartV8NoKeepPair(SmartV8Policy):
+    """v8 关「保对二择」（§18）——离线消融对照臂。
+
+    环境变量是**类定义时**读的（`chain_keep_pair` 写在类体），同进程里没法靠 env 分臂，
+    故单独一个类：bench 才能做 `--seats smart8 … smart8np …` 的同进程对照。
+    """
+
+    name = "smart8np"
+    chain_keep_pair = False
 
 
 class SmartPolicyControl(SmartPolicy):
@@ -1767,6 +1788,45 @@ def _live_pairs(ids, pub) -> int:
 def _pair_has_stock(p, ids, pub) -> bool:
     """对子 `p` 是否还有剩张（自持 2 张时：`4 − 已现 − 2 > 0`）。"""
     return 4 - pub[p] - counts(ids)[p] > 0
+
+
+def _pair_over_partial(ids, pub):
+    """「保对二择」：切浮张保对子 ⇄ 拆对子换边/坎搭 —— 返回 `[(拆对侧 p, 保对侧 y), …]`。
+
+    用户 2026-10-06 口径原话：
+
+    > 形如 889 / 886 / 224 / 221 / 335 / 331 这种二择，**在对碰还有的时候，优先保留对子**，
+    > 而不是拆对子要边/坎进张 —— 保留对子可以碰出，后面还有杠的机会。
+
+    即 `_eff_total` 只数**自摸**进张，把对子的「三家皆可碰 + 可摸成刻/杠」整块漏掉了。
+
+    触发条件（三条全满足）：
+      1. **对碰还有**：`p` 是活对子（`_pair_has_stock`，即 `4 − 已现 − 自持 > 0`）；
+      2. **同花边/坎**：`|p − y| == 2`（坎张），或 `{p%9, y%9} ∈ {(0,1), (7,8)}`（边张）；
+      3. **干净二择**：同花窗口 `[p−2, p+2]`（截到本花色内）里，除 `p`（2 张）与 `y`（1 张）
+         外**再无任何牌** —— 这条排掉「拆对做面子」（`788w9w` 切 8w 成 `789w`）与一切复合形，
+         保证只在用户列举的 `889/886/224/221/335/331` 那类净二择上触发。
+
+    只管**序数牌**（字牌没有边/坎之说）；返回顺序不定，调用方只当集合用。
+    """
+    c = counts(ids)
+    out = []
+    for p in range(27):
+        if c[p] != 2 or not _pair_has_stock(p, ids, pub):
+            continue
+        base = (p // 9) * 9
+        for y in range(base, base + 9):
+            if y == p or c[y] != 1:
+                continue
+            d = abs(p - y)
+            edge = d == 1 and {(p % 9, y % 9), (y % 9, p % 9)} & {(0, 1), (7, 8)}
+            if not (d == 2 or edge):
+                continue
+            lo, hi = max(base, p - 2), min(base + 8, p + 2)
+            if any(c[j] for j in range(lo, hi + 1) if j != p and j != y):
+                continue
+            out.append((p, y))
+    return out
 
 
 def _is_isolated(t, ids) -> bool:
@@ -2511,6 +2571,30 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
                 have = {t for t, _ in band}
                 band = band + [(t, a) for t, a in keep
                                if t in _keep_baotou and t not in have]
+
+    # ★ 2026-10-06（用户口径）「**保对二择**」：切浮张保对子 优先于 拆对子换边/坎搭。
+    #   病根：`_eff_total` 只数**自摸**进张，对子的「三家可碰 + 可摸成刻/杠」整块漏掉。
+    #   真服反例 `a_9120ed3bffcb … 56w133b44889t白` + 吃123w（向听 1）：
+    #     切 8t（拆 `88t`）= 进张 **21** ← ΔE=0 让它独占带内；切 9t（保 `88t`）= **20**
+    #   ⇒ `9t` 在层 1 就被淘汰，第 2 层（`-cut_loss` 本来也偏向 8t）根本没机会说话。
+    #   这里做成**口径变换**（不是新维度、不改 `chain_key` 维序）：
+    #   识别见 `_pair_over_partial`；**只有当"拆对侧"真在带内**（=真在选的那一对）才管，
+    #   把拆对侧剔出带内、把保对侧纳入 —— 保对侧**不必**自己满足 ΔE，代价上界 = `keep_pair_tol` 张。
+    if not tenpai and getattr(v8, "chain_keep_pair", True):
+        _kp_tol = getattr(v8, "keep_pair_tol", 1)
+        _kp_have = {t for t, _ in band}
+        _kp_drop, _kp_add = set(), set()
+        for p, y in _pair_over_partial(ids, pub):
+            if p not in _kp_have or p in _kp_drop:
+                continue
+            if y not in top or tmax - top[y] > _kp_tol:
+                continue
+            _kp_drop.add(p)
+            if y not in _kp_have:
+                _kp_add.add(y)
+        if _kp_drop:
+            band = ([(t, a) for t, a in band if t not in _kp_drop]
+                    + [(t, a) for t, a in keep if t in _kp_add])
     band = band or [(t, a) for t, a in keep if top[t] == tmax]
 
     # ---- 第 2 层：带内按序比较，每维唯一槽位、无否决权 ----

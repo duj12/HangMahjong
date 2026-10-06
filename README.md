@@ -22,7 +22,7 @@
 │   │   ├── mortal/         smart4 的 mortal 顾问接入（需 torch/riichi，实验臂）
 │   │   ├── main.py         锦标赛 / 测试房对练入口
 │   │   └── main_free.py    自由对战入口（kind=auto 自动匹配）
-│   ├── tests/              单测（594 项，全绿）
+│   ├── tests/              单测（598 项，全绿）
 │   ├── tools/              真服探针/对拍脚本（replay_compare 逐手对账、限频、fan-calc、离线审计）
 │   ├── docs/               ★ 文档（见下「文档导航」）
 │   ├── logs/               跑批日志 + 赛后牌谱缓存（不入库）
@@ -134,6 +134,7 @@ cd .. && ./package.sh          # 出 dist/HangMahjong-AI-src-<日期>-<commit>-w
 | `HZ_NO_BAOTOU=1` | 关 | 只保留财飘，关掉 k0/k1 两条追爆头路 |
 | `HZ_CLAIM_LIMITS=1` / `HZ_K1=1` | 关 | 恢复旧副露门控 / 旧 k1 投机门（消融对照） |
 | `HZ_V8_BAND` | `0` | v8 弃牌主键链的容差带宽（单位=张） |
+| `HZ_V8_KEEP_PAIR` / `HZ_V8_KEEP_PAIR_TOL` | 开 / `1` | §18「保对二择」：切浮张保对子优先于拆对换边/坎搭，容差=肯为保对让出几张进张 |
 | `HZ_V8_SHAPE`/`HZ_V8_BLOCKS`/`HZ_V8_CONNECT`/`HZ_V8_BAOTOU` | 均开 | v8 链上各维度（消融用） |
 | `HZ_NET_TAIL` | `20` | 覆盖牌底死牌数（规则恒为 20，仅对拍/回滚用） |
 | `HZ_WALL_RESYNC_DRAWS` | `40` | 每消耗这么多张牌拉一次全量快照重锚。**一局最多消耗 63 张** ⇒ 40 = 每局恰好一次；调小会更频繁地打 `seq=0` 全量快照（20 时实测 10 桌 45 分钟 505 次 → 612 个 429 → 出牌 POST 排队 1.1s → 超窗代打）；≥64 等价于关掉（局内丢事件就带错到本局结束） |
@@ -157,7 +158,8 @@ cd .. && ./package.sh          # 出 dist/HangMahjong-AI-src-<日期>-<commit>-w
 
 | 名称 | 定位 |
 |---|---|
-| **smart8**（v8） | **当前默认臂（参赛/自由对战脚本默认）**。前三面（副露/杠/判胡）同 v6，弃牌换成**显式主键链 + ΔE 容差带**，另加「无白·愚形保摸白转爆头」期权。见 [DISCARD_CHAIN.md](ai/docs/DISCARD_CHAIN.md) |
+| smart8（v8） | **当前默认臂（参赛/自由对战脚本默认）**。前三面（副露/杠/判胡）同 v6，弃牌换成**显式主键链 + ΔE 容差带**，另加「无白·愚形保摸白转爆头」期权（§17）与「**保对二择**」（§18）。见 [DISCARD_CHAIN.md](ai/docs/DISCARD_CHAIN.md) |
+| smart8np | v8 关 §18 保对二择的**消融臂**（对拍/bench 用；同进程可对跑，见 §18.4） |
 | smart6（v6） | v3 + Astra-0 复盘的九条（每条一个独立开关），判胡走单一真源 |
 | smart5（v5） | v3 + 五条：七对保护/存量弃牌、转单骑、k1 分档、爆头听飘财副露（§9） |
 | smart3（v3） | 历史主力（2026-10-04 前是脚本默认）。精确进张弃牌 + 全牌效副露 + 财飘/追爆头判胡门 |
@@ -220,7 +222,7 @@ python tools/xuanwu_hu_fixture.py --eval     # 复跑秒级；--build 才需要�
 
 ## 状态
 
-- 单测 **594 绿**：`cd ai && python -m unittest discover -s tests`
+- 单测 **598 绿**：`cd ai && python -m unittest discover -s tests`
 - **判胡已收敛为单一真源**（`ev.hu_decision`，v3/v5/v6/v8 与 sim/net 同链）；
   net 活墙/可见计数按 2026-10-03 修正后与离线口径对齐
 - 真服最近一轮（2026-10-03，80 小局）：净分 −98；与离线重放对拍 **2614 手 10 处分歧、其中 0 处是策略分歧**

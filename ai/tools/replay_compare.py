@@ -49,7 +49,7 @@ from hzbot.strategy.smart import (SmartPolicy, SmartV3Policy, SmartV5NoDrift,  #
                                   SmartV5Policy, SmartV6No1, SmartV6No2,
                                   SmartV6No3, SmartV6No4, SmartV6No5, SmartV6No6,
                                   SmartV6No7, SmartV6No8, SmartV6No9,
-                                  SmartV6Policy, SmartV8Policy)
+                                  SmartV6Policy, SmartV8NoKeepPair, SmartV8Policy)
 
 # ⚠️ 事件流里的牌是**牌码字符串**（'白'），而 `BAI` 是下标 33 ——
 # 混比会恒为 False（2026-10-03 发现：本文件三处 `== BAI` 都是死代码：
@@ -63,6 +63,10 @@ BASE_POLICIES = {
     "smart5tk": SmartV5NoTanki, "smart5k1": SmartV5NoK1, "smart5df": SmartV5NoDrift,
     "smart6": SmartV6Policy,
     "smart8": SmartV8Policy,
+    # §18 保对二择的消融臂。**用独立的策略名而不是 `HZ_V8_KEEP_PAIR=0`**：决策缓存的键是
+    # `策略名:决策点指纹`，而缓存**文件名只含代码指纹、不含 env** ⇒ 靠 env 分臂的两跑会共用
+    # 同一份缓存，后跑的变体直接读到先跑的结果（见 opponent_diff_docs.py 的 `_decide`）。
+    "smart8np": SmartV8NoKeepPair,
     "smart6n1": SmartV6No1, "smart6n2": SmartV6No2, "smart6n3": SmartV6No3,
     "smart6n4": SmartV6No4, "smart6n5": SmartV6No5, "smart6n6": SmartV6No6,
     "smart6n7": SmartV6No7, "smart6n8": SmartV6No8, "smart6n9": SmartV6No9,
