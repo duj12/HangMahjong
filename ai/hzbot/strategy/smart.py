@@ -1266,6 +1266,22 @@ class SmartV8Policy(SmartV6Policy):
     #   `HZ_V8_BAND_FAR_ALL=1`（或臂 `smart8bf`）可复现当时那版，供后续形状课题对照。
     chain_band_far = _env_int("HZ_V8_BAND_FAR", 2)
     chain_band_far_all = os.environ.get("HZ_V8_BAND_FAR_ALL", "0") != "0"
+    # ★ 2026-10-07（用户口径）：「**进张损失不超过 2 枚的情况下，更重视形状，
+    #   多保留好形进张**」——真服 H4（`127889w7b222677t白`，旧选 `6t` / 玄武 `8w`）
+    #   就是靠这条落地。
+    #   两件事合起来才构成这条口径：
+    #     ① **非听牌**把层 1 的带放到「进张损失 ≤ `chain_good_shape_band`」（默认 2）；
+    #     ② 带内**在 `-cut_loss` 之前**插一维「`_good_shape_total` = 两面进张张数」降序。
+    #   ⚠️ **①与 E1 同形，而 E1 单独被全量语料否决**（分歧 943→1103、「对方更好」
+    #     19→271，见 §20.5）—— 但 E1 的错是「**只把带敞开**，让一整套在 `band=0` 下
+    #     标定过的旧维度（`cut_loss`/`keep_blocks`/`shape`）去给 29% 的决策点投票」。
+    #     这条比 E1 多的是②这个**新维度**，所以**不是同一件事**，必须单独跑语料。
+    #     对照臂就是 `smart8bf`（= 只做①、不做②）。
+    #   ⚠️ 判据用「**两面**进张张数」而不是笼统的「好形」：H4 上「好形**种类**」口径
+    #     argmax 是 `7b`、「好形**张数**」（面子+两面）口径 `8w`/`7b` 并列 —— 都挑不出
+    #     玄武的 `8w`；**只有只看两面才分得开**（19 / 15 / 12）。推导见 `_good_shape_total`。
+    chain_good_shape = os.environ.get("HZ_V8_GOOD_SHAPE", "0") != "0"
+    chain_good_shape_band = _env_int("HZ_V8_GOOD_SHAPE_BAND", 2)
     # 2.1 番数潜力（爆头 tier / 摸张）是否进链
     chain_baotou = os.environ.get("HZ_V8_BAOTOU", "1") != "0"
     # **不把「摸白」算成爆头进张**（用户 2026-10-01 口径；见 DISCARD_CHAIN §12）
@@ -1379,6 +1395,18 @@ class SmartV8NoKeepPairTenpai(SmartV8Policy):
 
     name = "smart8nt"
     chain_keep_pair_tenpai = False
+
+
+class SmartV8GoodShape(SmartV8Policy):
+    """v8 **打开**「进张损失 ≤ 2 时，带内按两面进张张数排序」（2026-10-07，H4 课题）。
+
+    与 `SmartV8BandFarAll`（`smart8bf`，只有「放宽带」这半条、被语料否决）配对：
+    两臂的差别**只有**「带内多不多一个『两面进张』维度」——
+    拿 `smart8gs` vs `smart8bf` 就能把「新维度」的净贡献从「扩带」的代价里剥出来。
+    """
+
+    name = "smart8gs"
+    chain_good_shape = True
 
 
 class SmartPolicyControl(SmartPolicy):
@@ -2635,7 +2663,14 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
     _far = (not tenpai
             and (best >= 3 or getattr(v8, "chain_band_far_all", False)))
     _band = getattr(v8, "chain_band_far", 2) if _far else v8.chain_band
+    # ★ 2026-10-07 好形进张优先（用户口径，见类体 `chain_good_shape`）：
+    #   非听牌把带放到「进张损失 ≤ chain_good_shape_band」，带内再由新维度按两面进张排序。
+    _gs_on = bool(not tenpai and getattr(v8, "chain_good_shape", False))
+    if _gs_on:
+        _band = max(_band, getattr(v8, "chain_good_shape_band", 2))
     band = [(t, a) for t, a in keep if tmax - top[t] <= _band]
+    # 只对**带内**候选算（带外没机会，算了白花）；`_good_shape_cached` 有 lru_cache 兜底。
+    _gs = {t: _good_shape_total(a, melds, pub) for t, a in band} if _gs_on else {}
 
     # ★ 2026-10-03 听牌态**交换率**（用户口径，与副露侧同源）：
     # 「**有白**的时候，如果切 a 的**爆头进张增量**超过切 a 的**听口损失**，
@@ -2778,6 +2813,12 @@ def _pick_discard_v8(ids, melds, pub, hold=None, ctx=None, shape=None, v8=None):
             # 曾压过切 2w（听 1w，墙上 4 张）—— 因为旧序让 `cut_loss`/`cut_priority`
             # （"边张先切"）先说话，4 张与 3 张这个差别从头到尾没被比较过。
             k.append(top[t] if tenpai else 0)
+        # ★ 2026-10-07（用户口径）「**带内更重视形状，多保留好形进张**」：两面进张张数，
+        #   降序（越多越好）。位置在 `_keep_baotou` 的存在性之后、`-cut_loss` 之前 ——
+        #   即「能转爆头」这条硬口径仍然压在最上面，形状只压 `cut_loss`/`keep_blocks`/
+        #   `shape`/`connect` 那一组（它们都是按 `band=0` 标定的，见 `chain_good_shape`）。
+        if _gs_on:
+            k.append(_gs.get(t, 0))
         # ★ 2026-10-04（用户口径）「听牌态追爆头」：**番数潜力提到 `cut_loss` 之前**。
         # 病根：带被「爆头交换率」放宽之后，放进来的候选本该靠番数潜力说话，可旧序里
         # `-cut_loss`（第 3 位）排在番数潜力（第 4 位）**前面** ⇒ 交换率放行了、形状又把
@@ -2840,6 +2881,45 @@ def _eff_total(ids13, melds, pub) -> float:
     """
     visible = tuple(pub) if pub else tuple([0] * 34)
     return _eff_total_cached(tuple(ids13), _meld_cache_key(melds), visible)
+
+
+@lru_cache(maxsize=4096)
+def _good_shape_cached(ids_key, meld_key, pub_key):
+    melds = [{"kind": k, "tiles": list(tiles)} for k, tiles in meld_key]
+    ids = list(ids_key)
+    n = 0
+    for t, info in ukeire(ids, melds, visible=list(pub_key)).items():
+        if info["kind"] not in ("win", "advance"):
+            continue
+        # 摸进 `t` 之后，看 `t` 落进哪个块 —— 落在**两面**里才算好形进张
+        for b in blocks.decompose(ids + [t]):
+            if b.kind == blocks.RYANMEN and t in b.tiles:
+                n += info["weight"]
+                break
+    return n
+
+
+def _good_shape_total(ids13, melds, pub) -> int:
+    """「**两面进张张数**」＝ 进张里落到两面搭子的那部分（张数，非种类数）。
+
+    ★ 2026-10-07（用户口径）：「**进张损失不超过 2 枚的情况下，更重视形状，
+    多保留好形进张**」—— 真服 H4（`127889w7b222677t白`）要靠这条落地。
+
+    ⚠️ **为什么是「两面」而不是笼统的「好形」**（实测 H4 四个候选，穷举进张 + 逐张归类）：
+
+    | 弃 | 进张 | 好形**种类**(面子/两面块数) | 好形**张数**(面子+两面) | **两面张数** |
+    |---|---|---|---|---|
+    | 8w ← 玄武 | 29 | 7 | 23 | **19** |
+    | 7b | 29 | **8** | 23 | 15 |
+    | 6t ← 旧 | **31** | 7 | 22 | **12** |
+
+    种类口径 → argmax 是 `7b` ✗；面子+两面张数 → `8w` 与 `7b` 并列 23 ✗；
+    **只有「只看两面」时分得开**（19 / 15 / 12），且把 `RANK[FACE]` 调到 13 结论不变
+    （19 / 11 / 8）。原因：`6t` 那张的「好形」有一半是把**本来就快成的形状凑成面子**
+    （`7w`/`8w`/`7t`），而 `8w` 的 19 张**全是两面**（占它进张的 66%，`6t` 只占 39%）。
+    """
+    visible = tuple(pub) if pub else tuple([0] * 34)
+    return _good_shape_cached(tuple(ids13), _meld_cache_key(melds), visible)
 
 
 def _struct_score_v2(ids) -> int:

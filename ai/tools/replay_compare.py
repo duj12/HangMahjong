@@ -50,8 +50,9 @@ from hzbot.strategy.smart import (SmartPolicy, SmartV3Policy, SmartV5NoDrift,  #
                                   SmartV6No3, SmartV6No4, SmartV6No5, SmartV6No6,
                                   SmartV6No7, SmartV6No8, SmartV6No9,
                                   SmartV6Policy, SmartV8BandFarAll,
-                                  SmartV8NoKeepPairTenpai, SmartV8NoKeepPair,
-                                  SmartV8NoRatio, SmartV8Policy)
+                                  SmartV8GoodShape, SmartV8NoKeepPairTenpai,
+                                  SmartV8NoKeepPair, SmartV8NoRatio,
+                                  SmartV8Policy)
 
 # ⚠️ 事件流里的牌是**牌码字符串**（'白'），而 `BAI` 是下标 33 ——
 # 混比会恒为 False（2026-10-03 发现：本文件三处 `== BAI` 都是死代码：
@@ -72,6 +73,7 @@ BASE_POLICIES = {
     "smart8nt": SmartV8NoKeepPairTenpai,   # 只关「听牌态」保对分支（§20.7a）
     "smart8nr": SmartV8NoRatio,            # 关 E3 听牌损听口换爆头（§20.2）
     "smart8bf": SmartV8BandFarAll,         # 开 E1（**已被语料否决**，§20.5，仅对照）
+    "smart8gs": SmartV8GoodShape,          # 开「进张损失≤2 时带内按两面进张排序」（H4 课题）
     "smart6n1": SmartV6No1, "smart6n2": SmartV6No2, "smart6n3": SmartV6No3,
     "smart6n4": SmartV6No4, "smart6n5": SmartV6No5, "smart6n6": SmartV6No6,
     "smart6n7": SmartV6No7, "smart6n8": SmartV6No8, "smart6n9": SmartV6No9,
