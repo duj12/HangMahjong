@@ -1460,6 +1460,23 @@ class SmartV8BandFarNear(SmartV8Policy):
     chain_band_far_near = 1
 
 
+class SmartV8GoodShapeNoBand(SmartV8Policy):
+    """v8 开形状键但 **ΔE 带一动不动**（`chain_good_shape_band=0`）——
+    把「两面进张排序」单独隔离出来的**唯一干净配置**。
+
+    其余六个形状/扩带臂的带全都被放宽了，所以它们的差异里混了「扩带」这一项，
+    没法回答「形状键自己值不值」。本臂下带仍是 `band=0`（`best<=2` 时只有恰好
+    `tmax` 的候选进带），形状键退化成**只在这些 `tmax` 候选之间破平局**。
+
+    预期：**拿不下 H4**（8w 的 ΔE=2 > 0 ⇒ 进不了带）—— 它不服务 H4 课题，
+    存在的意义是给「这套 `_good_shape_total` 机制要不要留着」一个答案。
+    """
+
+    name = "smart8g0"
+    chain_good_shape = True
+    chain_good_shape_band = 0
+
+
 class SmartPolicyControl(SmartPolicy):
     """P3b A/B 对照臂：smart 弃牌 + 旧口径 碰/明杠/杠（无吃、明杠遇即杠）。
 

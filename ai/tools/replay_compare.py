@@ -51,7 +51,8 @@ from hzbot.strategy.smart import (SmartPolicy, SmartV3Policy, SmartV5NoDrift,  #
                                   SmartV6No7, SmartV6No8, SmartV6No9,
                                   SmartV6Policy, SmartV8BandFarAll, SmartV8BandFarNear,
                                   SmartV8GoodShape, SmartV8GoodShapeLate,
-                                  SmartV8GoodShapeNear, SmartV8NoKeepPairTenpai,
+                                  SmartV8GoodShapeNear, SmartV8GoodShapeNoBand,
+                                  SmartV8NoKeepPairTenpai,
                                   SmartV8NoKeepPair, SmartV8NoRatio,
                                   SmartV8Policy)
 
@@ -77,6 +78,7 @@ BASE_POLICIES = {
     "smart8gs": SmartV8GoodShape,          # 开「进张损失≤2 时带内按两面进张排序」（H4 课题）
     "smart8gl": SmartV8GoodShapeLate,      # 同上，形状键挪到 cut_loss 之后（弱）
     "smart8gs1": SmartV8GoodShapeNear,     # 同上，只在 best==1 生效（窄）
+    "smart8g0": SmartV8GoodShapeNoBand,    # 只开形状键、不动带（隔离形状键本身）
     "smart8bn": SmartV8BandFarNear,        # 只在 best==1 扩带、不给形状键
     "smart6n1": SmartV6No1, "smart6n2": SmartV6No2, "smart6n3": SmartV6No3,
     "smart6n4": SmartV6No4, "smart6n5": SmartV6No5, "smart6n6": SmartV6No6,

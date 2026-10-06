@@ -28,6 +28,7 @@ from hzbot.strategy.smart import (SmartPolicy, SmartV3Policy, SmartV5NoDrift,
                                   SmartV6No9, SmartV6Policy, SmartV8BandFarAll,
                                   SmartV8BandFarNear, SmartV8GoodShape,
                                   SmartV8GoodShapeLate, SmartV8GoodShapeNear,
+                                  SmartV8GoodShapeNoBand,
                                   SmartV8NoKeepPairTenpai,
                                   SmartV8NoKeepPair, SmartV8NoRatio, SmartV8Policy)
 
@@ -68,6 +69,7 @@ POLICIES: dict[str, type[Policy]] = {
     "smart8gl": SmartV8GoodShapeLate,   # 同上，但形状键挪到 cut_loss **之后**（更弱）
     "smart8gs1": SmartV8GoodShapeNear,  # 同上，但只在 best==1 生效（更窄）
     "smart8bn": SmartV8BandFarNear,     # 只在 best==1 扩带、**不给形状键**（对照臂）
+    "smart8g0": SmartV8GoodShapeNoBand,  # 只开形状键、**不动带**（隔离形状键本身）
     # 旧名兼容别名
     "hz": HzPolicy,
     "smart": SmartPolicy,
