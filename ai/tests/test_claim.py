@@ -14,15 +14,16 @@ from __future__ import annotations
 
 import random
 import unittest
+from dataclasses import replace
 
 from hzbot.engine.eval_hand import win_any_draw
 from hzbot.engine.tiles import parse
 from hzbot.sim import game as S
 from hzbot.sim.game import play_round
 from hzbot.strategy.claim import (ClaimCtx, GangCtx, claim_reform, protected_tiles,
-                                   value_claim, value_gang)
+                                   value_claim, value_claim_v6, value_gang)
 from hzbot.strategy.hz import HzPolicy
-from hzbot.strategy.smart import SmartPolicy, SmartV3Policy
+from hzbot.strategy.smart import SmartPolicy, SmartV3Policy, SmartV8Policy
 
 _Z = [0] * 34
 _5B = parse(["5b"])[0]
@@ -243,6 +244,53 @@ class ChiDisciplineTest(unittest.TestCase):
         vis[parse(["1w"])[0]] = 2
         self.assertIsNone(value_claim(_claim(hand, "1w", visible=vis)))
 
+
+
+class SelfDiscardCountTest(unittest.TestCase):
+    """用户口径（2026-10-06，真服 `a_132ad955fdbd_r1_b9_t0` 第 5 局）：
+    **即将切出的那张必须计入「切后」的已现计数**（它马上进自己牌河，不可能再摸到）。
+
+    局面：暗牌 `3b 4b 5b · 4w 5w · 4t 4t` + 吃 `1t2t3t` + 碰 `9b9b9b`，上家打 `3w`。
+    吃 `3w` 后只剩 `3b`（或 `6b`）可切，等于「把已成型的 `345b` 面子拆回 `4b5b` 搭子，
+    把 `4w5w` 两面升成面子」——面子块数原地不动，只换听口，却要付出一副露 + 自己那次摸牌。
+
+    旧口径把「自己刚切出的 `3b`」仍算 4 枚 → 听口 `9 → 11`（+2）恰好压线过
+    `_retune_loss_budget()` → 收下；真实只有 3 枚 → `9 → 10`（+1）→ 拒收。
+    """
+
+    _CONC = ["3b", "4b", "4t", "4t", "4w", "5b", "5w"]
+    _MELDS = ({"kind": "chi", "tiles": ["1t", "2t", "3t"]},
+              {"kind": "peng", "tiles": ["9b", "9b", "9b"]})
+    # 该局切牌前一刻的四家牌河 + 四家副露（含自家，口径同真服 `_pub`）
+    _VISIBLE = {"1w": 4, "2w": 3, "3w": 2, "4w": 1, "6w": 1, "7w": 3, "8w": 3,
+                "9w": 5, "1b": 3, "2b": 3, "4b": 1, "5b": 4, "6b": 1, "7b": 2,
+                "8b": 4, "9b": 5, "1t": 1, "2t": 3, "3t": 2, "5t": 1, "7t": 1,
+                "8t": 2, "9t": 1, "东": 3, "南": 5, "西": 2, "北": 4, "发": 1}
+
+    def _ctx(self, v6=None):
+        vis = list(_Z)
+        for code, n in self._VISIBLE.items():
+            vis[parse([code])[0]] = n
+        ctx = _claim(self._CONC, "3w", melds=self._MELDS, visible=vis, up=True, cc=1)
+        return replace(ctx, v6=v6) if v6 is not None else ctx
+
+    def test_chi_that_pays_a_face_for_one_wait_not_taken(self):
+        self.assertIsNone(value_claim_v6(self._ctx(v6=SmartV8Policy())))
+
+    def test_gain_is_one_not_two(self):
+        # 钉住算错的量：切 `3b` 后听 `3b/6b/白`，`3b` 只有 3 枚（自己刚切出去一张）
+        from hzbot.strategy.claim import _wait_value
+        ctx = self._ctx()
+        ids = sorted(parse(self._CONC))
+        melds = list(self._MELDS)
+        after = [t for t in ids if t not in (parse(["4w"])[0], parse(["5w"])[0])]
+        d = parse(["3b"])[0]
+        after.remove(d)
+        melds2 = melds + [{"kind": "chi", "tiles": ["3w", "4w", "5w"]}]
+        v_after = list(ctx.visible)
+        v_after[d] += 1
+        self.assertEqual(_wait_value(ids, melds, list(ctx.visible)), 9)   # 3w:2+6w:3+白:4
+        self.assertEqual(_wait_value(after, melds2, v_after), 10)         # 3b:3+6b:3+白:4
 
 
 class GangValueTest(unittest.TestCase):

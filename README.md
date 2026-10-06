@@ -22,7 +22,7 @@
 │   │   ├── mortal/         smart4 的 mortal 顾问接入（需 torch/riichi，实验臂）
 │   │   ├── main.py         锦标赛 / 测试房对练入口
 │   │   └── main_free.py    自由对战入口（kind=auto 自动匹配）
-│   ├── tests/              单测（598 项，全绿）
+│   ├── tests/              单测（600 项，全绿）
 │   ├── tools/              真服探针/对拍脚本（replay_compare 逐手对账、限频、fan-calc、离线审计）
 │   ├── docs/               ★ 文档（见下「文档导航」）
 │   ├── logs/               跑批日志 + 赛后牌谱缓存（不入库）
@@ -222,7 +222,7 @@ python tools/xuanwu_hu_fixture.py --eval     # 复跑秒级；--build 才需要�
 
 ## 状态
 
-- 单测 **598 绿**：`cd ai && python -m unittest discover -s tests`
+- 单测 **600 绿**：`cd ai && python -m unittest discover -s tests`
 - **判胡已收敛为单一真源**（`ev.hu_decision`，v3/v5/v6/v8 与 sim/net 同链）；
   net 活墙/可见计数按 2026-10-03 修正后与离线口径对齐
 - 真服最近一轮（2026-10-03，80 小局）：净分 −98；与离线重放对拍 **2614 手 10 处分歧、其中 0 处是策略分歧**

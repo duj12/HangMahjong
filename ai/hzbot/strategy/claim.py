@@ -526,6 +526,17 @@ def _v6_candidate(ctx: ClaimCtx, act: dict, paid: list[int], meld: dict):
     after = list(rem)
     after.remove(d)
     dcode = ids2codes([d])[0]
+    # ★ 2026-10-06（用户口径）：**即将切出的 `d` 必须计入「已现」** —— 它马上要进自己的
+    #   牌河，不可能再被自己摸到。`visible`（= 四家牌河 + 四家副露，含自家，与真服 `_pub`
+    #   同源）是**切牌前**的快照，那张牌此刻还没落地，于是「切后」局面被算成「这张牌还剩
+    #   满 4 张」。真服 `a_132ad955fdbd_r1_b9_t0` 第5局（座3 `345b 45w 44t` + `chi123t`
+    #   + `peng999b`，上家打 `3w`）：弃 `3b` 后听 `3b/6b/白`，`3b` 被记成 4 枚 → 听口
+    #   9→11（+2）⇒ 恰好压线过 `_retune_loss_budget`；**实为 3 枚**（自己刚切一张）→
+    #   9→10（+1）⇒ 本该直接拒收。这一手「吃掉 `45w` 两面搭子升成面子、再把已成型的
+    #   `345b` 拆回 `4b5b` 搭子」，面子的块构成原地不动，只换了听口，却要付出一副露 +
+    #   放弃自己那一次摸牌（吃 = 用上家的弃张替换自己的摸牌）。
+    vis_after = list(visible)
+    vis_after[d] += 1
 
     # 白富余飘优先：副露后切一张白仍任意即胡。
     if rem.count(BAI) > 0:
@@ -537,8 +548,8 @@ def _v6_candidate(ctx: ClaimCtx, act: dict, paid: list[int], meld: dict):
     sh1 = shanten(after, melds2).best
     if win_any_draw(after, melds2):
         return act, dcode, (99, 0, 0, 0, 0)
-    tier1, n1 = _baotou_tier_visible(after, melds2, visible)
-    eff1 = _eff_total(after, melds2, visible)
+    tier1, n1 = _baotou_tier_visible(after, melds2, vis_after)
+    eff1 = _eff_total(after, melds2, vis_after)
     sh0 = _claim_shanten(ids, list(ctx.melds))          # ★ 七对远态用面子手向听
     tier0, _ = _baotou_tier_visible(ids, list(ctx.melds), visible)
     shape_decomp = getattr(ctx.v6, "shape_decomp", False)
@@ -611,20 +622,27 @@ def _claim_shanten(conc_ids, melds) -> int:
     return s.best
 
 
-def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
+def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2, vis_after=None) -> bool:
+    """副露后这一手能不能收。
+
+    `vis_after`：**切后**的「已亮出」计数 —— 调用方须把即将切出的那张计入（见
+    `_v6_candidate` 里 2026-10-06 那段注释）。默认 `None` = 退回切牌前的 `ctx.visible`
+    （旧调用方行为不变，但会**高估**那一张的存量）。
+    """
     from hzbot.strategy.smart import _eff_total
 
     ids = _ids(ctx.conc)
     melds = list(ctx.melds)
     visible = list(ctx.visible) if ctx.visible else [0] * 34
+    v_after = list(visible) if vis_after is None else list(vis_after)
     sh0 = _claim_shanten(ids, melds)                    # ★ 七对远态用面子手向听
     sh1 = shanten(after, melds2).best
     if sh1 > sh0:
         return False
     tier0, n0 = _baotou_tier_visible(ids, melds, visible)
-    tier1, n1 = _baotou_tier_visible(after, melds2, visible)
+    tier1, n1 = _baotou_tier_visible(after, melds2, v_after)
     eff0 = _eff_total(ids, melds, visible)
-    eff1 = _eff_total(after, melds2, visible)
+    eff1 = _eff_total(after, melds2, v_after)
     if sh1 < sh0:
         return True
     if sh0 == 0:
@@ -634,7 +652,7 @@ def _v6_candidate_accepted(ctx: ClaimCtx, after, melds2) -> bool:
         # 枚数含财神通道、按 `ukeire` 的成胡判定（`555t+6t` 摸 `4t/7t` 会重读成
         # `456t/567t + 55t`，不能用「单骑那一张」当听口 —— 那是错的，踩过）。
         loss = (_wait_value(ids, melds, visible)
-                - _wait_value(after, melds2, visible))
+                - _wait_value(after, melds2, v_after))
         if tier1 < tier0:
             # ★ 2026-10-04（用户口径）：**无白也走交换律**。
             #   原先这里是 `tier1 < tier0 and (not tanki_needs_white or 白>0)` ——
@@ -908,7 +926,12 @@ def value_claim_v6(ctx: ClaimCtx) -> dict | None:
         if (key[0] < 99 and shanten(after, melds + [meld]).best == sh0
                 and not getattr(ctx.v6, "open_same_enabled", True)):
             continue
-        if key[0] >= 99 or _v6_candidate_accepted(ctx, after, melds + [meld]):
+        # ★ 2026-10-06：切后判据的「已现」必须含**即将切出的这张 `d`**（口径与
+        #   `_v6_candidate` 里同源）—— 见那里的长注释。
+        vis_after = [0] * 34 if not ctx.visible else list(ctx.visible)
+        vis_after[d] += 1
+        if key[0] >= 99 or _v6_candidate_accepted(ctx, after, melds + [meld],
+                                                  vis_after=vis_after):
             if best is None or key > best[0]:
                 best = (key, act, dcode)
     if best is None:
