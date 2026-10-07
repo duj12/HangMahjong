@@ -121,44 +121,91 @@ class Backoff429Test(unittest.IsolatedAsyncioTestCase):
 
 
 class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
-    """分层令牌桶 + 严格记账（2026-10-07 Phase 1.1 / 1.2）。
+    """分层令牌桶 + 严格记账（2026-10-07 Phase 1.1 / 1.2，同日按 R2/R2b 实测改正）。
 
     这三件事分开测，因为它们在真服上**错得看不出来**：
-    · 超发不记账 ⇒ `rps1s` 越过 16/s 墙而日志里一切正常（R1 实测 >15 占 14.1%）；
-    · `bg` 也能超发 ⇒ 全量快照/补拉把开窗的 GET 饿在后面（`GET_bucket` p99 1651ms）；
+    · 超发不记账 ⇒ `rps1s` 越过墙而日志里一切正常；
+    · `bg` 不封顶 ⇒ 全量快照/补拉把开窗的 GET 饿在后面（`GET_bucket` p99 1651ms）；
     · 没有墙守卫 ⇒ "顶满"和"撞墙"之间没有刹车，越撞越退避、越退避越超窗。
+
+    ★ 还有第四条，**是这一版新增的**：超发权**只能给 `action`**。
+      曾经 `hot` 也能超发、且 `hot` 是 `get()` 的默认档 ⇒ 每一条普通 `/state` 轮询都在超发
+      ⇒ R2 实测 `rps1s` 21~27、`GET_bucket` p99 1651→2622ms、碰/吃超窗率 11.9%→14.2%、
+      代打 24→84，**比不改还差**。下面 `test_poll_never_over_issues` 锁死这一点。
     """
 
-    async def test_hot_over_issue_records_debt(self):
-        """hot 拿不到令牌而超发 ⇒ 桶必须扣成**负数**（负债），否则总量会越墙。
+    async def test_action_over_issue_records_debt(self):
+        """`action` 拿不到令牌而超发 ⇒ 桶必须扣成**负数**（负债），否则总量会越墙。
 
-        ⚠️ 必须把桶的回填压到接近 0 才测得到：`HOT_RPS=12` × `HOT_WAIT=0.15s` = 等待窗内
-        就回填 1.8 个令牌 ⇒ **单个**请求几乎总能等到令牌，超发只发生在**多桌同时抢**时。
+        ⚠️ 必须把桶的回填压到接近 0 才测得到：`TOTAL_RPS=15` × `HOT_WAIT=0.15s` = 等待窗内
+        就回填 2.2 个令牌 ⇒ **单个**请求几乎总能等到令牌，超发只发生在**多桌同时抢**时。
         所以这里显式模拟"10 桌一起来"的争抢（回填 ≈0）。
         """
         c = _mk_client(conc=2)
         c._hot_tokens = 0.0
         c._hot_last = time.monotonic()
-        with mock.patch.object(H, "HOT_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
-            await c._acquire(False, "hot")
+        with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
+            await c._acquire(True, "action")
         self.assertEqual(c._n_hot_over, 1)
         self.assertLessEqual(c._hot_tokens, 0.0,
                              "超发没记账 = 白送请求，rps1s 会越墙（Phase 1.1 修的正是这个）")
 
+    async def test_poll_never_over_issues(self):
+        """★ 普通轮询（`hot` / `normal`）**永远不许超发** —— R2 回归的根因就是它。
+
+        判据用"桶被抽干后必须**阻塞**"来锁：超发的话 `_acquire` 会立刻返回；
+        严格排队就会一直等（这里 0.3s 后仍未结束）。
+        """
+        for prio in ("hot", "normal"):
+            c = _mk_client(conc=2)
+            c._hot_tokens = 0.0
+            c._hot_last = time.monotonic()
+            with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
+                task = asyncio.create_task(c._acquire(False, prio))
+                try:
+                    await asyncio.sleep(0.3)
+                    self.assertFalse(task.done(),
+                                     f"`{prio}` 超发了 —— 普通轮询又拿到了超发权（R2 回归）")
+                    self.assertEqual(c._n_hot_over, 0)
+                finally:
+                    task.cancel()
+
     async def test_strict_off_restores_free_over_issue(self):
-        """`HZ_STRICT_TOKENS=0` 必须精确恢复今日的"白送"行为（对拍臂）。"""
+        """`HZ_STRICT_TOKENS=0` 必须精确恢复"白送"行为（对拍臂），针对仍有超发权的 `action`。"""
         c = _mk_client(conc=2)
         c._hot_tokens = 0.0
         c._hot_last = time.monotonic()
-        with mock.patch.object(H, "HOT_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05), \
+        with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05), \
                 mock.patch.object(H, "STRICT_TOKENS", False):
-            await c._acquire(False, "hot")
+            await c._acquire(True, "action")
         self.assertEqual(c._n_hot_over, 1)
         self.assertGreaterEqual(c._hot_tokens, 0.0, "关掉记账后不该留下负债")
 
-    async def test_bg_never_over_issues(self):
-        """`bg` 是**硬上限**：没令牌就等，绝不超发 —— 这样它永远饿不死开窗的 hot。"""
+    async def test_split_off_restores_phase0_for_polls(self):
+        """★ `HZ_PRIO_SPLIT=0` 必须真的恢复 Phase 0 —— 普通轮询严格排队。
+
+        这个开关曾经**回不掉** R2 的回归（它只换桶，`get()` 的 `priority="hot"` 默认还在），
+        于是对拍臂量出来的"分桶的功劳"其实是"超发的锅"。这条测试锁住"回得掉"。
+        """
         c = _mk_client(conc=2)
+        c._tokens = 0.0
+        c._tok_last = time.monotonic()
+        c._hot_tokens = 0.0
+        c._hot_last = time.monotonic()
+        with mock.patch.object(H, "PRIO_SPLIT_ON", False), \
+                mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
+            task = asyncio.create_task(c._acquire(False, "normal"))
+            try:
+                await asyncio.sleep(0.3)
+                self.assertFalse(task.done(), "单桶臂下普通轮询仍在超发 —— 这不是 Phase 0")
+            finally:
+                task.cancel()
+
+    async def test_bg_passes_both_gates(self):
+        """`bg` 是**附加**上限：主桶令牌充足、bg 桶没令牌时，仍然要等（不能绕过天花板）。"""
+        c = _mk_client(conc=2)
+        c._hot_tokens = 10 ** 6                 # 主桶给足 —— 这条量的是 bg 自己的天花板
+        c._hot_last = time.monotonic()
         c._bg_tokens = 0.0
         c._bg_last = time.monotonic()
         task = asyncio.create_task(c._acquire(False, "bg"))
@@ -167,6 +214,26 @@ class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(task.done(), "bg 超发了 —— 全量快照会来抢令牌")
         finally:
             task.cancel()
+
+    async def test_bg_does_not_steal_main_bucket_quota(self):
+        """`bg` 先过自己的闸、**再**过主桶 ⇒ bg 排队时不该白占着主桶额度。
+
+        顺序写反（先扣主桶再等 bg）会让一次 bg 排队顺手吃掉一个主桶令牌，
+        增量轮询的额度就被"正在排队的 bg"偷走了 —— 正是本次要修的那类浪费。
+        """
+        c = _mk_client(conc=2)
+        c._bg_tokens = 0.0
+        c._bg_last = time.monotonic()
+        c._hot_tokens = 10 ** 6
+        c._hot_last = time.monotonic()
+        before = c._hot_tokens
+        task = asyncio.create_task(c._acquire(False, "bg"))
+        try:
+            await asyncio.sleep(0.2)
+        finally:
+            task.cancel()
+        self.assertGreaterEqual(c._hot_tokens, before,
+                                "bg 在等自己的闸时就扣了主桶令牌（两道闸的顺序反了）")
 
     async def test_bg_refill_rate_is_capped(self):
         """`bg` 桶按 `BG_RPS` 回填：0.2s 只该攒到 ~0.6 个令牌（不足 1 ⇒ 仍等）。"""
@@ -178,7 +245,7 @@ class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
                         "bg 回填速率明显超过 BG_RPS")
 
     async def test_wall_guard_blocks_over_issue(self):
-        """5s 内 429 超阈值 ⇒ 关掉 hot 超发（改成老实等令牌），冷却期后自动恢复。"""
+        """5s 内 429 超阈值 ⇒ 关掉超发（改成老实等令牌），冷却期后自动恢复。"""
         c = _mk_client(conc=2)
         c._429_t = [time.monotonic()] * (H.WALL_429_GUARD + 1)
         c._hot_tokens = 0.0
@@ -188,7 +255,8 @@ class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(c._wall_blocked(), "冷却期内应继续返回 True")
         self.assertEqual(c._wall_until, until, "重复判定把冷却期**越延越长**了")
         # 冷却期内：老实等令牌，不许超发
-        await asyncio.wait_for(c._acquire(False, "hot"), timeout=2.0)
+        await asyncio.wait_for(
+            c._acquire(True, "action"), timeout=2.0)
         self.assertEqual(c._n_hot_over, 0, "撞墙期间还在超发 —— 守卫形同虚设")
         self.assertEqual(c._n_wall_gated, 1)
 
