@@ -2121,7 +2121,12 @@ class GamePlayer:
             return True
         except ApiError as e:
             if e.status == 409:
-                log.warning("[%s] %s 动作 %s → 409 %s", self.cfg.role, self.gid, action, e.code)
+                # ★ 2026-10-07：**必须打 body**。原来只打 `e.code`（恒为 INVALID_ACTION），
+                # 于是"窗已关"和"这张牌你根本没有"这两种完全不同的拒绝长得一模一样。
+                # 实测 R6：32 次副露失败里 22 次是"窗内被拒"（POST 44ms 就发出去了还被拒），
+                # 光看 code 无从判断 —— 服务端的 message 就在 body 里，白丢的证据。
+                log.warning("[%s] %s 动作 %s → 409 %s body=%s", self.cfg.role, self.gid, action,
+                            e.code, str(e.body)[:300])
                 return False
             if e.status in (0, 429):
                 # 网络中断 / 429 退避耗尽：当作"没提交上"，交上层重同步/重试。
