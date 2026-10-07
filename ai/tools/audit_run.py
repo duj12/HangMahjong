@@ -17,6 +17,12 @@ notify 重连数……）都是临时 grep 出来的：口径每次不同、数�
 * **服务端断响应**：`HTTP Request:` 行是 httpx **收到响应**才打的 → 连续 >60s 没有它
   = 我们的请求一个都没回来。0914 夜場出现两段共 750s，那期间服务端照常发牌
   （终局响应 seq 比我们 cursor 高 744），我方座位全程由服务端代打。
+  ⚠️ **必须排除「轮间空档」**（2026-10-07 修）：自由对战一轮打完是
+  `会话结束` → 脚本匹配/入席 → `自由对战入席`，中间**本来就没有请求**，被算成"服务端不响应"
+  纯属自伤（实测 4 段 307s **全部**落在这种空档里；2026-10-03 那次 28 段 2161s 同因）。
+  现在的口径：**被 `会话结束`→`自由对战入席` 完整包住的那段单独列出、不计入断响应**；
+  只有真正在正常打牌途中出现的静默才算断线。要分辨"链路/平台整体不可达" vs
+  "只有 game 请求被掐"，看 `[net-health] 探针` 行。
 * **单桌沉默**：`提交 {...}` 是我方动作。相邻两次间隔的 p99 ≈ 19s、中位 ≈ 9s，
   所以 >60s 只可能是"这张桌没在按策略打"，不是正常局间等待。
 * **决策态手长**：`_decide` 入口恒为 `14-3M`（27328 条实测无一例外）。偏离 =
@@ -57,11 +63,20 @@ def n_tiles(s: str) -> int:
     return len(TILE.findall(s))
 
 
+def _iter_lines(path: Path):
+    """逐行读且**保证关文件**（直接 `for line in path.open(...)` 会漏 fd，跑测报 ResourceWarning）。
+    日志动辄上百 MB，所以仍然流式读，不 `read_text` 整份进内存。"""
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        yield from fh
+
+
 def audit(path: Path) -> str:
     games: dict = collections.OrderedDict()
     rooms_seen: dict = {}
     last_resp: int | None = None
     resp_gaps: list = []
+    round_gap_spans: list = []      # (起, 止) —— 会话结束 → 下一轮入席
+    pending_end: int | None = None
     diag_total = 0
     diag_bad = collections.Counter()
     daida_rooms = collections.Counter()
@@ -69,7 +84,7 @@ def audit(path: Path) -> str:
     crashes = 0
     commits = 0
 
-    for line in path.open(encoding="utf-8", errors="replace"):
+    for line in _iter_lines(path):
         m = TS.match(line)
         if not m:
             continue
@@ -78,6 +93,12 @@ def audit(path: Path) -> str:
             if last_resp is not None and t - last_resp > RESP_GAP_SECS:
                 resp_gaps.append((last_resp, t, t - last_resp))
             last_resp = t
+        # 轮间空档：会话结束 → 下一轮入席。这段没有请求是**预期**的，不能当断响应。
+        if "会话结束" in line:
+            pending_end = t
+        elif "自由对战入席" in line and pending_end is not None:
+            round_gap_spans.append((pending_end, t))
+            pending_end = None
         nid = re.search(r"(a_[0-9a-f]{12}_r\d+_b\d+_t\d+)/notify", line)
         if nid:
             notify[nid.group(1)] += 1
@@ -111,6 +132,16 @@ def audit(path: Path) -> str:
             if n_tiles(hand) != 14 - 3 * n_meld:
                 diag_bad[(n_meld, n_tiles(hand))] += 1
 
+    # ---- 断响应：把「轮间空档」摘出去 ----
+    # 只有**完整落在** `会话结束 → 入席` 那段里的静默才算预期。两端各留一点容差：
+    # 起端 5s 是给「最后一次轮询比 `会话结束` 早几秒」的日志顺序；止端 2s 是给
+    # 「先发 match、同秒才打出入席行」。**超出容差 = 新一轮也没起来/也断着 → 照报**。
+    def _in_round_gap(a: int, b: int) -> bool:
+        return any(a >= s - 5 and b <= e + 2 for s, e in round_gap_spans)
+
+    round_silent = [g for g in resp_gaps if _in_round_gap(g[0], g[1])]
+    resp_gaps = [g for g in resp_gaps if not _in_round_gap(g[0], g[1])]
+
     # ---- 单桌沉默 ----
     silent = []
     for gid, d in games.items():
@@ -134,8 +165,11 @@ def audit(path: Path) -> str:
     L.append("|---|---|")
     L.append("| 房数 / 桌数 | %d / %d |" % (len(rooms_seen), len(games)))
     L.append("| 我方动作提交 | %d |" % commits)
-    L.append("| **服务端断响应段（>%ds）** | **%d 段，共 %ds** |"
+    L.append("| **服务端断响应段（>%ds，已排除轮间空档）** | **%d 段，共 %ds** |"
              % (RESP_GAP_SECS, len(resp_gaps), sum(g[2] for g in resp_gaps)))
+    if round_silent:
+        L.append("| 轮间空档（会话结束→入席，预期静默，不计） | %d 段，共 %ds |"
+                 % (len(round_silent), sum(g[2] for g in round_silent)))
     L.append("| 单桌沉默 >%ds | %d 处，涉及 %d 个房 |"
              % (SILENT_SECS, len(silent), len(by_room)))
     L.append("| 被放弃的桌 | %d |" % len(abandoned))
@@ -152,6 +186,18 @@ def audit(path: Path) -> str:
         L.append("\n> 这段期间服务端通常**仍在正常发牌打牌**，只是我们收不到 —— "
                  "我方座位全程由服务端代打。分辨「链路/平台整体不可达」还是"
                  "「只有 game 请求被掐」看 `[net-health] 探针` 行。\n")
+    else:
+        L.append("✅ **0 段** —— 正常打牌途中没有出现过「请求发出去一个响应都不回」的静默。\n")
+
+    if round_silent:
+        L.append("### 轮间空档（已排除，不计入断响应）\n")
+        L.append("| 起 | 止 | 时长 |")
+        L.append("|---|---|---|")
+        for a, b, gap in round_silent:
+            L.append("| %s | %s | %ds |" % (hm(a), hm(b), gap))
+        L.append("\n> 口径：`会话结束` → 下一轮 `自由对战入席` 之间脚本在匹配/入席，"
+                 "这段时间本来就没有请求。**若某段明显长于其余几段**（入席卡住/新一轮起不来），"
+                 "那才是真问题。\n")
 
     if by_room:
         L.append("## 单桌沉默（该桌没在按策略打）\n")
