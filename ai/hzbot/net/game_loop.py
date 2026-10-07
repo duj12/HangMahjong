@@ -164,6 +164,35 @@ _CLAIM_CONSERVATIVE = os.environ.get("HZ_CLAIM_CONSERVATIVE", "1") != "0"
 # 吃窗定时器相对"吃窗开启"的后置余量（秒）。单边化之后误差不再对称，
 # 这点余量只用来吸收时钟偏移估计本身的残差，不再用来对冲 ±0.5s 量化噪声。
 _CHI_MARGIN = float(os.environ.get("HZ_CHI_MARGIN", "0.08"))
+# ★★ 2026-10-08 R18 定案：吃窗要**打窗口中心**，且要**打多枪**。
+#
+# 把锚的偏差算出来就明白为什么单发必输（`_TS_HALF_MS=500`，事件 `ts` 是整秒）：
+#   `lag_ms = L + (frac−0.5)`，`lag_used = max(0, lag_ms−500)`，
+#   `anchor = recv − lag_used`。取未夹紧那一支：`anchor = T + 0.5 − noise`，noise 均匀 ∈ ±0.5。
+#   ⇒ **锚系统性偏晚 0.5s**（这是"永不早到"的代价），`anchor ∈ [T, T+1]`。
+# 服务端真窗口（R18 从 `/api/test-rooms/.../events` 逐局核对，**不是我方模型**）：
+#   弃牌 `ts=T` → `timeout{window:"peng"}` 恒在 **T+1** → `timeout{window:"chi"}` 恒在 **T+2**。
+#   即碰窗 `[T,T+1]`、吃窗 `[T+1,T+2]`，各 1s，**没有余量**。
+# 于是旧口径 `开火 = anchor + peng + _CHI_MARGIN = T + [1.08, 2.08]`：
+#   均值落在 T+1.58（窗口上半区），尾部 `noise < −0.42` 的那 8% 直接越过 T+2 ⇒
+#   `chi only in chi window`。R18 实测吃窗失败 5 次、碰窗 7 次，**与这个 8% 同量级**。
+# 单发无解：±0.5s 的噪声塞进 1s 的窗，"永不早"与"永不晚"不可兼得。**必须多打几枪** ——
+# 被拒只是白费一次 POST（服务端只回 409，不惩罚、不推进牌局）。
+#   本开关把开火点从"窗沿"挪到"窗**中心**"。**推导（R19 我第一版算错过一次，留档防再犯）**：
+#   锚 `anchor ≈ T + 0.5 − noise`（**均值偏晚 0.5s**），想打中心 `T + 1.5` ⇒ 只要
+#   `D = anchor 到开火的距离 = 1.0 = peng` 即可，即 offset 只需抵消 `_CHI_MARGIN` 的那 0.08。
+#   R19 我把"锚偏晚 0.5"错读成"开火要早 0.5"，写了 −0.5 ⇒ 首枪落到 `T+[0.58,1.58]`，
+#   均值 T+1.08 —— 一半以上砸在**碰窗**里，服务端回 `only next seat can chi`（R19 新增 3 次）。
+# `HZ_CHI_TARGET_OFFSET=0` 精确恢复今日行为（开火点=窗口开启，即 `peng + _CHI_MARGIN`）。
+_CHI_TARGET_OFFSET = float(os.environ.get("HZ_CHI_TARGET_OFFSET", "-0.08"))
+# 吃窗被拒后的补枪次数。**默认 2**：第一枪偏早（落在碰窗）或压在左沿时，后面两枪还能进窗。
+# 每枪只花一次 POST；不补枪的代价是**整个吃窗作废**（机会成本远大于一次废 POST）。
+# `HZ_CHI_RETRY=0` 精确恢复今日行为（失败即放弃 `_want_chi`，绝不补枪）。
+_CHI_RETRY_MAX = int(os.environ.get("HZ_CHI_RETRY", "2"))
+# 补枪间隔（秒）。取值要 ≥ 一次 POST 的 p99（R18 实测 1.1~2.2s 的尾巴偶发）——
+# 但补枪本来就是在"窗内最后一段"抢，等太久等于不补，故取 0.25s：宁可多打一枪，
+# 也不要在等服务端回执的这段时间里让窗口走完。
+_CHI_RETRY_GAP = float(os.environ.get("HZ_CHI_RETRY_GAP", "0.25"))
 # 合并短拉的等待窗（毫秒，Phase 1.4）。**默认 0 = 现状**，一个字节的行为都不改。
 #
 # 为什么需要它：R1（M=10）实测 GET 8135 次 / 事件 16396 条 ⇒ **每次拉取只带回 2.0 个事件**，
@@ -356,6 +385,16 @@ class GamePlayer:
         self._win_discarder = -1          # 该弃牌者座
         self._win_deadline = 0.0          # 当前相位截止（time.monotonic）
         self._chi_task: asyncio.Task | None = None   # 吃窗本地定时器（碰窗走满后判吃）
+        # ★ 2026-10-07 深夜：吃窗这一枪到底是谁开的 —— "兜底"（本地估计定时器）还是
+        #   "权威"（服务端 timeout{window:"peng"} 事件）。纯取证字段，不参与任何判定。
+        #   假设：失败集中在"兜底"，因为它按带 ±500ms 噪声的延迟估计开火，且抢在权威之前；
+        #   而抢跑失败会把 _want_chi 清空，令随后到达的权威事件无事可做（自伤）。
+        #   出处见 docs/PROGRESS.md「零、最新定案」。
+        self._chi_src = "-"
+        # ★ 2026-10-08 R18：吃窗补枪计数。窗口只有 1s 而锚带 ±0.5s 噪声，单发不可能既
+        #   不早又不晚（见 `_CHI_TARGET_OFFSET` 的推导）⇒ 被拒（409）就再打一枪，最多
+        #   `_CHI_RETRY_MAX` 次。每次新的吃窗机会（`_want_chi` 赋值）归零。
+        self._chi_tries = 0
         self._discard_task: asyncio.Task | None = None  # 出牌兜底定时器（窗口将尽自出，见 _arm_discard_timer）
         self._discard_owed = False        # 我此刻还欠一次出牌？兜底表的唯一判据
         # 提交成功即本地记账的副露 (round_no, kind, tile) → 未消化的回声条数：出牌窗只有
@@ -412,6 +451,9 @@ class GamePlayer:
             enabled=os.environ.get("HZ_LATENCY_PROBE", "1") != "0")
         self._lat_draw_ts = None       # 自家最近一次摸牌事件的 ts（秒）
         self._lat_win_ts = None        # 最近一次开响应窗那张弃牌事件的 ts（秒）
+        # ★ 2026-10-07：本次弃牌**没有**对应的自家摸牌事件（局初庄家第一手 / 吞牌兜底快照路径）
+        #   ⇒ 出牌窗效率**量不了**，显式计数而不是拿上一局的 ts 硬算（那会造出 5 秒级假超窗）。
+        self._discard_probe_no_ts = 0
         # 本次响应窗的**服务端锚点**（本地 monotonic）：= 收到弃牌的时刻 − 实测摄入延迟。
         # 碰/吃两个窗的相位都从它推（见 `_open_window`）。`None` = 未开窗。
         self._win_anchor: float | None = None
@@ -605,7 +647,10 @@ class GamePlayer:
             return
         # `_CHI_MARGIN` 只用来吸收**时钟偏移估计**本身的残差（那部分是双向的）；
         # ±0.5s 的量化噪声已经在 `_claim_lag_ms()` 里单边化掉了，不在这里重复对冲。
-        self._chi_task = asyncio.create_task(self._chi_after(max(0.0, peng + _CHI_MARGIN - elapsed)))
+        # `_CHI_TARGET_OFFSET` 把开火点从"窗沿"挪到"窗前段"（见该常量的长注释）——
+        # 锚本身已系统性偏晚 0.5s，不减掉这一项，第一枪就落在窗口上半区、尾部必越右沿。
+        self._chi_task = asyncio.create_task(
+            self._chi_after(max(0.0, peng + _CHI_MARGIN + _CHI_TARGET_OFFSET - elapsed)))
 
     # ---- 出牌兜底定时器：**绝不把出牌权让给服务端** ----
     def _discard_window(self) -> float:
@@ -737,9 +782,28 @@ class GamePlayer:
         except asyncio.CancelledError:
             return
         try:
+            self._chi_src = "兜底"           # 取证：这一枪是本地估计定时器开的
             await self._window_check()
         except Exception as e:  # noqa: BLE001 单桌异常不拖垮会话
             log.debug("[%s] %s 吃窗定时器异常: %r", self.cfg.role, self.gid, e)
+
+    async def _chi_after_retry(self, n: int):
+        """吃窗补枪：被 409 拒后再打一次。
+
+        窗口只有 1s，而锚的噪声是 ±0.5s（事件 `ts` 整秒）⇒ 单发不可能同时保证
+        "不早"与"不晚"。被拒一次只是白费一次 POST（服务端不惩罚、不推进牌局），
+        而漏掉吃窗是**永久**损失。所以宁可多打。上限见 `_CHI_RETRY_MAX`。
+        相位在 `_window_check` 里重判：窗口真关了它自己会把 `_want_chi` 清掉。
+        """
+        try:
+            await asyncio.sleep(_CHI_RETRY_GAP)
+        except asyncio.CancelledError:
+            return
+        try:
+            self._chi_src = f"补枪{n}"
+            await self._window_check()
+        except Exception as e:  # noqa: BLE001 单桌异常不拖垮会话
+            log.debug("[%s] %s 吃窗补枪异常: %r", self.cfg.role, self.gid, e)
 
     async def _poll(self, seq: int):
         """长轮询一轮的完整耗时（**在任务内部量**，不含我们的批处理耗时）。
@@ -1074,6 +1138,12 @@ class GamePlayer:
             #   🔴 别改成按进程共用一个探针 —— R1 已经用每桌口径采了数据，换了就不对拍了。
             try:
                 self._lat.summary()
+                if self._discard_probe_no_ts:
+                    # 零样本纪律：量不了的**必须出声**，否则出牌窗效率的样本数会静默缩水，
+                    # 看起来"超窗率变好了"其实是分母里把最难的那批抽走了。
+                    log.info("[window-eff] %s %s discard 量不了=%d 次"
+                             "（局初庄家/吞牌兜底：本次出牌没有自家摸牌事件，无 ts 可锚）",
+                             self.cfg.role, self.gid, self._discard_probe_no_ts)
                 self._flush_claim_budget()      # 干跑计数的尾巴（<200 的那一截）
                 self._flush_claim_skip()        # 「策略不要」计数的尾巴
                 self.client.clock.check()
@@ -1147,6 +1217,15 @@ class GamePlayer:
             self._last_disc_actor = -1
             self._last_disc_tile = ""
             self._last_self_draw = None
+            # ★ 2026-10-07：换局必须把"这一手出牌的计时起点"清掉。
+            #   `_lat_draw_ts` / `_pending_since` 都只在**自家 `tile_drawn` 事件**里赋值，
+            #   而局初第一手（庄家）与「吞牌兜底」快照路径**没有摸牌事件** ⇒ 若不清，
+            #   它们会拿着**上一局**的 ts 去算延迟，凭空造出 5 秒级的"超窗"
+            #   （R17 实测：`弃牌提交距摸牌 5240ms` 归因只有 `决策 32ms + POST 67ms`，
+            #    剩余 5.1s 全在镜头之外 —— 那 5.1s 就是轮间空档）。
+            #   清掉之后这类出牌会在 `_discard_probe_no_ts` 里**显式计数**，不再冒充超窗。
+            self._lat_draw_ts = None
+            self._pending_since = None
             if not (board.my_melds or []) and len(self.hand) == 13:
                 self._initial13 = list(self.hand)
                 self._tr = []
@@ -1441,6 +1520,7 @@ class GamePlayer:
                         _, chi = self._win_secs()
                         self._win_deadline = time.monotonic() + chi
                         if self._want_chi is not None:
+                            self._chi_src = "权威"   # 取证：服务端亲口给的窗沿开的枪
                             await self._window_check()
                     elif d.get("window") == "chi":
                         self._close_window()  # 吃窗也走满 → 关
@@ -1756,6 +1836,7 @@ class GamePlayer:
             self._claimed.add(key)
             # 本地等吃窗（碰窗固定走满后自动开）再提交——相位由窗口状态机推导，不拉快照。
             self._want_chi = {"tile": tile, "key": key, "consumes": consumes}
+            self._chi_tries = 0            # 新的吃窗机会 → 补枪额度归零
             self._arm_chi_timer()
             return
         elif a == "gang_ming":
@@ -1817,6 +1898,7 @@ class GamePlayer:
                         self._wake_seq = frame.get("seq", self._wake_seq)
                     self._wake_ing.set()          # 唤醒主循环：立刻短拉增量（SSE 驱动摄入）
                     if self._want_chi is not None:
+                        self._chi_src = "通知"   # 取证：SSE 帧唤醒时按**本地相位**判窗开的枪
                         await self._window_check()
             except asyncio.CancelledError:
                 raise                             # 本桌收摊：不是"重连"，直接出栈
@@ -1948,10 +2030,16 @@ class GamePlayer:
             # 消账位占在 await 之前：回声可能抢在提交返回前被消费掉（见 _reserve_meld_echo）。
             _resv = self._reserve_meld_echo(payload)
             _ok = await self._submit(payload)
-            log.info("[claim-probe] %s %s chi tile=%s 决策=%.0fms 提交=%.0fms 全程=%.0fms ok=%s",
+            # `窗沿` = 按**我方锚**推算的"距服务端那张弃牌已流逝秒数"（锚本身带 ±500ms 噪声，
+            # 所以这个数只是估计）。吃窗服务端区间恒为 `[碰窗, 碰窗+吃窗]` ⇒ 它落在区间外
+            # 就是必被拒，与 `来源` 联读即可判"兜底抢跑"还是"权威也晚了"。
+            _el = (time.monotonic() - self._win_anchor) if self._win_anchor else -1.0
+            log.info("[claim-probe] %s %s chi tile=%s 决策=%.0fms 提交=%.0fms 全程=%.0fms "
+                     "ok=%s 来源=%s 窗沿=%.2fs 试次=%d",
                      self.cfg.role, self.gid, want["tile"], (t_dec - t_claim0) * 1000.0,
                      (time.monotonic() - t_dec) * 1000.0,
-                     (time.monotonic() - t_claim0) * 1000.0, _ok)
+                     (time.monotonic() - t_claim0) * 1000.0, _ok, self._chi_src, _el,
+                     self._chi_tries)
             if _ok:
                 self._want_chi = None
                 self._close_window()             # 已响应 → 关窗，防重复提交
@@ -1964,8 +2052,27 @@ class GamePlayer:
             # 晚 50ms 再交一次救不回来，只是多一条废 POST。也不重同步——吃没成、本地手牌不变，
             # 而 seq=0 会跳 cursor 吞事件。
             self._release_meld_echo(_resv)
-            self._want_chi = None
-            log.info("[%s] %s 吃被服务端拒绝（跳过重同步）", self.cfg.role, self.gid)
+            # ★ 2026-10-08 R18：**补枪**（推翻旧口径的"失败即放弃"）。
+            #   旧注释的前提是"失败几乎都是越过吃窗，晚 50ms 再交一次救不回来"。
+            #   R18 的 `窗沿`/`提交` 取证把这个前提**证伪了一半**：失败里有一撮是
+            #   `提交` 只有 10~42ms 的**快速被拒**（POST 根本没耗时），说明枪打在窗口
+            #   **左沿之前/压在沿上** —— 这正是锚带 ±0.5s 噪声、单发不可两全的必然结果，
+            #   不是"晚"。这类补一枪就能进窗。
+            #   更糟的是旧代码在这里 `_want_chi = None`，把紧随其后的权威
+            #   `timeout{window:"peng"}` 与 notify 帧**一并废掉** —— 纯自伤。
+            #   不重同步这条依然成立（吃没成、本地手牌不变，`seq=0` 会跳 cursor 吞事件）。
+            _phase = self._win_phase_now()
+            if (_CHI_RETRY_MAX > self._chi_tries and _phase == "response_chi"
+                    and self._win_tile == want["tile"]):
+                self._chi_tries += 1
+                log.info("[%s] %s 吃被拒 → 补第 %d 枪（%.2fs 后；本枪 提交=%.0fms 窗沿=%.2fs）",
+                         self.cfg.role, self.gid, self._chi_tries, _CHI_RETRY_GAP,
+                         (time.monotonic() - t_dec) * 1000.0, _el)
+                self._chi_task = asyncio.create_task(self._chi_after_retry(self._chi_tries))
+            else:
+                self._want_chi = None
+                log.info("[%s] %s 吃被服务端拒绝（跳过重同步；共 %d 枪）",
+                         self.cfg.role, self.gid, self._chi_tries + 1)
         finally:
             self._window_busy = False
 
@@ -2237,7 +2344,13 @@ class GamePlayer:
             # `except ApiError` 永不触发、无日志、不触发监督，只有 heartbeat 60s 才救得回。
             _act = action.get("action")
             if _act == "discard":
-                self._lat.note_post("discard", self._lat_draw_ts, _post_t0)
+                if self._lat_draw_ts is None:
+                    # 本次出牌没有自家摸牌事件（局初庄家 / 吞牌兜底）⇒ 出牌窗效率**量不了**。
+                    # 显式计数（收桌时可见），**绝不**拿上一轮的 ts 硬算 —— 那是假超窗的来源。
+                    self._discard_probe_no_ts += 1
+                else:
+                    self._lat.note_post("discard", self._lat_draw_ts, _post_t0)
+                self._lat_draw_ts = None     # 一牌一 ts：用完即清，杜绝跨局复用
             elif _act in ("peng", "gang", "chi"):
                 self._lat.note_post(_act, self._lat_win_ts, _post_t0)
             resp = await self.client.post(f"/api/games/{self.gid}/action", action,

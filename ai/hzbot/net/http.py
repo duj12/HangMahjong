@@ -231,14 +231,32 @@ class Client:
         buf = self._probes.setdefault(key, [])
         buf.append(ms)
         if len(buf) >= 300:
-            s = sorted(buf)
+            self._emit_probe(key, buf, final=False)
 
-            def q(p):
-                return s[min(int(len(s) * p), len(s) - 1)]
+    def _emit_probe(self, key: str, buf: list, final: bool) -> None:
+        if not buf:
+            return
+        s = sorted(buf)
 
-            log.info("[http-probe] %s n=%d p50=%.0f p90=%.0f p99=%.0f max=%.0f",
-                     key, len(s), q(.5), q(.9), q(.99), s[-1])
-            buf.clear()
+        def q(p):
+            return s[min(int(len(s) * p), len(s) - 1)]
+
+        # ★ 2026-10-07：`final=True` 是**收工 flush**，标 `[final]` 以便与周期行区分。
+        #   为什么必须 flush：动作 POST 每角色一轮只有 ~110 次，**永远攒不满 300**
+        #   ⇒ `POST_bucket/_conc/_net` 这三段虽然一直在采，却从未落盘过一行。
+        #   上一轮排查"POST 要 1~2.2s"时，我们手上其实一个 POST 分段样本都没有。
+        log.info("[http-probe]%s %s n=%d p50=%.0f p90=%.0f p99=%.0f max=%.0f",
+                 " [final]" if final else "", key, len(s), q(.5), q(.9), q(.99), s[-1])
+        buf.clear()
+
+    def flush_probes(self) -> None:
+        """收工时把**所有**探针缓冲无条件打出来（不足 300 的也打）。
+
+        零样本纪律：`_probes` 里根本不存在的键**不打**（那说明这条路径一次都没走），
+        但只要有样本就一行不落 —— 宁可打一堆 n=37 的行，也不要"看不见"。
+        """
+        for key in sorted(self._probes):
+            self._emit_probe(key, self._probes[key], final=True)
 
     def _wall_blocked(self) -> bool:
         """墙守卫：最近 5s 内**动作 POST** 的 429 超过 `WALL_429_GUARD` ⇒ 暂停超发。
@@ -430,6 +448,9 @@ class Client:
             await asyncio.sleep(wait)
 
     async def close(self):
+        # ★ 收工 flush：不这么做，样本数够不到 300 的分段（尤其是动作 POST 的
+        #   `POST_bucket/_conc/_net`）就永远不会出现在日志里（见 `flush_probes`）。
+        self.flush_probes()
         await self._client.aclose()
 
     async def request(self, method: str, path: str, *, body=None, timeout: float | None = None,

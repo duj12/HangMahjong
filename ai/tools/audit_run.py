@@ -69,7 +69,17 @@ RESP_GAP_SECS = 60    # 断响应阈值
 #    那是**同一次事件**的措辞行，**再计一遍就是重复计数**（会把超窗率算成两倍）。
 CLAIM = re.compile(
     r"\[claim-probe\]\s+(\S+)\s+(\S+)\s+(\w+)\s+tile=(\S+)\s+"
-    r"决策=(\d+)ms 提交=(\d+)ms 全程=(\d+)ms ok=(\w+)")
+    r"决策=(\d+)ms 提交=(\d+)ms 全程=(\d+)ms ok=(\w+)"
+    # ★ 2026-10-07 深夜新增（后向兼容：旧日志没有这两段，组 9/10 为 None）：
+    #   `来源` = 这一枪的触发路径（兜底/权威/通知），`窗沿` = 按我方锚推算的"距服务端
+    #   那张弃牌已流逝秒数"。用途：判"兜底按噪声估计抢跑"还是"权威也晚了"。
+    r"(?:\s+来源=(\S+)\s+窗沿=(-?[\d.]+)s)?"
+    # ★ 2026-10-08 R18~R20 新增：`试次` = 本枪之前已失败过几次（0=首发）。
+    #   有了它才能把"**枪数**"与"**丢掉的窗口数**"分开 —— 同一个吃窗机会可能打好几枪
+    #   （`HZ_CHI_RETRY`，默认 2），只有**最后一枪**的成败才是"这一手到底丢没丢"。
+    #   旧口径拿失败**枪数**当超窗率，会把补枪救回来的那些也算成损失（R20 实测 10 枪
+    #   首发失败、10 枪补枪全成 ⇒ 枪口径 8.3%、窗口口径 **0%**，差 8 个百分点）。
+    r"(?:\s+试次=(\d+))?")
 # `[latency] <role> <gid> <事件类型> win=<0|1> n=… p50=… p90=… p99=… max=… (ms)`
 LAT = re.compile(
     r"\[latency\]\s+(\S+)\s+(\S+)\s+(\S+)\s+win=(\d)\s+n=(\d+)\s+"
@@ -124,6 +134,13 @@ class WindowMetrics:
         self.budget_skip = 0       # Phase 2：策略本就不要
         self.budget_abandon = 0    # Phase 2：预算不足主动放弃（未提交）
         self.budget_dry = 0        # Phase 2.2：干跑（`HZ_CLAIM_BUDGET=0`）下"注定超窗"的提交数
+        # ★ 2026-10-07 深夜：吃窗这一枪的**触发来源** → [成功, 失败, [窗沿估计秒…]]
+        self.chi_src: dict = collections.defaultdict(lambda: [0, 0, []])
+        # ★ 2026-10-08：按**日志出现顺序**记每枪的 (身份键, ok, 试次)，用来算"净丢窗口"。
+        #   同一个窗口的多枪在日志里是**连续的同键行** ⇒ 分组即窗口。
+        self.claim_seq: list = []
+        self.claim_lost: dict = collections.defaultdict(
+            lambda: {"win": 0, "ff": 0, "resc": 0, "lost": 0})
 
     def feed(self, line: str) -> None:
         cm = CLAIM.search(line)
@@ -136,6 +153,17 @@ class WindowMetrics:
             d["dec"].append(int(cm.group(5)))
             d["post"].append(int(cm.group(6)))
             d["all"].append(int(cm.group(7)))
+            if cm.group(3) == "chi" and cm.group(9):
+                s = self.chi_src[cm.group(9)]
+                s[0 if cm.group(8) == "True" else 1] += 1
+                try:
+                    s[2].append(float(cm.group(10)))
+                except (TypeError, ValueError):
+                    pass
+            # 净丢窗口用的序列（见 `claim_seq` 的说明）。键 = 角色+gid+动作+牌。
+            self.claim_seq.append(((cm.group(1), cm.group(2), cm.group(3), cm.group(4)),
+                                   cm.group(8) == "True",
+                                   int(cm.group(11) or 0)))
         lm = LAT.search(line)
         if lm:
             # 组序：1 角色 2 gid 3 类型 4 win 5 n 6 p50 7 p90 8 p99 9 max
@@ -219,6 +247,69 @@ class WindowMetrics:
         L.append("\n> 口径：`决策` 与 `提交` 都是单条样本的**原始毫秒**（不是批分位）；"
                  "表头 p50/p90 列写的是**中位数 / 最大样本**（`中位 / 最大`）。"
                  "超窗率 = 失败 ÷ 尝试。基线（2026-10-07 真服 17 轮）= **13.7%**。\n")
+        if self.chi_src:
+            L.append("**吃窗这一枪是谁开的**（`来源`；`窗沿` = 按我方锚推算的"
+                     "「距服务端那张弃牌已流逝秒数」，服务端吃窗区间恒为 `[碰窗, 碰窗+吃窗]`）：\n")
+            L.append("| 来源 | 尝试 | 成功 | 失败 | **失败率** | 窗沿中位 (s) |")
+            L.append("|---|---|---|---|---|---|")
+            for src, (ok, bad, els) in sorted(self.chi_src.items(),
+                                              key=lambda kv: -(kv[1][0] + kv[1][1])):
+                n = ok + bad
+                L.append("| %s | %d | %d | %d | **%.1f%%** | %s |" % (
+                    src, n, ok, bad, 100.0 * bad / n if n else 0.0,
+                    ("%.2f" % sorted(els)[len(els) // 2]) if els else "—"))
+            L.append("\n> 2026-10-08 R18~R20 定案：失败**集中在兜底**，且**全部**是"
+                     "「打在窗口左沿之前」—— R20 十次失败的行都是 `来源=兜底`、"
+                     "`窗沿=1.02~1.12s`、`提交` 仅 17~114ms，服务端回 `chi only in chi window`。"
+                     "根因是锚 `anchor ≈ T + 0.5 − noise` **系统性偏晚 0.5s**（`ts` 整秒的必然），"
+                     "减去这个偏差后开火点正好压在窗口开启线上。详见 `game_loop.py` 的 "
+                     "`_CHI_TARGET_OFFSET` / `_CHI_RETRY_MAX`。\n")
+        self._render_claim_net(L)
+
+    def _render_claim_net(self, L) -> None:
+        """**净丢窗口**：同一个窗口打多枪时，只看**最后一枪**的成败。
+
+        为什么必须另立口径：`_CHI_RETRY_MAX` 让同一次吃窗机会可以打 2~3 枪，
+        而**枪数口径**会把补枪救回来的那些也计成损失。R20 实测：枪口径 8.3%、
+        窗口口径 **0%** —— 同一个日志，两个数差 8 个百分点。差异全部来自补枪。
+        """
+        if not self.claim_seq:
+            return
+        agg: dict = collections.defaultdict(lambda: {"win": 0, "ff": 0, "resc": 0, "lost": 0})
+        run: list = []
+
+        def _close():
+            if not run:
+                return
+            a = run[0][0][2]
+            s = agg[a]
+            s["win"] += 1
+            if not run[0][1]:
+                s["ff"] += 1
+                s["resc" if run[-1][1] else "lost"] += 1
+
+        for key, ok, _tries in self.claim_seq:
+            if run and run[-1][0] != key:
+                _close()
+                run = []
+            run.append((key, ok))
+        _close()
+        L.append("**净丢窗口**（同一窗口多次尝试只算一次结局 = 最后一枪；"
+                 "「补枪」= 首发失败但补枪救回）：\n")
+        L.append("| 动作 | 窗口数 | 首发失败 | 补枪救回 | **净丢** | **净丢率** |")
+        L.append("|---|---|---|---|---|---|")
+        W = FF = RS = LO = 0
+        for act, s in sorted(agg.items(), key=lambda kv: -kv[1]["win"]):
+            W += s["win"]; FF += s["ff"]; RS += s["resc"]; LO += s["lost"]
+            L.append("| %s | %d | %d | %d | **%d** | **%.1f%%** |" % (
+                act, s["win"], s["ff"], s["resc"], s["lost"],
+                100.0 * s["lost"] / s["win"] if s["win"] else 0.0))
+        L.append("| **合计** | **%d** | **%d** | **%d** | **%d** | **%.1f%%** |" % (
+            W, FF, RS, LO, 100.0 * LO / W if W else 0.0))
+        L.append("\n> 基线：R18（M=10，补枪关）= 净丢 **13/229 = 5.7%**（吃 5 / 碰 8）；"
+                 "R20（`_CHI_TARGET_OFFSET=-0.08` + 补枪开）= 净丢 **4/203 = 2.0%**"
+                 "（吃 **0/111**，碰 4/89）。"
+                 "旧日志没有 `试次` 字段时退化为「每枪算一个窗口」——与枪数口径相同，不会误报。\n")
 
     def _render_window(self, L) -> None:
         self._head(L, "窗口效率（触发事件 → 我方 POST 发出，对比窗长）")
