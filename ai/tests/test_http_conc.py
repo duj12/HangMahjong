@@ -121,85 +121,82 @@ class Backoff429Test(unittest.IsolatedAsyncioTestCase):
 
 
 class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
-    """分层令牌桶 + 严格记账（2026-10-07 Phase 1.1 / 1.2，同日按 R2/R2b 实测改正）。
+    """分层令牌桶（2026-10-07 Phase 1.1 / 1.2，同日由 R1/R2/R2b/R3 四臂实测定稿）。
 
-    这三件事分开测，因为它们在真服上**错得看不出来**：
-    · 超发不记账 ⇒ `rps1s` 越过墙而日志里一切正常；
-    · `bg` 不封顶 ⇒ 全量快照/补拉把开窗的 GET 饿在后面（`GET_bucket` p99 1651ms）；
-    · 没有墙守卫 ⇒ "顶满"和"撞墙"之间没有刹车，越撞越退避、越退避越超窗。
-
-    ★ 还有第四条，**是这一版新增的**：超发权**只能给 `action`**。
-      曾经 `hot` 也能超发、且 `hot` 是 `get()` 的默认档 ⇒ 每一条普通 `/state` 轮询都在超发
-      ⇒ R2 实测 `rps1s` 21~27、`GET_bucket` p99 1651→2622ms、碰/吃超窗率 11.9%→14.2%、
-      代打 24→84，**比不改还差**。下面 `test_poll_never_over_issues` 锁死这一点。
+    这四件事分开测，因为它们在真服上**错得看不出来**：
+    · 超发档拿不到令牌就**当场发**（不许改成严格排队）—— 严格排队实测 p99 1.8s、超窗 12%；
+    · `bg` 有 `BG_RPS` 天花板且**不偷主桶额度** —— 全量快照/补拉不许抢增量的令牌；
+    · 撞墙守卫要有刹车，否则"顶满"和"撞墙"之间没有中间态；
+    · **负债默认关**（`STRICT_TOKENS=0`）：R2（开）p99 2622ms vs R2b（关）188ms，
+      两臂**只差这一个开关**，超窗率 14.2% vs 5.1%。这条最反直觉，所以单列一条测试。
     """
 
-    async def test_action_over_issue_records_debt(self):
-        """`action` 拿不到令牌而超发 ⇒ 桶必须扣成**负数**（负债），否则总量会越墙。
+    async def test_over_issue_tier_does_not_wait(self):
+        """`hot` / `action` 是**超发档**：桶抽干后仍要**立刻**发出去（不许退化成严格排队）。
 
-        ⚠️ 必须把桶的回填压到接近 0 才测得到：`TOTAL_RPS=15` × `HOT_WAIT=0.15s` = 等待窗内
-        就回填 2.2 个令牌 ⇒ **单个**请求几乎总能等到令牌，超发只发生在**多桌同时抢**时。
-        所以这里显式模拟"10 桌一起来"的争抢（回填 ≈0）。
+        ★ 这是四臂实测的结论：增量若严格排队，10 桌同拍唤醒时排在最后的必丢 1s 碰窗
+        （`GET_bucket` p99 1651ms）。曾经改严过一次（29fbc7e），R3 复现了同样的 1.8s。
         """
+        for prio in ("hot", "action"):
+            c = _mk_client(conc=2)
+            c._hot_tokens = 0.0
+            c._hot_last = time.monotonic()
+            with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
+                await asyncio.wait_for(c._acquire(prio == "action", prio), timeout=1.0)
+            self.assertEqual(c._n_hot_over, 1, f"`{prio}` 没走超发路径")
+
+    async def test_normal_tier_still_queues(self):
+        """`normal` 是严格档：桶抽干后必须**等**，不许超发（留给"丢了也没关系"的调用点）。"""
+        c = _mk_client(conc=2)
+        c._hot_tokens = 0.0
+        c._hot_last = time.monotonic()
+        with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
+            task = asyncio.create_task(c._acquire(False, "normal"))
+            try:
+                await asyncio.sleep(0.3)
+                self.assertFalse(task.done(), "`normal` 超发了 —— 严格档失效")
+                self.assertEqual(c._n_hot_over, 0)
+            finally:
+                task.cancel()
+
+    async def test_debt_defaults_off(self):
+        """★ 负债**默认关**：超发不许把桶扣成负数。
+
+        R2（负债开）与 R2b（负债关）只差这一个开关：p99 2622→188ms、超窗 14.2%→5.1%。
+        机理：桶一旦负几千，撞墙守卫收回超发权时"等一下"就从 67ms 变成秒级排队。
+        """
+        self.assertFalse(H.STRICT_TOKENS, "负债默认必须是关 —— 它是实测出来的毒药")
         c = _mk_client(conc=2)
         c._hot_tokens = 0.0
         c._hot_last = time.monotonic()
         with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
             await c._acquire(True, "action")
         self.assertEqual(c._n_hot_over, 1)
-        self.assertLessEqual(c._hot_tokens, 0.0,
-                             "超发没记账 = 白送请求，rps1s 会越墙（Phase 1.1 修的正是这个）")
+        self.assertGreaterEqual(c._hot_tokens, 0.0, "默认配置下不该留下负债（R2 的 p99 2622ms）")
 
-    async def test_poll_never_over_issues(self):
-        """★ 普通轮询（`hot` / `normal`）**永远不许超发** —— R2 回归的根因就是它。
-
-        判据用"桶被抽干后必须**阻塞**"来锁：超发的话 `_acquire` 会立刻返回；
-        严格排队就会一直等（这里 0.3s 后仍未结束）。
-        """
-        for prio in ("hot", "normal"):
-            c = _mk_client(conc=2)
-            c._hot_tokens = 0.0
-            c._hot_last = time.monotonic()
-            with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
-                task = asyncio.create_task(c._acquire(False, prio))
-                try:
-                    await asyncio.sleep(0.3)
-                    self.assertFalse(task.done(),
-                                     f"`{prio}` 超发了 —— 普通轮询又拿到了超发权（R2 回归）")
-                    self.assertEqual(c._n_hot_over, 0)
-                finally:
-                    task.cancel()
-
-    async def test_strict_off_restores_free_over_issue(self):
-        """`HZ_STRICT_TOKENS=0` 必须精确恢复"白送"行为（对拍臂），针对仍有超发权的 `action`。"""
+    async def test_strict_on_records_debt(self):
+        """`HZ_STRICT_TOKENS=1` 仍要好用（对拍臂）：超发 ⇒ 桶扣成负数。"""
         c = _mk_client(conc=2)
         c._hot_tokens = 0.0
         c._hot_last = time.monotonic()
         with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05), \
-                mock.patch.object(H, "STRICT_TOKENS", False):
+                mock.patch.object(H, "STRICT_TOKENS", True):
             await c._acquire(True, "action")
         self.assertEqual(c._n_hot_over, 1)
-        self.assertGreaterEqual(c._hot_tokens, 0.0, "关掉记账后不该留下负债")
+        self.assertLessEqual(c._hot_tokens, 0.0, "开了记账却白送请求")
 
-    async def test_split_off_restores_phase0_for_polls(self):
-        """★ `HZ_PRIO_SPLIT=0` 必须真的恢复 Phase 0 —— 普通轮询严格排队。
+    async def test_get_defaults_to_over_issue_tier(self):
+        """`get()` 的默认档必须是 `hot`（超发）—— 严格档实测让超窗率从 5.1% 涨到 12%。
 
-        这个开关曾经**回不掉** R2 的回归（它只换桶，`get()` 的 `priority="hot"` 默认还在），
-        于是对拍臂量出来的"分桶的功劳"其实是"超发的锅"。这条测试锁住"回得掉"。
+        ⚠️ 必须调 `c.get()` 而不是 `c.request()`：`request()` 不带 `priority` 时落在
+        `normal`（严格档），那是**另一条**路径 —— 用它测默认档会测出"超时"这种假失败。
         """
         c = _mk_client(conc=2)
-        c._tokens = 0.0
-        c._tok_last = time.monotonic()
         c._hot_tokens = 0.0
         c._hot_last = time.monotonic()
-        with mock.patch.object(H, "PRIO_SPLIT_ON", False), \
-                mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
-            task = asyncio.create_task(c._acquire(False, "normal"))
-            try:
-                await asyncio.sleep(0.3)
-                self.assertFalse(task.done(), "单桶臂下普通轮询仍在超发 —— 这不是 Phase 0")
-            finally:
-                task.cancel()
+        with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
+            await asyncio.wait_for(c.get("/api/games/g/state?seq=1", timeout=45), timeout=1.0)
+        self.assertEqual(c._n_hot_over, 1, "`get()` 默认没走超发档")
 
     async def test_bg_passes_both_gates(self):
         """`bg` 是**附加**上限：主桶令牌充足、bg 桶没令牌时，仍然要等（不能绕过天花板）。"""

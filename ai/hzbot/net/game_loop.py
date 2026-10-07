@@ -608,7 +608,7 @@ class GamePlayer:
         finally:
             self._probe_add("poll_rt", (time.monotonic() - t0) * 1000.0)
 
-    async def _poll_short(self, seq: int, timeout: float = 1.5, priority: str = "normal"):
+    async def _poll_short(self, seq: int, timeout: float = 1.5, priority: str = "hot"):
         """短超时拉增量（不挂长轮询）：无新事件→超时→返回 None（当作无事，稍后再拉）。
 
         这样 10 桌不再各挂一条长轮询（并发 10 > 服务端 ~8 上限 → 429）；改由 SSE notify 唤醒
@@ -622,10 +622,9 @@ class GamePlayer:
         `timeout` 可调小：`_advance_cursor` 走的是**快照路径**（含"新局第一手"这条
         最吃延迟的路径），那里的补拉只值 0.6s，不能按常规 1.5s 等。
 
-        `priority`：默认 `normal`（**严格排队**，与 Phase 0 基线一致）。`_advance_cursor` 的
-        补拉传 `bg` —— 它是 best-effort 补救，**不该跟增量拉取抢令牌**。
-        ⚠️ 这里曾经默认 `hot`（可超发档）⇒ 每条普通轮询都拿到超发权，`rps1s` 冲到 21~27、
-        超窗率 11.9%→14.2%（R2/R2b 实测）。窗口优先靠 `bg` 的天花板保证，不靠给增量发超发权。
+        `priority`：默认 `hot`（**有界超发**）。实测（R1 vs R2b，M=10）严格排队会让 10 桌
+        同拍唤醒时排在最后的丢碰窗：`GET_bucket` p99 1651ms vs **188ms**、超窗 11.9% vs 5.1%。
+        `_advance_cursor` 的补拉传 `bg` —— 它是 best-effort 补救，**不该跟增量拉取抢令牌**。
         """
         try:
             return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}",

@@ -33,24 +33,25 @@ TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "15"))
 # 2026-09-12 M10 专项：并发 6→10（10 桌各挂一条长轮询，6 个槽位意味着永远有 4 桌在排队）。
 # 速率同步 10→12：10 桌 × ~1 轮询/s 恰好占满 10/s，零余量；不提则测试结果会被令牌桶掩盖。
 TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
-# ---- 分层令牌桶（2026-10-07 Phase 1.2；同日按 R2/R2b 实测**改正**）----
-# ⚠️ 教训（R2/R2b 实测回归，比 R1 基线还差）：最初把 `hot` 设成 `get()` 的**默认档**，
-#    而 `hot` 是"等 `HOT_WAIT` 拿不到就超发" ⇒ **每一条普通 `/state` 轮询都拿到了超发权**，
-#    速率再无上限：`rps1s` 从 R1 的 13~15 峰值涨到 **21~27**，`GET_bucket` p99 1651→2622ms，
-#    碰/吃超窗率 11.9%→14.2%（chi 8.3%→13.9%）、代打 24→84。
-#    更糟的是 `HZ_PRIO_SPLIT=0` **回不掉**（它只换桶，`priority="hot"` 这个默认还在）——
-#    对拍臂名不副实，量出来的"分桶的功劳"其实是"超发的锅"。
-# 现在的分工（唯一目标：**全量快照/补拉永远饿不死增量轮询**，且总量不越墙）：
-#    · `bg`（`seq=0` 全量快照、cursor 补拉）—— 先过自己的 `BG_RPS` 硬闸，**再和所有人一起过
-#      主桶**。做成"附加上限"而**不是**"分走一块额度"：分桶在一侧空闲时白白浪费额度，而实测
-#      需求 ~11.4/s（R1：GET 8193/794s + POST 878）已逼近总量，本来就没有额度可分。
-#    · `action`（碰/杠/吃/出牌 POST）—— 唯一**有超发权**的档（窗 1~3s 等不起）：
-#      有界超发 + 严格记账（记负债）。
-#    · `hot` / `normal`（增量 `/state`）—— **严格排队**，与 Phase 0 基线逐字一致。
+# ---- 分层令牌桶（2026-10-07 Phase 1.2；同日由 R1/R2/R2b/R3 四臂实测定稿）----
+# 四条臂（M=10 测试房，同一房同一指标）：
+#   R1  严格 15/s            p99 1651ms · 超窗 11.9% · 代打 24 · 429 1132
+#   R2  超发 + **记负债**     p99 2622ms · 超窗 14.2% · 代打 84 · 429 1303
+#   R2b 超发 + **不记负债**   p99 **188ms** · 超窗 **5.1%** · 代打 **3** · 429 10810
+#   R3  严格 + 长轮询         p99 1872ms · 超窗 12.2% · 代打 87 · 429 636
+# 三条结论：
+#   ① **严格限流在 M=10 下无解**。10 桌被同一帧 SSE 唤醒 ⇒ 10 个 GET 被桶串行化 0.67s，
+#      排在最后那桌的 1s 碰窗必丢。要 p99<150ms 得把 ρ 压到 0.3 以下（需求 <4/s），
+#      而"每事件一次 GET"的结构性地板就是 ~10/s（四臂实测请求总量都在 ~8000/角色，一样）。
+#   ② **长轮询不是出路**（R3）：它没有第二跳，但每个事件仍要重挂一次，请求数一样、
+#      桶一样饱和 ⇒ 和 R1 同形。参考项目能扛住是因为它**不做严格限速**。
+#   ③ **负债才是毒药，不是超发**。R2 与 R2b 只差 `STRICT_TOKENS`，p99 2622→188ms：
+#      超发把桶扣成负几千 ⇒ 撞墙守卫一收回超发权，"等一下"就从 67ms 变成秒级。
+# 所以默认：增量与动作**有界超发且不记负债**，`bg`（快照/补拉）严格且封顶。
 PRIO_SPLIT_ON = os.environ.get("HZ_PRIO_SPLIT", "1") != "0"
 BG_RPS = float(os.environ.get("HZ_BG_RPS", "3"))          # bg 硬上限，绝不超发
-# `action` 等桶的**上限**：拿不到就有界超发（记 `_n_hot_over`）。
-# 为什么动作也不能免桶：10 桌一起免桶就一起撞墙，429 连动作一起挡，比病更糟。
+# 超发档等桶的**上限**：拿不到就直接发（记 `_n_hot_over`）。
+# 为什么不给超发档免桶：10 桌一起免桶就一起撞墙，429 连动作一起挡，比病更糟。
 HOT_WAIT = float(os.environ.get("HZ_HOT_WAIT", "0.15"))
 # 墙守卫：最近 5s 内 429 超过这个数 ⇒ 关掉 hot 超发，冷却若干秒后自动恢复。
 # 这是"想顶满又不撞墙"的答案——撞墙的信号由服务端自己给，不用我们猜。
@@ -62,9 +63,17 @@ WALL_COOLDOWN = float(os.environ.get("HZ_WALL_COOLDOWN", "5.0"))
 #    真翻倍就回退到 0.5。
 NORM_429_BACKOFF = float(os.environ.get("HZ_NORM_429_BACKOFF", "0.35"))
 NORM_429_BACKOFF_CAP = float(os.environ.get("HZ_NORM_429_BACKOFF_CAP", "0.6"))
-# 严格记账（Phase 1.1）：超发时**扣令牌记为负债**而不是白送。关掉 = 精确恢复今日的越墙行为，
-# 用来单独量出"记账"这一项贡献了多少（与 `HZ_PRIO_SPLIT` 分开，两项可独立对拍）。
-STRICT_TOKENS = os.environ.get("HZ_STRICT_TOKENS", "1") != "0"
+# 严格记账（Phase 1.1）：超发时**扣令牌记为负债**，后续请求要把它等回来。
+# ★ 2026-10-07 实测**默认关闭**——负债本身就是毒药：
+#   R2（超发 + 记负债，全量 hot）= `GET_bucket` p99 中位 **2622ms**、超窗率 **14.2%**、代打 84；
+#   R2b（同样的超发，**不记负债**）= p99 **188ms**、超窗率 **5.1%**、代打 3。
+#   两臂只差这一个开关。机理：超发把桶扣成负几千 ⇒ 一旦撞墙守卫临时收回超发权，
+#   "等一下"就从 1/15s=67ms 变成要等几千个令牌 ⇒ 秒级排队 ⇒ 窗口全丢。
+#   而**不记负债**时桶永远 ≥0，最坏也只是 67ms —— 超发权收回与否都不致命。
+# 关掉也意味着桶不再是速率闸（超发免费）⇒ 服务端会看到我们的突发并回 429（R2b：32% GET 被拒）。
+#   这是**明知的取舍**：429 会被重试接住（POST 429 = 0），代价记在服务端而不是我们的窗口上。
+#   要回到"严格限速、宁可丢窗也不撞墙"就把这里设 1。
+STRICT_TOKENS = os.environ.get("HZ_STRICT_TOKENS", "0") != "0"
 # 并发在飞上限：服务端掐的是"并发在飞请求"，实测 >~8 即 429（顶到 10 会打出一千多次 429，
 # 每次退避 sleep 1s，反而把摄入拖慢）。默认 6——配合下方 SSE 驱动摄入（不再常挂长轮询）时
 # 根本用不满；HZ_MAX_CONC 可调。
@@ -254,37 +263,35 @@ class Client:
         return False
 
     async def _acquire(self, urgent: bool, priority: str = ""):
-        """令牌桶取令牌。**只有 `action` 有超发权**（有界、且记负债）；其余严格排队。
+        """令牌桶取令牌。`action`/`hot` **有界超发**；`normal`/`bg` 严格排队。
 
-        四档语义（Phase 1.1 + 1.2，2026-10-07 按 R2/R2b 实测改正）：
+        四档语义（Phase 1.1 + 1.2；2026-10-07 由 R1/R2/R2b/R3 四臂实测定稿）：
 
-        · `action` —— 碰/杠/吃/出牌的 POST。窗只有 1~3s，等不起：等 `HOT_WAIT` 拿不到就
-          **超发并记负债**（受墙守卫约束）。原先这里是"不扣令牌白送"，实测把 `rps1s` 推到
-          16~23（越墙）⇒ 改成记账后总量不再越墙。优先级本身不变。
+        · `action` —— 碰/杠/吃/出牌的 POST。窗只有 1~3s，等不起：等 `HOT_WAIT` 拿不到就超发。
+        · `hot` —— 增量 `/state`（SSE 唤醒后的那一拉）。**同样有界超发**，理由见 `get()`：
+          10 桌同拍唤醒，严格排队 = 排在最后的必丢 1s 碰窗（实测 p99 1.8s vs 188ms）。
+        · `normal` —— 严格排队。留给"丢了也没关系、但别抢令牌"的调用点。
         · `bg` —— `seq=0` 全量快照、cursor 补拉。`BG_RPS` 是**附加**硬上限：先过它，**再**过
-          主桶。两道的意义是"bg 永远吃不掉主桶里属于增量的那部分额度"，而不是把额度切走。
-        · `hot` / `normal` —— 增量 `/state`。**严格排队**。
-          ★ 这里曾经写成"`hot` 也有界超发"，是把 `hot` 设成 `get()` 默认档的直接后果：
-            每一条普通轮询都拿到超发权 ⇒ `rps1s` 21~27、p99 2622ms、超窗率 14.2%（R2 实测）。
-            「有窗口的请求优先」这个目标由 `bg` 的天花板达成，**不需要**给增量发超发权。
+          主桶。两道的意义是"bg 永远吃不掉属于增量那部分额度"，而不是把额度切走
+          （分桶在一侧空闲时白白浪费额度，而需求已逼近总量）。
 
-        `HZ_PRIO_SPLIT=0` ⇒ 退回单桶，且**只有 `action`** 超发 —— 这才是逐字恢复 Phase 0
-        （R1 基线）的行为。`HZ_STRICT_TOKENS` 独立控制记账 ⇒ 两个开关分开，能单独量出
-        "是分桶的功劳还是记账的功劳"。
+        超发**是否记负债**由 `STRICT_TOKENS` 决定，默认关 —— 负债会让桶变负几千，
+        撞墙守卫一收权就从 67ms 变成秒级排队（R2 p99 2622ms vs R2b 188ms，只差这一个开关）。
+
+        `HZ_PRIO_SPLIT=0` ⇒ 退回单桶，超发档仍只有 `action`/`hot`。
         """
         prio = priority or ("action" if urgent else "normal")
         if not PRIO_SPLIT_ON:
             return await self._acquire_one("single", TOTAL_RPS,
-                                           0.10 if prio == "action" else None, True)
+                                           0.10 if prio in ("action", "hot") else None, True)
         if prio == "bg":
             # ★ 两道闸：先 bg 自己的天花板，再主桶。顺序不能反 —— 反过来会先扣掉一个主桶
             #   令牌再干等 bg，等于 bg 排队时白占着主桶额度（正是要修的那类浪费）。
             await self._acquire_one("bg", BG_RPS, None, False)
             return await self._acquire_one("hot", TOTAL_RPS, None, False)
-        if prio != "action":
-            # 增量 / 补拉：严格排队（与 Phase 0 逐字一致）。
+        if prio == "normal":
             return await self._acquire_one("hot", TOTAL_RPS, None, False)
-        # action：有界超发（撞墙守卫会临时禁掉超发权，转成严格等待）
+        # action / hot：有界超发（撞墙守卫会临时禁掉超发权，转成严格等待）
         over = not self._wall_blocked()
         got = await self._acquire_one("hot", TOTAL_RPS, HOT_WAIT, over)
         if got == "over":
@@ -547,15 +554,16 @@ class Client:
             if acquired:
                 self._conc.release()
 
-    async def get(self, path: str, *, timeout: float | None = None, priority: str = "normal"):
-        """`priority`：`normal`（增量 `/state`，**严格排队**，默认）/ `bg`（`seq=0` 快照、补拉）。
+    async def get(self, path: str, *, timeout: float | None = None, priority: str = "hot"):
+        """`priority`：`hot`（增量 `/state`，**有界超发**，默认）/ `normal`（严格排队）/ `bg`。
 
-        ★ 默认必须是 `normal`（= 严格排队），**不是** `hot`。这里踩过一次大坑（R2/R2b 实测）：
-        曾经为了"别让忘了传参的调用点被静默降级"而默认 `hot`，结果 `hot` 是**可超发**档 ⇒
-        每一条普通轮询都拿到超发权 ⇒ `rps1s` 21~27、`GET_bucket` p99 2622ms、
-        碰/吃超窗率 11.9%→14.2%（比什么都不改还差）。
-        两个失败方向不对称："忘了传 `bg`" 只是让一次全量快照走主桶（无害，`BG_RPS` 的收益
-        少一点）；"忘了传 `normal`"却会让**整条限流失去上限**。所以默认取严格的那一边。
+        ★ 默认 `hot`（超发）而不是 `normal`（严格）—— 这是**实测选出来的**，不是推理：
+        严格限流的两条臂（R1 15/s、R3 长轮询）`GET_bucket` p99 都是 **~1.8s**、超窗率 12%；
+        超发的 R2b p99 **188ms**、超窗率 **5.1%**。原因是结构性的：10 桌被同一帧 SSE 唤醒
+        ⇒ 瞬间 10 个 GET 被桶串行化 0.67s，排在最后那桌的 1s 碰窗就没了。要 p99<150ms
+        得把 ρ 压到 0.3 以下（需求 <4/s），而"每事件一次 GET"的地板就是 ~10/s —— **严格
+        限流在 M=10 下无解**，只能超发。
+        `bg` 仍传严格档（`seq=0` 快照、cursor 补拉是 best-effort，不值得抢令牌）。
         """
         return await self.request("GET", path, timeout=timeout, priority=priority)
 
