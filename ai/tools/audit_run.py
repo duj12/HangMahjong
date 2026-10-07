@@ -48,7 +48,10 @@ import sys
 from pathlib import Path
 
 TS = re.compile(r"^(\d\d):(\d\d):(\d\d)\s")
-GID = re.compile(r"\b(a_[0-9a-f]{12})_r(\d+)_b(\d+)_t(\d+)\b")
+# 对局 id 前缀**两种都要认**：`a_` = 自由对战/正赛，`t_` = **测试房**（`t_<12hex>_rN_bN_tN`）。
+# ⚠️ 只认 `a_` 会让整张 `games` 表在测试房跑批上**空掉**，于是「单桌沉默 ✅」「被放弃的桌 ✅」
+#    变成**空跑的假干净**（与 `6cb3882` 修的手长正则同一个坑：不报错的失效最危险）。
+GID = re.compile(r"\b([at]_[0-9a-f]{12})_r(\d+)_b(\d+)_t(\d+)\b")
 # ⚠️ 角色名**不能写死**：原先是 `\[diag\] bot1 (\S+) 决策=`，两处都会静默失效 ——
 #    ① 真服跑批的角色是 `token`（令牌文件里那个名字），不是 `bot1`；
 #    ② `[diag]` 行 2026-10-02 起多了 `seq=` 字段（对账用）。
@@ -337,7 +340,7 @@ def audit(path: Path) -> str:
         elif "自由对战入席" in line and pending_end is not None:
             round_gap_spans.append((pending_end, t))
             pending_end = None
-        nid = re.search(r"(a_[0-9a-f]{12}_r\d+_b\d+_t\d+)/notify", line)
+        nid = re.search(r"([at]_[0-9a-f]{12}_r\d+_b\d+_t\d+)/notify", line)
         if nid:
             notify[nid.group(1)] += 1
         if "单桌异常退出" in line:

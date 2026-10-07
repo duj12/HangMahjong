@@ -37,6 +37,16 @@ def _capture(logger_name: str = "hzbot.http") -> _Capture:
     return h
 
 
+def _clock(skew_ms: float = 0.0) -> ClockEstimator:
+    """构造一个已喂过一条响应的时钟估计器（偏差已知）。"""
+    import time
+    c = ClockEstimator()
+    m = time.monotonic()
+    c.note_response(m, m + 0.01,
+                    formatdate(c.local_epoch_ms(m) / 1000.0 + skew_ms / 1000.0, usegmt=True))
+    return c
+
+
 class ClockEstimatorTest(unittest.TestCase):
     def _feed(self, clock: ClockEstimator, skew_ms: float, n: int = 64):
         """喂 n 条响应：假服务端墙钟 = 本机墙钟 + skew（skew 全程**恒定**）。
@@ -109,13 +119,7 @@ class ClockEstimatorTest(unittest.TestCase):
 
 class ArrivalProbeTest(unittest.TestCase):
     def _clock(self, skew_ms: float = 0.0) -> ClockEstimator:
-        import time
-        c = ClockEstimator()
-        m = time.monotonic()
-        c.note_response(m, m + 0.01,
-                        formatdate(c.local_epoch_ms(m) / 1000.0 + skew_ms / 1000.0,
-                                   usegmt=True))
-        return c
+        return _clock(skew_ms)
 
     def _probe(self, **budgets) -> ArrivalProbe:
         p = ArrivalProbe("t", "g", self._clock())

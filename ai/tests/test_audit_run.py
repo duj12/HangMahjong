@@ -85,6 +85,37 @@ class RoundGapExcludedTest(unittest.TestCase):
         self.assertIn("✅ **0 段**", rep)
 
 
+class TestRoomIdTest(unittest.TestCase):
+    """测试房的 `t_` 前缀对局 id 必须和对战房的 `a_` 一样被识别。
+
+    ★ 为什么值得一条测试：`GID` 原先写死 `a_[0-9a-f]{12}`，在**测试房**（`t_<12hex>_rN_bN_tN`）
+      跑批上一条都匹配不上 ⇒ 整张 `games` 表空掉 ⇒ 「单桌沉默 ✅」「被放弃的桌 ✅」
+      变成**空跑的假干净**，而且表头「疑似服务端代打 0」与明细表「24」**自相矛盾**。
+      这类"不报错的失效"正是 `6cb3882`（手长正则空跑）同一个坑。
+    """
+
+    def test_t_prefix_counted_as_room_and_table(self):
+        rep = _run([
+            _http("11:00:00"),
+            _ev("11:00:00", "t_c73ab0930fd1_r1_b0_t0 进入比赛"),
+            _ev("11:00:01", "t_c73ab0930fd1_r1_b1_t0 进入比赛"),
+            _ev("11:00:02", "t_c73ab0930fd1_r1_b0_t0 疑似服务端代打"),
+            _ev("11:10:00", "t_c73ab0930fd1_r1_b0_t0 终局 seat=1"),
+            _ev("11:10:00", "t_c73ab0930fd1_r1_b1_t0 终局 seat=2"),
+        ])
+        self.assertIn("| 房数 / 桌数 | 1 / 2 |", rep)
+        self.assertIn("| 疑似服务端代打 | 1 |", rep)
+
+    def test_a_prefix_still_works(self):
+        """`a_` 前缀不能因为这次放宽而回归（自由对战/正赛仍在用）。"""
+        rep = _run([
+            _http("11:00:00"),
+            _ev("11:00:00", "a_deadbeef0000_r1_b0_t0 进入比赛"),
+            _ev("11:10:00", "a_deadbeef0000_r1_b0_t0 终局 seat=1"),
+        ])
+        self.assertIn("| 房数 / 桌数 | 1 / 1 |", rep)
+
+
 def _claim(t, gid, act, ok, dec=10, post=100, total=110):
     return ("%s INFO  [claim-probe] token %s %s tile=9t 决策=%dms 提交=%dms 全程=%dms ok=%s\n"
             % (t, gid, act, dec, post, total, ok))
