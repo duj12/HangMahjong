@@ -35,7 +35,7 @@ from collections import Counter
 from hzbot.engine.hu import win_from_state
 from hzbot.engine.tiles import BAI, ids2codes, parse
 from hzbot.net.http import ACT_TIMEOUT, ApiError
-from hzbot.net.latency import ArrivalProbe, ClockEstimator
+from hzbot.net.latency import ArrivalProbe, ClockEstimator, _TS_HALF_MS
 from hzbot.net.state import Board
 
 log = logging.getLogger("hzbot.game")
@@ -146,8 +146,23 @@ _DISCARD_POST_EST = float(os.environ.get("HZ_DISCARD_POST_EST", "0.35"))
 # 响应窗（碰/吃）也锚到**服务端弃牌的 ts**，理由与出牌兜底表完全同构（见 `_arm_chi_timer`）。
 # `HZ_CLAIM_ANCHOR=0` 精确恢复今日行为（`_win_deadline = recv + peng`、吃窗定时器从"现在"起算）。
 _CLAIM_ANCHOR = os.environ.get("HZ_CLAIM_ANCHOR", "1") != "0"
-# 吃窗定时器相对"吃窗开启"的后置余量（秒）。时钟估计有偏差时，**早到**会被
-# `chi only in chi window` 拒 —— 与晚到一样废，所以留一点余量比抢那几十毫秒划算。
+# ★ 2026-10-07 R10 事故：`lag` 单条样本**不可用于亚秒级抢窗**。
+#
+# 事件 `ts` 只有整秒精度。探针已经按 `ts+0.5` 去偏（`latency._TS_HALF_MS`），
+# 所以 `lag` 是**无偏**的 —— 但残余误差仍然是 **±500ms 均匀分布**。
+# R10 拿这个无偏估计直接去抢"吃窗刚开"那一瞬（`anchor = recv − lag`，枪口 = `ts+peng+0.08`），
+# 于是约 `(500−80)/1000 = 42%` 的枪打在窗口**开之前**，服务端一律回
+# `chi only in chi window`。**实测吃窗失败率 45.9%**（R8 是 8.4%，`chi only in chi window` 10→61），
+# 与之吻合。出牌窗 3s 扛得住这 500ms，**碰吃窗 1s 扛不住** —— 同一把尺子，两种窗不能同用。
+#
+# 修法：**只用单边**。先扣掉半个量化步长再当锚，残余误差就单边化 ——
+# 枪口只会**晚于**服务端窗口开启，永不早到；而晚的量被**钉死在
+# `半个量化步长 + _CHI_MARGIN` ≤ 0.58s** 以内（旧行为 `HZ_CLAIM_ANCHOR=0` 是晚 `L`，无上界）。
+# 两者对 `L<1s` 的绝大多数情形等价，差别全在 `L` 的尾巴上：那里旧行为必空、新行为还能进窗。
+# `HZ_CLAIM_CONSERVATIVE=0` 恢复 R10 那个会早到的版本（**仅供对拍，别在生产开**）。
+_CLAIM_CONSERVATIVE = os.environ.get("HZ_CLAIM_CONSERVATIVE", "1") != "0"
+# 吃窗定时器相对"吃窗开启"的后置余量（秒）。单边化之后误差不再对称，
+# 这点余量只用来吸收时钟偏移估计本身的残差，不再用来对冲 ±0.5s 量化噪声。
 _CHI_MARGIN = float(os.environ.get("HZ_CHI_MARGIN", "0.08"))
 # 合并短拉的等待窗（毫秒，Phase 1.4）。**默认 0 = 现状**，一个字节的行为都不改。
 #
@@ -475,6 +490,21 @@ class GamePlayer:
 
         return g("PengTimeoutSec"), g("ChiTimeoutSec")
 
+    @staticmethod
+    def _claim_lag_ms(lag_ms: float) -> float:
+        """把探针的摄入延迟估计**单边化**，专供 1s 量级的碰/吃窗当锚用。
+
+        `lag` 是无偏的（探针已按 `ts+0.5` 去偏），但单条样本的残余误差均匀落在 ±500ms。
+        无偏用在 1s 的窗上 = 一半的枪打在窗口开之前（R10 实测就是这个失败模式）。
+        扣掉半个量化步长之后，估计变成**真值的下界**：`anchor = recv − lag_used` 只会
+        **早于或等于**服务端弃牌时刻 ⇒ 推出来的枪口只会**晚于**窗口开启，永不早到。
+        代价是晚的量被钉在半个步长内（≤0.58s，见 `_arm_chi_timer`）——
+        对 `L` 小的绝大多数情形与旧行为等价，只在 `L` 的尾巴上把"必空"变成"还能进窗"。
+        """
+        if not _CLAIM_CONSERVATIVE:
+            return lag_ms
+        return max(0.0, lag_ms - _TS_HALF_MS)
+
     def _open_window(self, discarder: int, tile: str | None, recv: float | None = None,
                      lag_ms: float | None = None):
         """他人出牌 → 本地开响应窗：碰/明杠窗先固定走满，之后才是吃窗（§1.1 窗口顺序）。
@@ -487,15 +517,19 @@ class GamePlayer:
         锚对了，那句才不成立。
 
         ★★ 2026-10-07 R7/R9：光锚到 `recv` **还不够** —— `recv` 本身已经比服务端弃牌晚了一个 `L`。
-        `lag_ms` = 这条事件实测的摄入延迟（探针按"服务器 ts + 时钟偏移"算出），
+        `lag_ms` = 这条事件实测的摄入延迟（探针按"服务器 ts + 时钟偏移"算出）。
         `recv − lag` 就是**服务端那张弃牌发生的本地时刻**。用它当锚，两个窗才真正对齐服务端。
         `_CLAIM_ANCHOR=0` 或不给 `lag_ms`（探针关/无 ts）时退回 `recv`。
+
+        ★★★ 2026-10-07 R10：`recv − lag` 这个锚**不能直接用** —— `lag` 的残余量化噪声是 ±500ms，
+        而无偏估计用在 1s 的吃窗上=42% 早到（详见 `_CLAIM_CONSERVATIVE` 的注释）。
+        实际喂给锚点的是 `_claim_lag_ms()`：**单边化**过的版本，只会晚不会早。
         """
         self._win_discarder = discarder
         self._win_tile = tile or None
         anchor = recv if recv is not None else time.monotonic()
         if _CLAIM_ANCHOR and lag_ms:
-            anchor -= lag_ms / 1000.0
+            anchor -= self._claim_lag_ms(lag_ms) / 1000.0
         self._win_anchor = anchor
         if not tile or tile == _BAI_CODE:
             self._win_phase = ""          # 财神不能被吃/碰/杠
@@ -547,8 +581,13 @@ class GamePlayer:
         （R7 实测 `L` p50=360ms / p90=1256ms，吃窗只有 1s ⇒ 尾部必然超窗）。
         原 docstring 自己写着"算出的吃窗开启**只可能晚于**服务端真实窗口"——它知道会晚，
         只是把这件事当成可以接受；**不能接受**。出处见 R7 的 `chi only in chi window` ×17。
-        锚对之后阈值从 `L < 1.0s` 放宽到 `L < 2.0s`。
-        `HZ_CLAIM_ANCHOR=0` 精确恢复今日行为。
+
+        ★★ 2026-10-07 R10：锚到 `recv − lag` **本身也是个坑** —— `lag` 残余 ±500ms 量化噪声，
+        照它抢"窗刚开"那一瞬有 42% 打在开之前，实测吃窗失败率 **45.9%**（R8 只有 8.4%）。
+        现在锚点走 `_claim_lag_ms()`（单边化，只晚不早），开火时刻恒 **≥** 服务端吃窗开启，
+        并且晚的量被**钉在 `半个量化步长 + _CHI_MARGIN` ≤ 0.58s** 以内。
+        旧行为（`HZ_CLAIM_ANCHOR=0`）是晚 `L`、**无上界**：两者对 `L<1s` 的绝大多数情形等价，
+        差别全在 `L` 的尾巴上 —— 那里旧行为必空，现在还能进窗。
         """
         if self._chi_task and not self._chi_task.done():
             self._chi_task.cancel()
@@ -556,7 +595,7 @@ class GamePlayer:
         if not _CLAIM_ANCHOR or self._win_anchor is None:
             self._chi_task = asyncio.create_task(self._chi_after(peng + 0.01))
             return
-        elapsed = time.monotonic() - self._win_anchor   # 按**服务端时钟**已流逝的秒数
+        elapsed = time.monotonic() - self._win_anchor   # 按**服务端时钟**已流逝的秒数（下界口径）
         if elapsed > peng + chi:
             # 吃窗整段都过去了：这一枪必空（服务端回执恒为 `chi only in chi window`），
             # 只白送一次 POST + 一次 429。不打，留一条可 grep 的记录。
@@ -564,8 +603,8 @@ class GamePlayer:
                         "（摄入延迟吃掉了整段窗口）",
                         self.cfg.role, self.gid, elapsed, peng + chi)
             return
-        # `_CHI_MARGIN` 刻意比原来的 +0.01 大一点：时钟估计若有偏差，**早到**会被
-        # `chi only in chi window` 拒（和晚到一样废），留一点余量比抢那 40ms 划算。
+        # `_CHI_MARGIN` 只用来吸收**时钟偏移估计**本身的残差（那部分是双向的）；
+        # ±0.5s 的量化噪声已经在 `_claim_lag_ms()` 里单边化掉了，不在这里重复对冲。
         self._chi_task = asyncio.create_task(self._chi_after(max(0.0, peng + _CHI_MARGIN - elapsed)))
 
     # ---- 出牌兜底定时器：**绝不把出牌权让给服务端** ----

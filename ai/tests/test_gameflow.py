@@ -218,7 +218,7 @@ class SevenDiscardTest(unittest.TestCase):
         self.assertEqual(act["tile"], "北")
 
 
-class TurnVisibleTest(unittest.TestCase):
+class TurnVisibleTest(unittest.IsolatedAsyncioTestCase):
     """真服出牌上下文必须带 **34 维可见计数**（2026-09-12 修）。
 
     旧 `_decide` 写的是 `turn.pub_counts = list(self._pub)` —— 那是 Counter 的**键列表**
@@ -227,6 +227,12 @@ class TurnVisibleTest(unittest.TestCase):
     进张存量错，平手退化成按 id 排序。sim 侧一直是对的（BoardView 传 visible=self.pub）。
     实测房 a_731ae118cf52：手=3w5w5t北白、3 副露、北已现 3 → 应弃北（听 8 张），
     全 0 时与弃 5t（听 7 张）算平 → max() 取 id 小的 5t。
+
+    ★ 2026-10-07：基类从 `unittest.TestCase` 换成 `IsolatedAsyncioTestCase`。
+    下面那条 `test_decide_attaches_real_visible_counts` 是 `async def`，
+    而 `unittest.TestCase` 遇到协程测试**不报错、直接跳过**（`TestCase.run` 拿到一个没 await
+    的协程对象就飘走了）⇒ 这条护栏**从来没跑过**，是彻头彻尾的假绿。
+    与本文件 `LocalWindowTest` 是同一处坑（同一个发现过程）。
     """
 
     def test_visible34_is_34_dim_counts(self):
@@ -238,9 +244,17 @@ class TurnVisibleTest(unittest.TestCase):
         self.assertEqual(vis[CODE2ID["5t"]], 2)
 
     async def test_decide_attaches_real_visible_counts(self):
-        p = mk_player(["3w", "5w", "5t", "北", "白"])
+        # ★ 2026-10-07：这条被 `TestCase` 静默跳过了一整个月，一跳过就立刻暴露：
+        #   `_decide` 现在有**手牌自洽门**（`决策入口手牌账对不上` → 触发重同步并提前返回），
+        #   而原写法给的是 5 张手牌 + 「0 副露」（`_Turn(..., [])`），期望 14−3×0=14 ⇒
+        #   在门口就被拦下，根本走不到挂 `pub_counts` 那一步。
+        #   按注释里记录的真实现场补上 3 副露（5 = 14 − 3×3），才是在测想测的东西。
+        melds = [{"kind": "peng", "tiles": ["3b"] * 3},
+                 {"kind": "chi", "tiles": ["1w", "2w", "3w"]},
+                 {"kind": "chi", "tiles": ["6b", "7b", "8b"]}]
+        p = mk_player(["3w", "5w", "5t", "北", "白"], melds)
         p._pub = Counter({"北": 3, "5t": 2, "9t": 4})
-        t = _Turn(list(p.hand), "5t", False, [])
+        t = _Turn(list(p.hand), "5t", False, melds)
         await p._decide(t)
         self.assertTrue(hasattr(t, "pub_counts"))
         self.assertEqual(len(t.pub_counts), 34)                  # 不是 Counter 的键列表
@@ -833,13 +847,56 @@ class LocalWindowTest(unittest.IsolatedAsyncioTestCase):
         `recv` 本身已经比服务端弃牌晚了一个摄入延迟 `L`；`recv − L` 才是那张弃牌真正发生的
         本地时刻。不扣它 ⇒ 整个碰/吃窗相位系统性晚 `L`，而吃窗只有 1s
         （R7 实测 `chi only in chi window` ×17）。
+
+        ★ 用的是 **900ms**（>半个量化步长）——见 `test_claim_anchor_is_one_sided`：
+        扣除量是 `max(0, lag − 500ms)`，不是 `lag` 本身。R10 就是把无偏的 `lag` 直接扣掉，
+        42% 的枪打在吃窗开之前，实测超窗率 45.9%。
         """
         p = mk_player(["1w"] * 13)
         p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
         recv = time.monotonic()
-        p._open_window(2, "5w", recv, lag_ms=400.0)      # 摄入延迟 400ms
-        # 锚点应比 recv 早 0.4s ⇒ 碰窗截止也早 0.4s
+        p._open_window(2, "5w", recv, lag_ms=900.0)      # 摄入延迟 900ms
+        # 扣除 900−500=400ms ⇒ 锚点比 recv 早 0.4s ⇒ 碰窗截止也早 0.4s
         self.assertAlmostEqual(p._win_deadline, recv - 0.4 + 1.0, delta=0.02)
+
+    def test_claim_anchor_is_one_sided(self):
+        """★ 2026-10-07 R10 事故的回归锁：锚点**只会晚、不会早**。
+
+        `lag` 是无偏估计，但单条事件残余 ±500ms 量化噪声。无偏地用它抢 1s 的吃窗
+        ⇒ 约一半的枪打在窗口开之前（服务端恒回 `chi only in chi window`）。
+        所以扣除量必须是 `max(0, lag − 500ms)`：**估计退化成真值的下界**，枪口永不早到。
+
+        代价是晚的量被钉在半个量化步长内；对 `L` 小的情形与旧行为逐字节等价。
+        """
+        self.assertEqual(G.GamePlayer._claim_lag_ms(1800.0), 1300.0)   # 大延迟：只扣半步长
+        self.assertEqual(G.GamePlayer._claim_lag_ms(500.0), 0.0)       # 恰好半步长：不扣
+        self.assertEqual(G.GamePlayer._claim_lag_ms(300.0), 0.0)       # 窗内正常样本：不扣
+        self.assertEqual(G.GamePlayer._claim_lag_ms(0.0), 0.0)
+
+    def test_claim_anchor_never_fires_before_window_opens(self):
+        """穷举量化误差：锚点推出来的吃窗截止**恒不早于**服务端真实窗口开启。
+
+        `lag = L + ε`，`ε = frac − 500ms`、`frac ∈ [0,1000ms)`（探针按 `ts+0.5` 去偏后的
+        残余误差）。对每个 `(L, frac)` 组合断言 `recv − _claim_lag_ms(lag) + peng ≥ ts + peng`。
+        """
+        peng = 1.0
+        for lag_true_ms in (0.0, 200.0, 700.0, 1500.0, 4000.0):
+            for frac_ms in (0, 1, 250, 499, 500, 750, 999):
+                lag = lag_true_ms + frac_ms - 500.0
+                if lag < 0:
+                    continue
+                recv = 1000.0
+                anchor = recv - G.GamePlayer._claim_lag_ms(lag) / 1000.0
+                # `recv` 在服务端时钟上等于 `ts + L`；换成"距真实窗口开启还有多久"
+                fire_at = anchor + peng - (recv - lag_true_ms / 1000.0)
+                self.assertGreaterEqual(
+                    fire_at, peng - 1e-9,
+                    f"lag={lag:.0f}ms(真值{lag_true_ms:.0f}ms) 会让枪口早到 {peng - fire_at:.3f}s")
+
+    def test_claim_conservative_off_restores_r10_behaviour(self):
+        """`HZ_CLAIM_CONSERVATIVE=0` 精确恢复 R10 那个会早到的版本（**仅供对拍**）。"""
+        with mock.patch.object(G, "_CLAIM_CONSERVATIVE", False):
+            self.assertEqual(G.GamePlayer._claim_lag_ms(1300.0), 1300.0)
 
     def test_claim_anchor_off_restores_recv_anchor(self):
         """`HZ_CLAIM_ANCHOR=0` 必须精确恢复今日行为：`_win_deadline = recv + peng`。"""
