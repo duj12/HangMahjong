@@ -33,8 +33,12 @@ from pathlib import Path
 
 TS = re.compile(r"^(\d\d):(\d\d):(\d\d)\s")
 GID = re.compile(r"\b(a_[0-9a-f]{12})_r(\d+)_b(\d+)_t(\d+)\b")
-DIAG = re.compile(r"^(\d\d:\d\d:\d\d) INFO  \[diag\] bot1 (\S+) 决策=\{.*?\} 手=(\S+) 副露=(\S+)")
-DAIDA = re.compile(r"^(\d\d:\d\d:\d\d) WARNING \[bot1\] (\S+) 疑似服务端代打")
+# ⚠️ 角色名**不能写死**：原先是 `\[diag\] bot1 (\S+) 决策=`，两处都会静默失效 ——
+#    ① 真服跑批的角色是 `token`（令牌文件里那个名字），不是 `bot1`；
+#    ② `[diag]` 行 2026-10-02 起多了 `seq=` 字段（对账用）。
+#    后果：这条**最关键的**健康指标（决策态手长漂移 = `conc 张数须为 13-3M` 的前兆）
+#    一直在报"✅ 0 条无漂移"，其实是**一条样本都没匹配上**（2026-10-07 发现）。
+DIAG = re.compile(r"^(\d\d:\d\d:\d\d) INFO  \[diag\] \S+ (\S+) (?:\S+ )?决策=\{.*?\} 手=(\S+) 副露=(\S+)")
 TILE = re.compile(r"\d[wbt]|[东南西北中发白]")
 
 SILENT_SECS = 60      # 单桌沉默阈值
@@ -168,7 +172,12 @@ def audit(path: Path) -> str:
         L.append("")
 
     L.append("## 决策态手牌账（应为 14-3M，偏离即记账漂移）\n")
-    if diag_bad:
+    if not diag_total:
+        # ★ 2026-10-07：**零样本不许报 ✅** —— 那正是正则失效时的假干净
+        #   （`bot1`/`seq=` 那次的教训）。宁可显式喊"没匹配上"。
+        L.append("⚠️ **0 条样本** —— `[diag]` 行没匹配上。先查日志里到底有没有 `[diag]`，"
+                 "再查行格式与 `DIAG` 正则是否还对得上（**不要**当成「无漂移」）。\n")
+    elif diag_bad:
         L.append("| 副露 M | 手长 | 偏离 | 次数 |")
         L.append("|---|---|---|---|")
         for (m, n), c in sorted(diag_bad.items()):
