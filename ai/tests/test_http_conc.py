@@ -241,8 +241,33 @@ class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(c._bg_tokens + 0.2 * H.BG_RPS, 1.0 + 0.25,
                         "bg 回填速率明显超过 BG_RPS")
 
+    async def test_wall_guard_ignores_get_429s(self):
+        """★ 守卫**只数动作 429**：GET 的 429 是主动超发的常态，不许拿它收走超发权。
+
+        R4 实测：把 GET 429 也算进去 ⇒ 守卫全程开着（`wall_gated=971` vs `hot_over=135`）、
+        `GET_bucket` p99 回到 1.2~2.3s；R2b（守卫未介入）是 188ms。判据错了就白修。
+        """
+        c = _mk_client(conc=2)
+        c.max_429_retries = 0
+        c._client = _Stub429(6)                 # 6 次全是 429（`_Stub429(n)` 只对前 n 次生效）
+        await asyncio.gather(*[
+            c.request("GET", "/api/games/g/state?seq=1", timeout=45) for _ in range(6)
+        ], return_exceptions=True)
+        self.assertEqual(c._n_429, 6, "这 6 次 GET 都该吃到 429")
+        self.assertEqual(c._429_t, [], "GET 的 429 不许进墙守卫")
+        self.assertFalse(c._wall_blocked(), "GET 429 触发了守卫 —— 判据又错了")
+
+    async def test_wall_guard_counts_action_429s(self):
+        """动作 429 必须照数（那才是"服务端在挡我们的碰/吃/出牌"这个真信号）。"""
+        c = _mk_client(conc=2)
+        c.max_429_retries = 0
+        c._client = _Stub429(1)
+        with self.assertRaises(H.ApiError):
+            await c.request("POST", "/api/games/g/action", body={}, urgent=True)
+        self.assertEqual(len(c._429_t), 1, "动作 429 没进守卫 —— 真刹车没了")
+
     async def test_wall_guard_blocks_over_issue(self):
-        """5s 内 429 超阈值 ⇒ 关掉超发（改成老实等令牌），冷却期后自动恢复。"""
+        """5s 内动作 429 超阈值 ⇒ 关掉超发（改成老实等令牌），冷却期后自动恢复。"""
         c = _mk_client(conc=2)
         c._429_t = [time.monotonic()] * (H.WALL_429_GUARD + 1)
         c._hot_tokens = 0.0

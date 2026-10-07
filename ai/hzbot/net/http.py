@@ -211,7 +211,7 @@ class Client:
         self._bg_last = 0.0
         self._n_hot_over = 0        # hot 有界超发次数（拿不到令牌也发了）
         self._n_wall_gated = 0      # 因撞墙守卫而**放弃**超发的次数
-        self._429_t: list[float] = []   # 最近 429 的 monotonic 时刻（墙守卫用）
+        self._429_t: list[float] = []   # 最近**动作** 429 的时刻（墙守卫用；GET 的不进）
         self._wall_until = 0.0          # 墙守卫冷却到期时刻
         self._n_by_gid: dict[str, int] = {}   # 逐桌请求计数（饿死与否可测）
         # ---- 每秒请求剖面（429/代打归因用；每 5s 一行）----
@@ -241,10 +241,16 @@ class Client:
             buf.clear()
 
     def _wall_blocked(self) -> bool:
-        """墙守卫：最近 `WALL_WINDOW` 秒内 429 超过 `WALL_429_GUARD` ⇒ 暂停 hot 超发。
+        """墙守卫：最近 5s 内**动作 POST** 的 429 超过 `WALL_429_GUARD` ⇒ 暂停超发。
 
-        撞墙的信号由服务端自己给（429），不用我们猜速率。冷却 `WALL_COOLDOWN` 后自动恢复
-        —— 恢复是自动的，因为主桶本来就以 `TOTAL_RPS` 回填，冷却一过超发窗口自然重新打开。
+        ★ 2026-10-07 改判据：**只数 `action` 的 429，不数 GET**（原来两者一起数）。
+        依据（R4 实测）：默认配置下 GET 的 429 是**常态**（32% 被拒），守卫因此全程开着
+        （`wall_gated=971` vs `hot_over=135`），把刚判明有效的超发权又收走 ⇒ `GET_bucket`
+        p99 回到 1.2~2.3s。而 R2b（同样的超发、守卫未被调用）p99 是 **188ms**。
+        语义上也是对的：GET 吃到 429 不是"撞墙"，是**我们主动超发的结果**，且会被重试接住；
+        真正说明服务端在硬掐我们的是**动作 POST 被拒** —— 那意味着碰/吃/出牌发不出去。
+        四臂实测这一项**恒为 0**，所以守卫平时不介入（= R2b 的行为）；一旦服务端开始挡动作
+        就立刻刹车。冷却 `WALL_COOLDOWN` 后自动恢复 —— 主桶以 `TOTAL_RPS` 回填。
         """
         now = time.monotonic()
         if now < getattr(self, "_wall_until", 0.0):
@@ -257,7 +263,7 @@ class Client:
             t.pop(0)
         if len(t) > WALL_429_GUARD:
             self._wall_until = now + WALL_COOLDOWN
-            log.warning("[http-probe] 撞墙守卫：5s 内 429=%d 次 > %d ⇒ 暂停 hot 超发 %.0fs",
+            log.warning("[http-probe] 撞墙守卫：5s 内**动作**429=%d 次 > %d ⇒ 暂停超发 %.0fs",
                         len(t), WALL_429_GUARD, WALL_COOLDOWN)
             return True
         return False
@@ -455,7 +461,10 @@ class Client:
             self._note_link_ok()
             if r.status_code == 429:
                 self._n_429 += 1
-                self._429_t.append(time.monotonic())
+                # ★ 只有**动作**的 429 进墙守卫（`_wall_blocked` 的解释：GET 的 429 是主动
+                #   超发的常态，被重试接住；动作被拒才是服务端在真掐我们）。
+                if prio == "action":
+                    self._429_t.append(time.monotonic())
                 retry_after = float(r.headers.get("retry-after", 1))
                 if prio in ("action", "hot"):
                     # 动作（碰/吃/杠/出牌）与有窗帧：窗只有 1~3s，服务端建议的 1s 退避等于判死刑。
