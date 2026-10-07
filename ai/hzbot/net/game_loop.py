@@ -34,6 +34,7 @@ from collections import Counter
 from hzbot.engine.hu import win_from_state
 from hzbot.engine.tiles import BAI, ids2codes, parse
 from hzbot.net.http import ACT_TIMEOUT, ApiError
+from hzbot.net.latency import ArrivalProbe, ClockEstimator
 from hzbot.net.state import Board
 
 log = logging.getLogger("hzbot.game")
@@ -321,6 +322,28 @@ class GamePlayer:
         #   apply    = 长轮询返回 → 本批事件处理完（含决策/记账/出牌提交）
         self._probes: dict[str, list[float]] = {}   # key → 样本（poll_rt / apply / poll_gap）
         self._t_poll_return: float | None = None   # 最近一次长轮询返回时刻
+        # ---- 摄入延迟 + 窗口效率探针（2026-10-07，**纯观测、零行为改动**）----
+        # 上面几个探针只量"我方内部各段"，量不出"事件在服务端发生 → 我们处理到它"的端到端延迟，
+        # 于是 13.7% 的碰/吃超窗只能靠拼凑归因。这里补上那一段（口径与局限见 net/latency.py）。
+        # 触发点：自家摸牌 → 出牌窗；他家弃牌 → 碰/吃窗。都用**服务器 ts** 锚，不用本地时钟。
+        self._lat = ArrivalProbe(
+            self.cfg.role, gid, getattr(client, "clock", None) or ClockEstimator(),
+            enabled=os.environ.get("HZ_LATENCY_PROBE", "1") != "0")
+        self._lat_draw_ts = None       # 自家最近一次摸牌事件的 ts（秒）
+        self._lat_win_ts = None        # 最近一次开响应窗那张弃牌事件的 ts（秒）
+        # 本批事件**到达**时刻（= 拿到响应那一刻，不是处理完那一刻）。`_apply_events` 用它
+        # 当 recv 时间；超过 5s 未更新就当"这批是刚到的"（防补拉路径拿到陈旧值算出荒唐数）。
+        self._t_batch_recv: float | None = None
+        try:
+            _peng, _chi = self._win_secs()
+            self._lat.set_budgets({
+                "peng": _peng * 1000.0, "gang": _peng * 1000.0,
+                "chi": (_peng + _chi) * 1000.0,        # 吃窗在碰窗走满后才开 ⇒ 总预算 = 碰+吃
+                "discard": self._discard_window() * 1000.0,
+            })
+        except Exception:      # noqa: BLE001 探针配置拿不到不该影响开局
+            log.debug("[%s] %s 窗口预算读取失败，窗口效率指标将只记延迟不判超预算",
+                      self.cfg.role, gid)
 
     def _note_arm(self):
         """记录「上一次长轮询返回 → 本次发出」的间隔 = 本桌**没挂在长轮询上**的时长。
@@ -572,6 +595,7 @@ class GamePlayer:
         inc = None
         try:
             inc = await self._poll_short(self.cursor, timeout=_CURSOR_BACKFILL_SECS)
+            self._t_batch_recv = time.monotonic()
         except Exception:  # noqa: BLE001 补拉只帮忙，不该影响主流程
             inc = None
         evs = (inc or {}).get("events") or []
@@ -586,6 +610,7 @@ class GamePlayer:
 
     async def _full_snapshot(self) -> Board:
         res = await self.client.get(f"/api/games/{self.gid}/state?seq=0", timeout=20.0)
+        self._t_batch_recv = time.monotonic()
         await self._advance_cursor(res.get("seq"), "全量快照")
         return Board(res.get("snapshot") or {})
 
@@ -593,6 +618,7 @@ class GamePlayer:
         """只读快照：不推进轮询 cursor。辅助查窗等探针专用——推进 cursor 会把
         “自己摸牌”等新事件吞掉（事件 seq ≤ 快照 seq 后不再增量投递 → 代打）。"""
         res = await self.client.get(f"/api/games/{self.gid}/state?seq=0", timeout=20.0)
+        self._t_batch_recv = time.monotonic()
         return Board(res.get("snapshot") or {})
 
     async def _decide_snapshot_turn(self, b: Board, where: str = "?") -> bool:
@@ -731,6 +757,7 @@ class GamePlayer:
                             raise
                 t_ret = time.monotonic()
                 self._t_poll_return = t_ret
+                self._t_batch_recv = t_ret   # 本批**到达**时刻（摄入延迟探针的 recv 时间）
                 snap = res.get("snapshot") or {}
                 if res.get("finished") or snap.get("phase") == "finished":
                     self.end_scores = snap.get("scores")
@@ -808,6 +835,13 @@ class GamePlayer:
                 self._chi_task.cancel()
             if self._discard_task is not None:
                 self._discard_task.cancel()
+            # ★ 探针收工：把没攒够 200 的尾巴抖出来，并**显式**报告零样本。
+            #   放 finally 里 ⇒ 崩溃/被取消的桌也留得下数据（那正是最该看的桌）。
+            try:
+                self._lat.summary()
+                self.client.clock.check()
+            except Exception:  # noqa: BLE001 探针收工绝不能影响收摊
+                log.debug("[%s] %s 探针收工异常", self.cfg.role, self.gid, exc_info=True)
 
     # ---- 快照同步（唯一真相）----
     def _sync(self, board: Board) -> bool:
@@ -1005,6 +1039,16 @@ class GamePlayer:
             self.cursor = max(self.cursor, ev.get("seq", 0))
             etype, seat = ev.get("type"), ev.get("seat", -1)
             tile = ev.get("tile")
+            # ★ 摄入延迟探针：**必须在任何 return/continue 之前**，否则漏采的恰是慢批
+            #   （慢批更容易走到异常分支）。开窗的那两类单列一桶——它们才是吃窗口的元凶。
+            _now_ev = time.monotonic()
+            _recv = self._t_batch_recv
+            if _recv is None or (_now_ev - _recv) > 5.0:
+                _recv = _now_ev          # 陈旧/缺失 → 退化为"就是现在到的"，别算出荒唐数
+            self._lat.note_event(
+                ev, _recv,
+                has_window=((etype == "tile_drawn" and seat == self.seat)
+                            or (etype == "tile_discarded" and seat != self.seat)))
             # 牌墙消耗量（活墙的本地递减；只认**可见**事件，见 `wall_delta`）。
             # 每 `_WALL_RESYNC_DRAWS` 张消耗就拉一次全量快照重锚（低频，防 429 + 校正漂移）。
             _wd = wall_delta(ev)
@@ -1024,6 +1068,7 @@ class GamePlayer:
             elif etype == "tile_drawn":
                 if seat == self.seat and tile:
                     self._dec_seq = ev.get("seq", -1)   # 本次决策由这张摸牌触发（对账用）
+                    self._lat_draw_ts = ev.get("ts")    # 出牌窗预算的计时起点（服务器 ts）
                     # 本地算爆头听（摸前）：不依赖服务端 god.baotou（真服偶发没置 True → 摸真牌被追爆头误拒）
                     if tile != _BAI_CODE:
                         from hzbot.engine.eval_hand import win_any_draw  # noqa: PLC0415
@@ -1118,6 +1163,7 @@ class GamePlayer:
                             self._chain = 0
                 else:
                     # 他人出牌：先本地开响应窗（碰窗走满→吃窗），再考虑吃/碰/明杠
+                    self._lat_win_ts = ev.get("ts")   # 碰/吃窗预算的计时起点（服务器 ts）
                     self._open_window(seat, tile)
                     await self._try_claim(ev)
             elif etype in ("chi", "peng", "gang"):
@@ -1856,6 +1902,11 @@ class GamePlayer:
             # 动作 POST **必须给显式超时**：出牌/吃/碰/杠都在 3s 窗口内，
             # 而"没有超时"的后果不是"慢"而是"整局静默"——半开连接上它既不返回也不抛错，
             # `except ApiError` 永不触发、无日志、不触发监督，只有 heartbeat 60s 才救得回。
+            _act = action.get("action")
+            if _act == "discard":
+                self._lat.note_post("discard", self._lat_draw_ts, _post_t0)
+            elif _act in ("peng", "gang", "chi"):
+                self._lat.note_post(_act, self._lat_win_ts, _post_t0)
             resp = await self.client.post(f"/api/games/{self.gid}/action", action,
                                           timeout=ACT_TIMEOUT)
             _post_ms = (time.monotonic() - _post_t0) * 1000.0

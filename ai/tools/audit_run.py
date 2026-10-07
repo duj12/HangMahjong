@@ -27,6 +27,16 @@ notify 重连数……）都是临时 grep 出来的：口径每次不同、数�
   所以 >60s 只可能是"这张桌没在按策略打"，不是正常局间等待。
 * **决策态手长**：`_decide` 入口恒为 `14-3M`（27328 条实测无一例外）。偏离 =
   手/副露记账漂移，正是 `ValueError: conc 张数须为 13-3M` 的前兆。
+* **副露超窗率**（2026-10-07 新增，Phase 0）：源 = `[claim-probe]`。真服 17 轮基线
+  **1997 次尝试 / 273 次失败 = 13.7%**（碰 18.7% 明显比吃 9.0% 差）。
+  ⚠️ **`[claim-probe]` 是唯一样本源**：同一手失败还会另打一行 `{…} 被服务端拒绝`
+  / `吃被服务端拒绝`，那是同一次事件的措辞行，**再计一遍就把超窗率算成两倍**。
+  ⚠️ **不许**把服务端的 `timeout{kind:response,window:peng}` 当漏吃碰指标 ——
+  那是"窗口走满、无人响应"的正常收尾，不是我们漏了。
+* **摄入延迟 / 窗口效率**（2026-10-07 新增）：源 = `[latency]` / `[window-eff]`。
+  前者量"事件在服务端发生 → 我们处理到它"（`ts` 整秒 ⇒ ±500ms 量化，**别做亚秒判决**），
+  后者量"触发事件 → 我方 POST 发出"对比窗长。两者都**只有一批 200 条才打一行**，
+  故报告里的分位是"各批的中位数 / 最大批"，不是池化分位（日志里没有原始样本）。
 """
 from __future__ import annotations
 
@@ -49,6 +59,232 @@ TILE = re.compile(r"\d[wbt]|[东南西北中发白]")
 
 SILENT_SECS = 60      # 单桌沉默阈值
 RESP_GAP_SECS = 60    # 断响应阈值
+
+# ---- Phase 0（2026-10-07）新增：把"副露超窗"从一个说法变成可复现的数字 ----
+# ⚠️ **`[claim-probe]` 是副露成败的唯一样本源**。同一手失败还会另打一行
+#    `{...} 被服务端拒绝（跳过重同步）` / `吃被服务端拒绝（跳过重同步）` ——
+#    那是**同一次事件**的措辞行，**再计一遍就是重复计数**（会把超窗率算成两倍）。
+CLAIM = re.compile(
+    r"\[claim-probe\]\s+(\S+)\s+(\S+)\s+(\w+)\s+tile=(\S+)\s+"
+    r"决策=(\d+)ms 提交=(\d+)ms 全程=(\d+)ms ok=(\w+)")
+# `[latency] <role> <gid> <事件类型> win=<0|1> n=… p50=… p90=… p99=… max=… (ms)`
+LAT = re.compile(
+    r"\[latency\]\s+(\S+)\s+(\S+)\s+(\S+)\s+win=(\d)\s+n=(\d+)\s+"
+    r"p50=(-?\d+) p90=(-?\d+) p99=(-?\d+) max=(-?\d+)")
+# `[window-eff] <role> <gid> <动作> n=… … over=<K>/<N> budget=<b>ms`
+WINDOW = re.compile(
+    r"\[window-eff\]\s+(\S+)\s+(\S+)\s+(\w+)\s+n=(\d+)\s+"
+    r"p50=(-?\d+) p90=(-?\d+) p99=(-?\d+) max=(-?\d+)\s+"
+    r"over=(\d+)/(\d+)\s+budget=(\S+)ms")
+RPS1S = re.compile(r"\[req\] rps1s=(\d+)")
+BUCKET = re.compile(r"\[http-probe\] GET_bucket n=(\d+) p50=(-?\d+) p90=(-?\d+) p99=(-?\d+)")
+
+
+def _med(xs) -> float:
+    return statistics.median(xs) if xs else 0.0
+
+
+def _pcts(xs) -> str:
+    """一排整数分位数（p50/p90）——给报告表格用，不是池化分位（口径见表头）。"""
+    if not xs:
+        return "—"
+    return "%.0f / %.0f" % (statistics.median(xs), max(xs))
+
+
+class WindowMetrics:
+    """副露成败 / 摄入延迟 / 窗口效率 / 代打细分 的收集与渲染（Phase 0）。
+
+    **分位数的口径**：日志里的每一行是**一批 200 条样本**的分位数（`PROBE_N`），
+    不是单条样本。所以这里不做"池化分位"（那需要原始样本，日志里没有），
+    只报**各批分位的中位数与最大批**，并在表头写死这个口径 ——
+    否则读者会把"最大批的 p90"误当成"整轮的 p90"。
+    """
+
+    def __init__(self):
+        self.claim: dict = collections.defaultdict(
+            lambda: {"ok": 0, "bad": 0, "dec": [], "post": [], "all": []})
+        self.lat: dict = collections.defaultdict(list)     # (etype, win) → [批分位…]
+        self.win: dict = collections.defaultdict(
+            lambda: {"n": 0, "over": 0, "p50": [], "p90": [], "mx": [], "budget": None})
+        self.fallback = 0          # 兜底自出（抢在服务端摸切之前自己打出）
+        self.disc_over: list = []  # 弃牌提交距摸牌 ms（>1s 才打日志，所以这些都是超窗的）
+        self.inconsistent = 0      # ⚠副露决策前手牌不自洽（宁可不碰也不崩桌）
+        self.loop_warn = 0         # 摄入闭环 >1.2s
+        self.n429 = collections.Counter()      # GET / POST
+        self.rps1s = collections.Counter()     # 每秒请求数分布（撞 16/s 墙的证据）
+        self.bucket: list = []     # 每次 GET_bucket 分位行的 (n, p50, p90, p99)
+        self.daida_total = 0
+        self.daida_open = 0        # ★ 开局那行**必定**与"疑似服务端代打"同时打 ⇒ 中局 = 总 − 开局
+        self.budget_skip = 0       # Phase 2：策略本就不要
+        self.budget_abandon = 0    # Phase 2：预算不足主动放弃（未提交）
+
+    def feed(self, line: str) -> None:
+        cm = CLAIM.search(line)
+        if cm:
+            d = self.claim[cm.group(3)]
+            if cm.group(8) == "True":
+                d["ok"] += 1
+            else:
+                d["bad"] += 1
+            d["dec"].append(int(cm.group(5)))
+            d["post"].append(int(cm.group(6)))
+            d["all"].append(int(cm.group(7)))
+        lm = LAT.search(line)
+        if lm:
+            # 组序：1 角色 2 gid 3 类型 4 win 5 n 6 p50 7 p90 8 p99 9 max
+            self.lat[(lm.group(3), int(lm.group(4)))].append(
+                tuple(int(lm.group(i)) for i in (5, 6, 7, 9)))
+        wm = WINDOW.search(line)
+        if wm:
+            d = self.win[wm.group(3)]
+            d["n"] += int(wm.group(4))
+            # 组序：… 9 = over 的**分子**，10 = 分母(=n)，11 = budget。
+            # ⚠️ 别把 10 当分子 —— 那会把超预算数写成样本数，超预算率恒等于 100%（测试抓过）。
+            d["over"] += int(wm.group(9))
+            d["p50"].append(int(wm.group(5)))
+            d["p90"].append(int(wm.group(6)))
+            d["mx"].append(int(wm.group(8)))
+            d["budget"] = wm.group(11)
+        if "兜底自出" in line:
+            self.fallback += 1
+        dm = re.search(r"弃牌提交距摸牌 (\d+)ms", line)
+        if dm:
+            self.disc_over.append(int(dm.group(1)))
+        if "⚠副露决策前手牌不自洽" in line:
+            self.inconsistent += 1
+        if "摄入闭环" in line and "(>1.2s)" in line:
+            self.loop_warn += 1
+        r4 = re.search(r"429 RATE_LIMITED on (\w+) ", line)
+        if r4:
+            self.n429[r4.group(1)] += 1
+        rp = RPS1S.search(line)
+        if rp:
+            self.rps1s[int(rp.group(1))] += 1
+        bk = BUCKET.search(line)
+        if bk:
+            self.bucket.append(tuple(int(bk.group(i)) for i in (1, 2, 3, 4)))
+        if "疑似服务端代打" in line:
+            self.daida_total += 1
+        if "【开局第一手被代打】" in line:
+            self.daida_open += 1
+        if "[claim-budget]" in line:
+            self.budget_abandon += 1
+        if "[claim-skip]" in line:
+            self.budget_skip += 1
+
+    # ---------- 渲染 ----------
+    def _head(self, L, title: str) -> None:
+        L.append("## %s\n" % title)
+
+    def render(self, L) -> None:
+        self._render_claim(L)
+        self._render_window(L)
+        self._render_latency(L)
+        self._render_counters(L)
+
+    def _render_claim(self, L) -> None:
+        self._head(L, "副露成败（碰/杠/吃；源 = `[claim-probe]`，失败行的「被服务端拒绝」措辞行**不重复计**）")
+        if not self.claim:
+            L.append("⚠️ **0 条样本** —— 一条 `[claim-probe]` 都没匹配上。"
+                     "先确认这一轮策略是不是 `claims=False`（不打副露），"
+                     "再查行格式与 `CLAIM` 正则。**不要**当成「没有超窗」。\n")
+            return
+        L.append("| 动作 | 尝试 | 成功 | 失败 | **超窗率** | 决策 p50/p90 (ms) | 提交 p50/p90 (ms) | 全程 p50/p90 (ms) |")
+        L.append("|---|---|---|---|---|---|---|---|")
+        tot = {"ok": 0, "bad": 0}
+        for act, d in sorted(self.claim.items(),
+                             key=lambda kv: -(kv[1]["ok"] + kv[1]["bad"])):
+            n = d["ok"] + d["bad"]
+            tot["ok"] += d["ok"]
+            tot["bad"] += d["bad"]
+            L.append("| %s | %d | %d | %d | **%.1f%%** | %s | %s | %s |" % (
+                act, n, d["ok"], d["bad"], 100.0 * d["bad"] / n if n else 0.0,
+                _pcts(d["dec"]), _pcts(d["post"]), _pcts(d["all"])))
+        nt = tot["ok"] + tot["bad"]
+        if nt:
+            L.append("| **合计** | **%d** | **%d** | **%d** | **%.1f%%** | | | |" % (
+                nt, tot["ok"], tot["bad"], 100.0 * tot["bad"] / nt))
+        L.append("\n> 口径：`决策` 与 `提交` 都是单条样本的**原始毫秒**（不是批分位）；"
+                 "表头 p50/p90 列写的是**中位数 / 最大样本**（`中位 / 最大`）。"
+                 "超窗率 = 失败 ÷ 尝试。基线（2026-10-07 真服 17 轮）= **13.7%**。\n")
+
+    def _render_window(self, L) -> None:
+        self._head(L, "窗口效率（触发事件 → 我方 POST 发出，对比窗长）")
+        if not self.win:
+            L.append("⚠️ **0 条样本** —— 没有 `[window-eff]` 行（要么探针没开，"
+                     "要么这一轮一次窗口动作都没发生）。**不要**当成「窗口很健康」。\n")
+            return
+        L.append("| 动作 | 样本 | 预算 (ms) | 超预算 | **超预算率** | 延迟 p50 中位/最大 | p90 中位/最大 | max 最大 |")
+        L.append("|---|---|---|---|---|---|---|---|")
+        for kind, d in sorted(self.win.items(), key=lambda kv: -kv[1]["n"]):
+            L.append("| %s | %d | %s | %d | **%.1f%%** | %s | %s | %d |" % (
+                kind, d["n"], d["budget"], d["over"],
+                100.0 * d["over"] / d["n"] if d["n"] else 0.0,
+                _pcts(d["p50"]), _pcts(d["p90"]), max(d["mx"]) if d["mx"] else 0))
+        L.append("\n> 口径：每行是一批样本的分位（每 %d 条一批），本表报**各批的中位数 / 最大批**。"
+                 "`超预算` 在**提交前**由我方时钟判定（注定来不及），"
+                 "与上表「被服务端拒」是两回事：前者靠降延迟解决，后者才是修窗口。\n"
+                 % 200)
+
+    def _render_latency(self, L) -> None:
+        self._head(L, "摄入延迟（事件在服务端发生 → 我们处理到它）")
+        if not self.lat:
+            L.append("⚠️ **0 条样本** —— 没有 `[latency]` 行。先查 `HZ_LATENCY_PROBE` 是否为 0，"
+                     "再查事件是否**没有 `ts` 字段**（那种情况探针会另打一条「无 ts 字段」告警）。"
+                     "**不要**当成「摄入很快」。\n")
+            return
+        L.append("| 事件类型 | 开窗 | 批数 | 样本 | p50 中位 (ms) | p90 中位 (ms) | p90 最大批 (ms) | max 最大批 (ms) |")
+        L.append("|---|---|---|---|---|---|---|---|")
+        for (etype, win), rows in sorted(self.lat.items(), key=lambda kv: -sum(r[0] for r in kv[1])):
+            L.append("| %s | %s | %d | %d | %.0f | %.0f | %d | %d |" % (
+                etype, "是" if win else "否", len(rows), sum(r[0] for r in rows),
+                _med([r[1] for r in rows]), _med([r[2] for r in rows]),
+                max(r[2] for r in rows), max(r[3] for r in rows)))
+        L.append("\n> 口径：`ts` 是**整秒**，故单条延迟有 **±500ms** 量化误差（已按 +0.5s 去偏）——"
+                 "**别拿它做亚秒判决**，判「慢了几秒」够用。"
+                 "「开窗=是」的两类（自家摸牌 / 他家弃牌）才是吃窗口的元凶，其余事件只是背景噪声。\n")
+
+    def _render_counters(self, L) -> None:
+        self._head(L, "窗口与摄入：结果计数")
+        L.append("| 指标 | 值 | 含义 |")
+        L.append("|---|---|---|")
+        L.append("| 疑似服务端代打（总） | %d | 我方未提交、牌却被服务端打出 |" % self.daida_total)
+        L.append("| ├ 开局第一手 | %d | ★ 该行**必定**与上一行同时出现，不是独立事件 |" % self.daida_open)
+        L.append("| └ **中局** | **%d** | = 总数 − 开局（真正的超时摸切） |"
+                 % max(self.daida_total - self.daida_open, 0))
+        L.append("| 兜底自出 | %d | 窗将尽时抢在服务端摸切前自己打出（**救回来的**） |" % self.fallback)
+        if self.disc_over:
+            L.append("| 弃牌提交距摸牌 >1s | %d 次，中位 %dms，最长 %dms | 出牌窗（3s）被吃掉的直接证据 |"
+                     % (len(self.disc_over), _med(self.disc_over), max(self.disc_over)))
+        L.append("| 摄入闭环 >1.2s | %d | 长轮询重武装偏晚 |" % self.loop_warn)
+        if self.inconsistent:
+            L.append("| ⚠副露决策前手牌不自洽 | %d | 防崩桌硬闸生效（宁可不碰） |" % self.inconsistent)
+        if self.budget_abandon or self.budget_skip:
+            L.append("| 预算不足放弃 / 策略不要 | %d / %d | Phase 2 的三结局分计 |"
+                     % (self.budget_abandon, self.budget_skip))
+        L.append("")
+        if self.n429 or self.rps1s:
+            L.append("### 限流（撞服务端 16/s 墙的证据）\n")
+            L.append("| 指标 | 值 |")
+            L.append("|---|---|")
+            L.append("| 429 总数 | %d（GET %d / POST %d） |"
+                     % (sum(self.n429.values()), self.n429.get("GET", 0), self.n429.get("POST", 0)))
+            if self.rps1s:
+                over = sum(c for r, c in self.rps1s.items() if r > 15)
+                L.append("| `rps1s` 采样 | %s |" % ", ".join(
+                    "%d×%d" % (r, c) for r, c in sorted(self.rps1s.items())))
+                L.append("| **`rps1s` >15 的采样占比** | **%d / %d (%.1f%%)** |"
+                         % (over, sum(self.rps1s.values()),
+                            100.0 * over / sum(self.rps1s.values())))
+            if self.bucket:
+                p99s = [b[3] for b in self.bucket]
+                L.append("| `GET_bucket` p99（我方**自己**的令牌桶排队） | 中位 %.0fms，最大 **%dms**（%d 批） |"
+                         % (_med(p99s), max(p99s), len(self.bucket)))
+                L.append("")
+                L.append("> **首要根因就在这里**：碰/吃窗只有 1s，而桶排队 p99 可以到秒级 —— "
+                         "事件送到手上时窗早就关了。修复判据：p99 **<150ms**。\n")
+            else:
+                L.append("")
 
 
 def sec(m) -> int:
@@ -83,12 +319,14 @@ def audit(path: Path) -> str:
     notify = collections.Counter()
     crashes = 0
     commits = 0
+    wm = WindowMetrics()
 
     for line in _iter_lines(path):
         m = TS.match(line)
         if not m:
             continue
         t = sec(m)
+        wm.feed(line)
         if "HTTP Request:" in line:
             if last_resp is not None and t - last_resp > RESP_GAP_SECS:
                 resp_gaps.append((last_resp, t, t - last_resp))
@@ -233,6 +471,9 @@ def audit(path: Path) -> str:
                  "查 `副露记账对不上` / `手牌账对不上` 两条 ERROR 的现场。\n")
     else:
         L.append("✅ %d 条决策态手长**全部**等于 14-3M —— 无记账漂移。\n" % diag_total)
+
+    # ---- Phase 0：副露成败 / 摄入延迟 / 窗口效率 / 代打细分 ----
+    wm.render(L)
 
     if notify:
         top = notify.most_common(5)

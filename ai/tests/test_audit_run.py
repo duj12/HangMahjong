@@ -85,5 +85,116 @@ class RoundGapExcludedTest(unittest.TestCase):
         self.assertIn("✅ **0 段**", rep)
 
 
+def _claim(t, gid, act, ok, dec=10, post=100, total=110):
+    return ("%s INFO  [claim-probe] token %s %s tile=9t 决策=%dms 提交=%dms 全程=%dms ok=%s\n"
+            % (t, gid, act, dec, post, total, ok))
+
+
+class ClaimWindowMetricsTest(unittest.TestCase):
+    """副露成败 / 摄入延迟 / 窗口效率 / 代打细分（2026-10-07 Phase 0 新增）。
+
+    这一节的每个计数都必须是**单源**的 —— 同一手失败在日志里会打两行
+    （`[claim-probe] … ok=False` 与 `{…} 被服务端拒绝`），计两遍就把超窗率算成两倍。
+    """
+
+    def test_claim_success_and_failure_split_by_action(self):
+        rep = _run([
+            _claim("11:00:00", "a_deadbeef0000_r1_b1_t0", "peng", "True", 70, 20, 104),
+            _claim("11:00:01", "a_deadbeef0000_r1_b1_t0", "peng", "False", 90, 300, 390),
+            _claim("11:00:02", "a_deadbeef0000_r1_b1_t0", "chi", "True", 0, 105, 105),
+        ])
+        self.assertIn("| peng | 2 | 1 | 1 | **50.0%** |", rep)
+        self.assertIn("| chi | 1 | 1 | 0 | **0.0%** |", rep)
+        self.assertIn("| **合计** | **3** | **2** | **1** | **33.3%** |", rep)
+
+    def test_rejection_wording_line_is_not_double_counted(self):
+        """`被服务端拒绝` 是同一手失败的措辞行，**再计一遍 = 超窗率翻倍**。"""
+        rep = _run([
+            _claim("11:00:00", "a_deadbeef0000_r1_b1_t0", "peng", "False"),
+            "11:00:00 INFO  [token] a_deadbeef0000_r1_b1_t0 "
+            "{'action': 'peng', 'tile': '9t'} 被服务端拒绝（跳过重同步）\n",
+        ])
+        self.assertIn("| **合计** | **1** | **0** | **1** | **100.0%** |", rep)
+
+    def test_zero_claim_samples_warns_not_ok(self):
+        """零样本必须打 ⚠ —— 那正是正则失效时的假干净（`bot1`/`seq=` 那次的教训）。"""
+        rep = _run([_http("11:00:00")])
+        self.assertIn("⚠️ **0 条样本**", rep)
+        self.assertNotIn("✅", rep.split("## 副露成败")[1].split("##")[0])
+
+    def test_daida_total_vs_opening_split(self):
+        """★ `【开局第一手被代打】` 与 `疑似服务端代打` 是**同一次**的两行 ⇒ 中局 = 总 − 开局。"""
+        rep = _run([
+            _ev("11:00:00", "⚠【开局第一手被代打】庄家=False 本局已过 6600ms"),
+            _ev("11:00:00", "疑似服务端代打：我方未提交却被打出 4t (r1; 距摸牌 3012ms)"),
+            _ev("11:01:00", "疑似服务端代打：我方未提交却被打出 9w (r4; 距摸牌 0ms)"),
+        ])
+        self.assertIn("| 疑似服务端代打（总） | 2 |", rep)
+        self.assertIn("| ├ 开局第一手 | 1 |", rep)
+        self.assertIn("| └ **中局** | **1** |", rep)
+
+    def test_window_eff_over_budget_rate(self):
+        rep = _run([
+            "11:00:00 INFO  [window-eff] token a_deadbeef0000_r1_b1_t0 peng "
+            "n=200 p50=300 p90=900 p99=1500 max=1900 over=40/200 budget=1000ms\n",
+            "11:01:00 INFO  [window-eff] token a_deadbeef0000_r1_b1_t0 peng "
+            "n=100 p50=200 p90=800 p99=1100 max=1300 over=10/100 budget=1000ms\n",
+        ])
+        # 样本与超预算都要**按整数累加**（不是对分位数取平均）
+        self.assertIn("| peng | 300 | 1000 | 50 | **16.7%** |", rep)
+
+    def test_latency_buckets_split_by_window(self):
+        rep = _run([
+            "11:00:00 INFO  [latency] token a_deadbeef0000_r1_b1_t0 tile_discarded "
+            "win=1 n=200 p50=400 p90=1200 p99=2000 max=2500 (ms)\n",
+            "11:01:00 INFO  [latency] token a_deadbeef0000_r1_b1_t0 gang "
+            "win=0 n=200 p50=50 p90=80 p99=120 max=200 (ms)\n",
+        ])
+        self.assertIn("tile_discarded | 是 | 1 | 200 | 400 | 1200 | 1200 | 2500", rep)
+        self.assertIn("gang | 否 | 1 | 200 | 50 | 80 | 80 | 200", rep)
+
+    def test_latency_zero_samples_warns(self):
+        rep = _run([_http("11:00:00")])
+        self.assertIn("没有 `[latency]` 行", rep)
+
+    def test_report_line_is_not_a_sample(self):
+        """`[latency] … ⚠ 事件无 ts 字段` / `无 ts 事件 N 条` 这类告警**不是**样本。"""
+        rep = _run([
+            "11:00:00 WARNING [latency] token a_deadbeef0000_r1_b1_t0 "
+            "⚠ 事件无 ts 字段，摄入延迟不可测（只计数，不产出延迟数字）\n",
+            "11:00:01 WARNING [latency] token a_deadbeef0000_r1_b1_t0 无 ts 事件 7 条（未计入延迟统计）\n",
+        ])
+        self.assertIn("⚠️ **0 条样本**", rep.split("## 摄入延迟")[1])
+
+    def test_rate_limit_and_rps_profile(self):
+        rep = _run([
+            "11:00:00 WARNING 429 RATE_LIMITED on GET /api/games/a_deadbeef0000_r1_b1_t0/state?seq=35"
+            " (attempt 1); backoff 1.0s\n",
+            "11:00:00 WARNING 429 RATE_LIMITED on POST /api/games/a_deadbeef0000_r1_b1_t0/action"
+            " (动作 attempt 1/3); 快退避 0.10s\n",
+            "11:00:05 INFO  [req] rps1s=15 rps5s=13.0 GET=60 seq0=0 POST=6 429=0\n",
+            "11:00:10 INFO  [req] rps1s=20 rps5s=13.0 GET=60 seq0=0 POST=6 429=0\n",
+            "11:00:15 INFO  [http-probe] GET_bucket n=300 p50=120 p90=900 p99=2400 max=4044\n",
+        ])
+        self.assertIn("| 429 总数 | 2（GET 1 / POST 1） |", rep)
+        self.assertIn("**`rps1s` >15 的采样占比** | **1 / 2 (50.0%)**", rep)
+        self.assertIn("最大 **2400ms**", rep)
+
+    def test_fallback_and_discard_overrun_counted(self):
+        rep = _run([
+            _ev("11:00:00", "⚠出牌窗将尽仍未提交 → 兜底自出 发｜手=7w 3w"),
+            _ev("11:00:01", "弃牌提交距摸牌 1165ms(>1s)——归因[决策 26ms + POST 1138ms; 摄入闭环 0ms]"),
+            _ev("11:00:02", "弃牌提交距摸牌 5220ms(>1s)——归因[决策 49ms + POST 243ms; 摄入闭环 0ms]"),
+        ])
+        self.assertIn("| 兜底自出 | 1 |", rep)
+        self.assertIn("| 弃牌提交距摸牌 >1s | 2 次，中位 3192ms，最长 5220ms |", rep)
+
+    def test_inconsistent_hand_gate_counted(self):
+        rep = _run([
+            _ev("11:00:00", "⚠副露决策前手牌不自洽：暗 12 + 副露 0×3 = 12（应 13）→ 不打这一手，排重同步"),
+        ])
+        self.assertIn("| ⚠副露决策前手牌不自洽 | 1 |", rep)
+
+
 if __name__ == "__main__":
     unittest.main()

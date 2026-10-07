@@ -13,6 +13,8 @@ import time
 
 import httpx
 
+from hzbot.net.latency import ClockEstimator
+
 log = logging.getLogger("hzbot.http")
 
 # 每令牌请求上限（指南 §2.3：state 轮询与 action 同桶、跨对局聚合；notify SSE 不占额度）。
@@ -95,6 +97,9 @@ class Client:
     # 类级兜底：单测常用 `Client.__new__` 绕过 `__init__`（避免真建 httpx/令牌桶），
     # 这里保证 `default_timeout` 一定存在。实例化时会被 `__init__` 覆盖。
     default_timeout: "httpx.Timeout" = httpx.Timeout(45.0, connect=10.0)
+    # 类级兜底，同 `default_timeout`：单测用 `Client.__new__` 绕过 `__init__` 时也得有它。
+    # 类级那个是**共享**的（会攒各测试的样本），只用于兜底，实例化时必被覆盖。
+    clock: "ClockEstimator" = ClockEstimator()
     _link_until: float = 0.0
     _link_fails: int = 0
     _link_kinds: dict = {}
@@ -127,6 +132,9 @@ class Client:
             follow_redirects=False,
         )
         self._probes: dict[str, list[float]] = {}
+        # 服务器时钟偏移估计（摄入延迟探针用；**零额外请求**——白嫖每条响应自带的 Date 头）。
+        # 事件 `ts` 是整秒、本机钟慢 ~3s，没有它就没有任何"端到端延迟"可言（见 net/latency.py）。
+        self.clock = ClockEstimator()
         self._tok_lock = asyncio.Lock()
         self._conc = asyncio.Semaphore(MAX_CONC)   # 并发在飞上限（服务端 >~8 即 429）
         self._sse_slots = asyncio.Semaphore(MAX_SSE)   # SSE 流槽位（治泄漏任务刷连接）
@@ -353,6 +361,8 @@ class Client:
             finally:
                 self._conc.release()
             self._probe(f"{method}_net", (time.monotonic() - t1) * 1000.0)
+            # 白嫖 Date 头估服务器时钟偏移（`_probe` 只看网络往返，这里补"时钟"那一维）
+            self.clock.note_response(t1, time.monotonic(), r.headers.get("date"))
             return r
         acquired = False
         t0 = time.monotonic()
@@ -364,9 +374,11 @@ class Client:
         self._probe(f"{method}_conc", (time.monotonic() - t0) * 1000.0)
         t1 = time.monotonic()
         try:
-            return await self._client.request(
+            r = await self._client.request(
                 method, str(url), json=body if body is not None else None, timeout=to
             )
+            self.clock.note_response(t1, time.monotonic(), r.headers.get("date"))
+            return r
         finally:
             self._probe(f"{method}_net", (time.monotonic() - t1) * 1000.0)
             if acquired:
