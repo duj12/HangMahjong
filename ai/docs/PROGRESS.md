@@ -89,12 +89,21 @@
 另顺手把 `audit()` 的 `path.open` 换成 `_iter_lines()` 生成器（`with` 关文件，跑测不再报
 `ResourceWarning`；日志上百 MB，仍流式读、不整份进内存）。全套单测 **612 项 OK (skipped=2)**。
 
-**线上跑批**：崩桌修复已打包 `dist/HangMahjong-AI-src-20261007-2bd7fd1-withgit.zip`
-（自检 ✅），**无限长自由对战已起** —— `logs/free_prod_1007_1125`，
+**线上跑批**：**无限长自由对战已起** —— `logs/free_prod_1007_1125`，
 `nohup env MAX_HOURS=8760 ./run_free_forever.sh logs/free_prod_1007_1125`，
-冻结快照 `495aba5`、`policy=smart8`。**1.5h 体检（7 房 / 70 局）**：
+**冻结快照 `495aba5`**（`dist/prod-20261007-495aba5-withgit`，来自包
+`dist/HangMahjong-AI-src-20261007-495aba5-withgit.zip`）、`policy=smart8`。
+⚠️ `run_free_forever.sh` 的 `CODE_DIR` **在脚本启动时解析一次**（`:74-111`），
+之后每轮 `cd "$CODE_DIR/ai"` 重开会话 ⇒ **这一整轮跑批的代码是钉死的**，
+中途改工作区/出新包都**不会**影响它，只有重启才会换。
+**策略层已核对**：`diff -rq` 冻结包 `ai/hzbot` ↔ 工作区 `ai/hzbot` = **零差异**；
+`495aba5` 之后的 4 个提交（`6cb3882`/`2bd7fd1`/`c329dd8`/`71b5aea`）只碰
+`tools/` `tests/` `docs/`。**1.5h 体检（7 房 / 70 局）**：
 崩桌 0 ✓、决策态手长 4611 条全对 ✓、单桌沉默 0 ✓、被放弃的桌 0 ✓、
 两道新闸 **0 命中**（真服没再给那种 12 张的快照）；断响应 0 段（口径修好之后）。
+（`dist/HangMahjong-AI-src-20261007-71b5aea-withgit.zip` 是收尾时补打的 = 当时的 HEAD，
+自检 ✅ 3121 文件/14M；其 `ai/hzbot` 与在跑那份**逐字节相同**，只多了 tools/tests/docs
+三处的修复，供**下次重启**用。）
 ⚠️ 代打 23 次（0.33/局）略高于基线 0.09~0.21，且**集中在少数几个房**（`a_61e5e56c9931` 9 次），
 形态一律是"我方未提交却被打出"、**决策耗时仅 18~36ms 且决策线程没在跑** ⇒ 像那个房摄入慢 /
 服务端快，与本轮改动无关（两道闸一次都没触发）。
@@ -110,7 +119,8 @@ cron 的 PATH 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，故全用绝对路径，�
 ### 截至 2026-10-07：弃牌链三项落地（块判保对 + 听牌保对 + 爆头相对门）
 
 **位置**：`main` = **`d473c74`**（H4 结题文档；代码提交 `859bf1b` = 六个消融臂 + `smart8g0`）。
-⚠️ **2026-10-07 晚已推进到 `2bd7fd1`**（`495aba5` net 两道闸 + `6cb3882`/`2bd7fd1` 体检工具与文档），
+⚠️ **2026-10-07 晚已推进到 `71b5aea`**（`495aba5` net 两道闸 + `6cb3882` 体检工具正则 +
+`c329dd8` 断响应口径 + 文档），
 线上自由对战现跑**冻结快照** `495aba5`（`logs/free_prod_1007_1125`）。
 
 改动全部落在 `ai/hzbot/strategy/smart.py`（开关走 env、消融臂已注册进
