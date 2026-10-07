@@ -210,6 +210,7 @@ class GamePlayer:
         self._last_disc_tile = ""
         self._last_self_draw: str | None = None   # 本座最近一次摸的牌（摸切判定）
         self._await_self_discard = False  # 我方刚提交过弃牌？用于探测“服务端代打”
+        self._snap_bad_streak = 0         # 连续收到"暗牌+3×副露 ∉ {13,14}"的坏快照次数（见 `_sync`）
         self._wall_rem = 0                # 最近**快照**的墙余量（**实时值**，只有拉快照时才刷新）
         # 活墙 = 最后一次快照的 `wall_remaining` − 此后**牌墙消耗量**（见 `wall_delta`）。
         #
@@ -829,8 +830,30 @@ class GamePlayer:
             log.info("[%s] %s ===== 第 %d 局开始 =====",
                      self.cfg.role, self.gid, board.round_no)
         self.round_no = board.round_no
-        self.hand = list(board.my_hand)
-        self.melds = board.my_melds or []
+        # ★ 2026-10-07 修：1006 夜场 5 次「conc 张数须为 13-3M」崩桌的根因闸门。
+        #   快照里 **暗牌 + 3×副露** 只可能是 13（待摸）或 14（我方回合/庄家开牌）；实测真服偶发
+        #   投递**事务中间态**快照 —— 手牌已减、副露未记（或反之），比合法值少一张。旧写法无条件
+        #   `self.hand = list(board.my_hand)`，坏值直接吃进来，下一个 `decide_claim` 的
+        #   `shanten(parse(ctx.conc), melds)` 就抛 ValueError → **整桌异常退出 → 重连期间服务端摸切**。
+        #   5/5 次崩溃都是"刚好少 1 张"（12 = 13−1，含 9+副露1 = 12），且都紧跟在
+        #   `[net-health] … cursor 补拉回 N 条（来源=全量快照）` 之后 —— 即刚吃过一张这种快照。
+        #   处置：**手牌/副露不自洽就不采纳**（保留本地那份），告警 + 排重同步去要一张新鲜快照。
+        #   重同步有上限（≤3 次），避免服务端持续坏值时打成请求风暴。
+        _hn, _mn = len(board.my_hand), len(board.my_melds or [])
+        if _hn == 0 or _hn + 3 * _mn in (13, 14):
+            self._snap_bad_streak = 0
+            self.hand = list(board.my_hand)
+            self.melds = board.my_melds or []
+        else:
+            self._snap_bad_streak += 1
+            _bad = (f"[{self.cfg.role}] {self.gid} ⚠快照不自洽(第{self._snap_bad_streak}次)："
+                    f"暗 {_hn} + 副露 {_mn}×3 = {_hn + 3 * _mn}（应 13/14）→ 不采纳其手牌/副露，"
+                    f"保留本地 暗 {len(self.hand)} 副露 {len(self.melds)}")
+            if self._snap_bad_streak <= 3:
+                log.warning("%s", _bad)
+                self._needs_resync = True
+            else:
+                log.debug("%s", _bad)
         self.last_drawn = board.drawn_tile or None
         self._pending_draw = False
         self._need_discard = False
@@ -910,11 +933,18 @@ class GamePlayer:
                 and self.seat >= 0 and len(self.hand) >= 13)
 
     # ---- 事件 ----
-    def _remove_one(self, tile: str):
+    def _remove_one(self, tile: str) -> bool:
+        """从暗牌摘掉一张（自家弃牌回声 / 副露消耗）。返回**是否真摘到**。
+
+        摘不到 = 本地手牌已经和事件流错位（快照把牌带走、或同一条事件重复投递）。
+        原来这里静默 `pass`，错位只能等到 `decide_claim` 抛 `ValueError` 才暴露
+        （2026-10-06 夜场 5 次崩桌）——现在让调用方看得见并排一次重同步。
+        """
         try:
             self.hand.remove(tile)
         except ValueError:
-            pass
+            return False
+        return True
 
     # ---- smart4(mortal) 自视角记录 ----
     def _rec_draw_self(self, tile: str):
@@ -1058,8 +1088,16 @@ class GamePlayer:
                 elif self.catch_discarder == seat:
                     self.catch_discarder = -1  # 白打出者再出牌 → 抓打圈结束
                 if seat == self.seat:
-                    if tile:
-                        self._remove_one(tile)
+                    if tile and not self._remove_one(tile):
+                        # ★ 2026-10-07 加（1006 夜场崩桌的诊断灯）：自家弃牌回声却摘不到那张牌
+                        #   = 本地暗牌已与事件流错位。以前静默吞掉，错位要等到下一次
+                        #   `decide_claim` 的 `shanten` 抛 `conc 张数须为 13-3M` 才炸（整桌退出重连，
+                        #   重连期间服务端摸切）。这里显式告警 + 排一次重同步，把状态拉回权威快照。
+                        log.warning("[%s] %s ⚠自家弃牌回声摘不到牌：弃 %s；本地暗 %d 张=%s；副露 %d "
+                                    "→ 排重同步",
+                                    self.cfg.role, self.gid, tile, len(self.hand),
+                                    "".join(ids2codes(sorted(parse(self.hand)))), len(self.melds))
+                        self._needs_resync = True
                     self._own_draw_pending = 0           # 恒等式已把这次摸牌计进去
                     self._pending_draw = False
                     self._need_discard = False
@@ -1382,6 +1420,18 @@ class GamePlayer:
         if key in self._claimed:
             return
         if len(self.melds) >= 4:
+            return
+        # ★ 2026-10-07 加的硬闸（防崩桌）：`decide_claim` 第一件事是
+        #   `shanten(parse(ctx.conc), melds)`，而它只接受 **恰好 13-3M** 张暗牌。真服偶发投递
+        #   事务中间态快照（见 `_sync` 的自洽门）会让本地暗牌少一张 ⇒ 直接 ValueError ⇒ 整桌
+        #   异常退出 → 重连期间服务端摸切（1006 夜场 5 次，每次都在 `补拉回…（来源=全量快照）` 后）。
+        #   这里宁可不吃这一手副露（一次副露的机会成本）也不崩桌，并排重同步把状态拉回来。
+        if len(self.hand) + 3 * len(self.melds) != 13:
+            log.warning("[%s] %s ⚠副露决策前手牌不自洽：暗 %d + 副露 %d×3 = %d（应 13）"
+                        "→ 不打这一手，排重同步",
+                        self.cfg.role, self.gid, len(self.hand), len(self.melds),
+                        len(self.hand) + 3 * len(self.melds))
+            self._needs_resync = True
             return
         ctx = self._claim_ctx(ev, tile)
         act = self.policy.decide_claim(ctx)     # 决策委托策略（默认=旧口径 碰/明杠）
