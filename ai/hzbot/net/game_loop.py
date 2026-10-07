@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import os
 import random
@@ -107,6 +108,40 @@ _CURSOR_BACKFILL_SECS = float(os.environ.get("HZ_CURSOR_BACKFILL_SECS", "0.6"))
 # 这一手等于白送一张财神（实测房 a_f7da20bbc114_r1_b1_t0 第 3 局就这么丢了一张白）。
 # 留 1.2s 给"提交 + 回执"一个来回，同时仍比服务端的 3s 早约 1.8s。
 _DISCARD_SAFETY_SECS = float(os.environ.get("HZ_DISCARD_SAFETY_SECS", "1.2"))
+# 兜底 safety 按**实测**标定（Phase 2.3），默认开。
+#
+# 推导：出牌窗从**服务端** `ts`（那张摸牌）起算，而我们处理到它时摄入延迟 `L` 已经流逝，
+# 兜底在本地 `delay` 后触发、POST 再花 `P` 往返 ⇒ 要落在窗内需 `delay ≤ W − L − P − margin`，
+# 即 `safety ≥ L + P + margin`。用实测的 `L_p90`（自家摸牌的摄入延迟尾部）与 `P_p50`
+# （POST 往返中位数）**只上调、不下调**：不低于 `_DISCARD_SAFETY_SECS`，也不超过 `W*0.6`
+# （再大会把思考时间压到没意义）。样本不足时回退到 1.2。
+# ⚠️ `P` 刻意用 **p50 而不是 p90**：R1 实测 peng 提交 p90=5002ms（拥塞尾巴），拿它当预算
+#    会让 `delay` 直接掉到 0.2s —— 那不是"止损"，那是**放弃思考**。
+_DISCARD_SAFETY_AUTO = os.environ.get("HZ_DISCARD_SAFETY_AUTO", "1") != "0"
+# 合并短拉的等待窗（毫秒，Phase 1.4）。**默认 0 = 现状**，一个字节的行为都不改。
+#
+# 为什么需要它：R1（M=10）实测 GET 8135 次 / 事件 16396 条 ⇒ **每次拉取只带回 2.0 个事件**，
+# 近乎一帧一拉。需求 ~11/s 撞 15/s 桶 ⇒ `GET_bucket` p99 1651ms、`rps1s`>15 占 14.1%。
+# `/state?seq=N` 一次返回 N 之后的**所有**事件 ⇒ 稍等一下再拉，同样一次拉回更多，**等价但更省**。
+#
+# ⚠️ 这是**明确的取舍**，不是免费的：它给每个事件加上这个固定延迟，而延迟正是我们要降的东西。
+#    所以默认关，靠实测逐档（50/120ms）挑最优；**任一档都比 0 差就整个放弃 1.4**
+#    （剩下的 1.1/1.2/1.3 已经拿走大部分收益）。
+#   只对"刚从静止被唤醒"的那次拉取生效：已经落后（cursor < wake_seq）时**立刻拉**，绝不加延迟。
+_INGEST_COALESCE_MS = float(os.environ.get("HZ_INGEST_COALESCE_MS", "0"))
+# 副露提交预算闸（Phase 2.2）。**默认 0 = 只计数、不跳过**（见 `_claim_budget_ok` docstring）。
+#
+# 为什么默认不拦：R1 实测 peng 提交 p90=5002ms / p50=32ms（尾巴极长），
+# 拦下的那点流量（每 role 8,991 次请求里的几十次废 POST）对桶的缓解**可以忽略**，
+# 而代价是"本来能赶上的也被拦掉"，更糟的是**跳过的尝试会让超窗率凭空变好**（分母被抽掉）。
+# 所以 R2 先把 `[claim-budget-dry]` 的 `would_skip` 量出来，再决定要不要开。
+HZ_CLAIM_BUDGET = os.environ.get("HZ_CLAIM_BUDGET", "0") != "0"
+
+
+def _pct(xs, p: float) -> float:
+    """从样本里取分位数（空集调用方自己兜）。与探针/体检脚本同一口径。"""
+    s = sorted(xs)
+    return s[min(int(len(s) * p), len(s) - 1)]
 
 
 class GameOverSignal(Exception):
@@ -331,6 +366,16 @@ class GamePlayer:
             enabled=os.environ.get("HZ_LATENCY_PROBE", "1") != "0")
         self._lat_draw_ts = None       # 自家最近一次摸牌事件的 ts（秒）
         self._lat_win_ts = None        # 最近一次开响应窗那张弃牌事件的 ts（秒）
+        # Phase 2.3：兜底 safety 的实测样本（只留最近若干条，够估分位就够）
+        self._draw_lag_ms: collections.deque[float] = collections.deque(maxlen=64)
+        self._post_rt_ms: collections.deque[float] = collections.deque(maxlen=64)
+        # Phase 2.2：窗内"来不及"的提交尝试次数（拦不拦由 `HZ_CLAIM_BUDGET` 决定）；
+        # `_logged` 是已经打进日志的份数 ⇒ 干跑行打的是**增量**（体检脚本可直接相加）。
+        self._n_claim_budget = 0
+        self._n_claim_budget_logged = 0
+        # 「本可副露但策略不要」——与"注定超窗"分开，否则永远看不出策略有没有放过该碰的
+        self._n_claim_skip = 0
+        self._n_claim_skip_logged = 0
         # 本批事件**到达**时刻（= 拿到响应那一刻，不是处理完那一刻）。`_apply_events` 用它
         # 当 recv 时间；超过 5s 未更新就当"这批是刚到的"（防补拉路径拿到陈旧值算出荒唐数）。
         self._t_batch_recv: float | None = None
@@ -393,8 +438,16 @@ class GamePlayer:
 
         return g("PengTimeoutSec"), g("ChiTimeoutSec")
 
-    def _open_window(self, discarder: int, tile: str | None):
-        """他人出牌 → 本地开响应窗：碰/明杠窗先固定走满，之后才是吃窗（§1.1 窗口顺序）。"""
+    def _open_window(self, discarder: int, tile: str | None, recv: float | None = None):
+        """他人出牌 → 本地开响应窗：碰/明杠窗先固定走满，之后才是吃窗（§1.1 窗口顺序）。
+
+        ★ `recv` = **这个事件到达我们手上的时刻**（`time.monotonic()`），不是"我们开始处理它"的时刻
+        （Phase 2.1）。旧实现用 `time.monotonic() + peng`，锚的是**处理时刻**，比服务端真实弃牌
+        整整晚一个摄入延迟 `L`（R1 实测开窗那类事件 `L` 的 p50=412ms / **p90=1315ms**），
+        而碰窗只有 1s ⇒ `_win_phase_now` 推的吃窗相位、`_arm_chi_timer` 排的兜底**全部系统性晚 L**。
+        `_arm_chi_timer` 自己的 docstring 就承认"算出的吃窗开启只可能晚于服务端真实窗口"——
+        锚对了，那句才不成立。
+        """
         self._win_discarder = discarder
         self._win_tile = tile or None
         if not tile or tile == _BAI_CODE:
@@ -403,12 +456,16 @@ class GamePlayer:
             return
         peng, _ = self._win_secs()
         self._win_phase = "response_peng"
-        self._win_deadline = time.monotonic() + peng
+        self._win_deadline = (recv if recv is not None else time.monotonic()) + peng
 
     def _win_phase_now(self) -> str:
         """按本地时钟推进窗口相位并返回当前相位（碰窗走满 → 吃窗 → 关）。
 
         窗口「固定走满」（§1.6），所以本地定时与服务端一致，不需要拉快照核对。
+
+        ★ 吃窗的起点是**碰窗走满那一刻**（上一个 `_win_deadline`），不是"我们发现自己来晚了的那一刻"
+        （Phase 2.1）。旧写法 `self._win_deadline = now + chi` 会**凭空把吃窗往后推**——
+        摄入越晚、推得越远，等于自欺欺人地以为窗口还在。现在若两个窗都真的过去了，直接返回 ""。
         """
         if not self._win_phase:
             return ""
@@ -417,9 +474,10 @@ class GamePlayer:
             return self._win_phase
         if self._win_phase == "response_peng":
             _, chi = self._win_secs()
-            self._win_phase = "response_chi"
-            self._win_deadline = now + chi
-            return self._win_phase
+            self._win_deadline = self._win_deadline + chi
+            if now <= self._win_deadline:
+                self._win_phase = "response_chi"
+                return self._win_phase
         self._win_phase = ""              # 吃窗也走完 → 窗口关
         return ""
 
@@ -465,8 +523,21 @@ class GamePlayer:
         if t and not t.done() and t is not asyncio.current_task():
             t.cancel()
         self._discard_owed = True            # ★ 显式记"我还欠一次出牌"（见 `_discard_after`）
-        delay = max(0.2, self._discard_window() - _DISCARD_SAFETY_SECS)
+        delay = max(0.2, self._discard_window() - self._discard_safety())
         self._discard_task = asyncio.create_task(self._discard_after(delay))
+
+    def _discard_safety(self) -> float:
+        """兜底定时器要比窗口早多少秒触发（Phase 2.3，按实测标定）。
+
+        `L_p90 + P_p50 + 0.15`，只上调不下调，并夹在 `[1.2, W*0.6]`。样本不足回退 1.2。
+        见模块级 `_DISCARD_SAFETY_AUTO` 的推导。
+        """
+        if not _DISCARD_SAFETY_AUTO or len(self._draw_lag_ms) < 8 or len(self._post_rt_ms) < 8:
+            return _DISCARD_SAFETY_SECS
+        lag_p90 = _pct(self._draw_lag_ms, 0.90) / 1000.0
+        post_p50 = _pct(self._post_rt_ms, 0.50) / 1000.0
+        w = self._discard_window()
+        return min(max(_DISCARD_SAFETY_SECS, lag_p90 + post_p50 + 0.15), w * 0.6)
 
     def _settle_discard(self):
         """我方这一次出牌已经落地（提交成功 / 收到自家弃牌事件 / 换局）→ 撤表。"""
@@ -537,7 +608,7 @@ class GamePlayer:
         finally:
             self._probe_add("poll_rt", (time.monotonic() - t0) * 1000.0)
 
-    async def _poll_short(self, seq: int, timeout: float = 1.5):
+    async def _poll_short(self, seq: int, timeout: float = 1.5, priority: str = "hot"):
         """短超时拉增量（不挂长轮询）：无新事件→超时→返回 None（当作无事，稍后再拉）。
 
         这样 10 桌不再各挂一条长轮询（并发 10 > 服务端 ~8 上限 → 429）；改由 SSE notify 唤醒
@@ -550,10 +621,13 @@ class GamePlayer:
 
         `timeout` 可调小：`_advance_cursor` 走的是**快照路径**（含"新局第一手"这条
         最吃延迟的路径），那里的补拉只值 0.6s，不能按常规 1.5s 等。
+
+        `priority`：默认 `hot`（增量拉取大多落在有窗的那条路上）。`_advance_cursor` 的
+        补拉传 `bg` —— 它是 best-effort 补救，**不该跟开窗的拉取抢令牌**。
         """
         try:
             return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}",
-                                         timeout=timeout)
+                                         timeout=timeout, priority=priority)
         except ApiError as e:
             if e.status in (0, 429):     # 超时(无事件) / 429 → 本轮无数据
                 self._note_poll_miss(e)
@@ -594,7 +668,8 @@ class GamePlayer:
         self._cursor_gap_ev += gap
         inc = None
         try:
-            inc = await self._poll_short(self.cursor, timeout=_CURSOR_BACKFILL_SECS)
+            inc = await self._poll_short(self.cursor, timeout=_CURSOR_BACKFILL_SECS,
+                                         priority="bg")
             self._t_batch_recv = time.monotonic()
         except Exception:  # noqa: BLE001 补拉只帮忙，不该影响主流程
             inc = None
@@ -609,7 +684,8 @@ class GamePlayer:
         self.cursor = max(self.cursor, seq)
 
     async def _full_snapshot(self) -> Board:
-        res = await self.client.get(f"/api/games/{self.gid}/state?seq=0", timeout=20.0)
+        res = await self.client.get(f"/api/games/{self.gid}/state?seq=0", timeout=20.0,
+                                    priority="bg")
         self._t_batch_recv = time.monotonic()
         await self._advance_cursor(res.get("seq"), "全量快照")
         return Board(res.get("snapshot") or {})
@@ -617,7 +693,8 @@ class GamePlayer:
     async def _peek_snapshot(self) -> Board:
         """只读快照：不推进轮询 cursor。辅助查窗等探针专用——推进 cursor 会把
         “自己摸牌”等新事件吞掉（事件 seq ≤ 快照 seq 后不再增量投递 → 代打）。"""
-        res = await self.client.get(f"/api/games/{self.gid}/state?seq=0", timeout=20.0)
+        res = await self.client.get(f"/api/games/{self.gid}/state?seq=0", timeout=20.0,
+                                    priority="bg")
         self._t_batch_recv = time.monotonic()
         return Board(res.get("snapshot") or {})
 
@@ -704,12 +781,20 @@ class GamePlayer:
                         self._probe_add("apply", (time.monotonic() - t_ret) * 1000.0)
                         continue
                     # 只在「本地 cursor 落后于 SSE 水位」时才需要拉；否则等帧/兜底，不空拉。
+                    _waited = False
                     if self.cursor >= self._wake_seq:
                         try:
                             await asyncio.wait_for(self._wake_ing.wait(), timeout=5.0)
                         except asyncio.TimeoutError:
                             pass
                         self._wake_ing.clear()
+                        _waited = True
+                    if _waited and _INGEST_COALESCE_MS > 0:
+                        # ★ Phase 1.4 合并：刚从静止被唤醒 ⇒ 再等一小会，让同一波里的后续事件
+                        #   一起被这一次拉取带回（`/state?seq=N` 本来就返回 N 之后的**全部**事件）。
+                        #   **只在这种"本来就在等"的情况下合并**：已经落后（cursor<wake_seq）
+                        #   说明手上有积压，立刻拉，绝不额外加延迟。
+                        await asyncio.sleep(_INGEST_COALESCE_MS / 1000.0)
                     res = await self._poll_short(self.cursor)
                     if res is None:
                         # 短拉 429/超时：**指数退避** 0.2→0.4→0.8 封顶 1s。
@@ -842,6 +927,8 @@ class GamePlayer:
             #   🔴 别改成按进程共用一个探针 —— R1 已经用每桌口径采了数据，换了就不对拍了。
             try:
                 self._lat.summary()
+                self._flush_claim_budget()      # 干跑计数的尾巴（<200 的那一截）
+                self._flush_claim_skip()        # 「策略不要」计数的尾巴
                 self.client.clock.check()
             except Exception:  # noqa: BLE001 探针收工绝不能影响收摊
                 log.debug("[%s] %s 探针收工异常", self.cfg.role, self.gid, exc_info=True)
@@ -1048,10 +1135,13 @@ class GamePlayer:
             _recv = self._t_batch_recv
             if _recv is None or (_now_ev - _recv) > 5.0:
                 _recv = _now_ev          # 陈旧/缺失 → 退化为"就是现在到的"，别算出荒唐数
-            self._lat.note_event(
+            _lag = self._lat.note_event(
                 ev, _recv,
                 has_window=((etype == "tile_drawn" and seat == self.seat)
                             or (etype == "tile_discarded" and seat != self.seat)))
+            if _lag is not None and etype == "tile_drawn" and seat == self.seat:
+                # Phase 2.3 的 `L` 样本：**自家摸牌**的摄入延迟（正是吃掉出牌窗的那一段）。
+                self._draw_lag_ms.append(_lag)
             # 牌墙消耗量（活墙的本地递减；只认**可见**事件，见 `wall_delta`）。
             # 每 `_WALL_RESYNC_DRAWS` 张消耗就拉一次全量快照重锚（低频，防 429 + 校正漂移）。
             _wd = wall_delta(ev)
@@ -1167,7 +1257,7 @@ class GamePlayer:
                 else:
                     # 他人出牌：先本地开响应窗（碰窗走满→吃窗），再考虑吃/碰/明杠
                     self._lat_win_ts = ev.get("ts")   # 碰/吃窗预算的计时起点（服务器 ts）
-                    self._open_window(seat, tile)
+                    self._open_window(seat, tile, _recv)   # 锚到**事件到达时刻**（Phase 2.1）
                     await self._try_claim(ev)
             elif etype in ("chi", "peng", "gang"):
                 self._count_meld(ev)
@@ -1485,6 +1575,14 @@ class GamePlayer:
         ctx = self._claim_ctx(ev, tile)
         act = self.policy.decide_claim(ctx)     # 决策委托策略（默认=旧口径 碰/明杠）
         if not act:
+            # ★ 「策略不要」与「压根碰不了」必须分开（Phase 2.2 三结局分计）：
+            #   前者是策略判断（可能错、值得复盘），后者是规则不允许（无信息）。
+            #   混在一起就永远看不出"策略是不是把该碰的放过了"。
+            if self._claim_was_available(tile):
+                self._n_claim_skip += 1
+                n = self._n_claim_skip
+                if n in (1, 50, 100) or n % 200 == 0:
+                    self._flush_claim_skip()
             return
         a = act["action"]
         if a == "chi":
@@ -1514,6 +1612,8 @@ class GamePlayer:
             action = {"action": "peng", "tile": tile}
         if (self._claimed_tile[0] == self.round_no and self._claimed_tile[1] == tile):
             return                     # SSE 窗已 claim 过这张 → 事件批迟到，别重复碰/杠
+        if not self._claim_budget_ok(a):
+            return                     # Phase 2.2 预算闸：窗内已来不及（默认只计数、不拦）
         self._claimed.add(key)
         # 碰要在提交成功后**立刻**本地记账，所以消账位必须占在 await 之前 ——
         # 否则回声可能抢在提交返回前被消费掉，同一次碰被记两遍（见 _reserve_meld_echo）。
@@ -1585,6 +1685,81 @@ class GamePlayer:
                             self._notify_reconnects, backoff)
             await asyncio.sleep(backoff)
 
+    def _claim_budget_ok(self, kind: str) -> bool:
+        """提交预算闸（Phase 2.2）：窗内还来得及吗？来不及就**干跑计数**（默认不拦）。
+
+        判据：`remain = 窗关闭时刻 − 现在`（`_win_deadline` 经 Phase 2.1 锚到**事件到达时刻**后
+        才代表服务端真实窗），`need = POST_p50 + 50ms`。`remain < need` ⇒ 这一发注定落在窗外。
+
+        ★ **默认 `HZ_CLAIM_BUDGET=0`：只计数、不跳过。** 为什么先不拦：
+          ① 收益很小 —— R1 里 peng 35 次失败全部拦下也只省 35 次 POST，而同一轮有 8991 次请求；
+          ② 有代价 —— `p50` 是统计量不是保证，拦掉的里面本来会有能赶上的；
+          ③ 更危险的是**它会污染判据** —— 跳过的尝试既不进 `[claim-probe]` 的分子也不进分母，
+             超窗率会"凭空变好"。所以先把 `would_skip` 量出来（`[claim-budget-dry]`），
+             拿 R2 的真实数字决定要不要真拦。
+        """
+        if len(self._post_rt_ms) < 8:
+            return True
+        deadline = self._win_deadline
+        if kind != "chi" and self._win_phase == "response_chi":
+            # 相位已推进到吃窗 ⇒ `_win_deadline` 被 `_win_phase_now` 改成了**吃窗**截止时刻。
+            # 碰/杠要的是**碰窗**截止（早一个 chi）—— 不减回来的话闸门会以为还有富余。
+            deadline -= self._win_secs()[1]
+        if deadline <= 0.0:
+            return True                # 本地没开窗（事件驱动路径）⇒ 无预算可算，不拦
+        need = _pct(self._post_rt_ms, 0.50) / 1000.0 + 0.05
+        remain = deadline - time.monotonic()
+        if remain >= need:
+            return True
+        self._n_claim_budget += 1
+        if HZ_CLAIM_BUDGET:
+            log.info("[claim-budget] %s %s %s 放弃提交：窗剩 %.0fms < 需要 %.0fms"
+                     "（POST p50 %.0fms）", self.cfg.role, self.gid, kind,
+                     remain * 1000.0, need * 1000.0, (need - 0.05) * 1000.0)
+        else:
+            n = self._n_claim_budget
+            if n in (1, 50, 100) or n % 200 == 0:
+                self._flush_claim_budget(remain=remain, need=need)
+        return not HZ_CLAIM_BUDGET
+
+    def _flush_claim_budget(self, *, remain: float | None = None,
+                            need: float | None = None) -> None:
+        """把「注定超窗」的干跑计数打成**增量**行（`本次 +K（累计 M）`）。"""
+        extra = ""
+        if remain is not None and need is not None:
+            extra = "（本条：窗剩 %.0fms < 需 %.0fms）" % (remain * 1000.0, need * 1000.0)
+        self._flush_delta("[claim-budget-dry]", "_n_claim_budget", "_n_claim_budget_logged",
+                          "次「注定超窗」%s；HZ_CLAIM_BUDGET=1 可真拦" % extra)
+
+    def _flush_claim_skip(self) -> None:
+        """把「有副露机会但策略不要」打成增量行（与 budget 干跑同一套口径）。"""
+        self._flush_delta("[claim-skip]", "_n_claim_skip", "_n_claim_skip_logged",
+                          "次「本可副露但策略不要」（把策略判断与规则不允许分开）")
+
+    def _flush_delta(self, tag: str, cnt_attr: str, logged_attr: str, tail: str) -> None:
+        """按**增量**打计数行（`[tag] <role> <gid> 本次 +K（累计 M）<tail>`）。
+
+        为什么打增量而不是累计值：体检脚本要能**直接累加**各桌的数字。
+        累计值跨桌不可加（每桌一个计数器），取 max 又得当心"某桌最后一条离收工还有 199 次"。
+        增量行相加 = 精确总数（收工那次 `finally` 会把尾巴补上，见本类收摊处）。
+        """
+        n = getattr(self, cnt_attr)
+        delta = n - getattr(self, logged_attr)
+        if delta <= 0:
+            return
+        setattr(self, logged_attr, n)
+        log.info("%s %s %s 本次 +%d（累计 %d）%s",
+                 tag, self.cfg.role, self.gid, delta, n, tail)
+
+    def _claim_was_available(self, tile: str) -> bool:
+        """本座**本可以**碰/明杠这张牌吗？只用来把「策略不要」与「规则不允许」分开。
+
+        ⚠️ 这**不是**策略判据，是 `legacy_claim` 第一道前置门的复刻（`n >= 2` 且副露位未满）。
+        策略若改成"任意手牌都能考虑碰"，这里会与它漂移 —— 所以它**只喂计数**，不参与任何决策；
+        喂不到就少算几个数，绝不会让牌打错。
+        """
+        return len(self.melds) < 4 and self.hand.count(tile) >= 2
+
     async def _window_check(self):
         """本地判吃窗：碰窗固定走满后进入吃窗，本座为上家且手握可行顺子即提交 chi。
 
@@ -1614,6 +1789,9 @@ class GamePlayer:
                 self._want_chi = None
                 return
             payload = {"action": "chi", "tile": want["tile"], "tiles": cons}
+            if not self._claim_budget_ok("chi"):
+                self._want_chi = None       # 窗内已来不及：放弃这一手，别在关窗前反复进来
+                return
             t_dec = time.monotonic()
             # 消账位占在 await 之前：回声可能抢在提交返回前被消费掉（见 _reserve_meld_echo）。
             _resv = self._reserve_meld_echo(payload)
@@ -1913,6 +2091,8 @@ class GamePlayer:
             resp = await self.client.post(f"/api/games/{self.gid}/action", action,
                                           timeout=ACT_TIMEOUT)
             _post_ms = (time.monotonic() - _post_t0) * 1000.0
+            # Phase 2.3 的 `P` 样本：POST 往返（含桶排队）。它才是"现在发出去还得多久到"的实测。
+            self._post_rt_ms.append(_post_ms)
             if action.get("action") == "discard":
                 if self._pending_since is not None:
                     _dt = (time.monotonic() - self._pending_since) * 1000.0

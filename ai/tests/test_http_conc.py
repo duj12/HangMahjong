@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import time
 import unittest
+from unittest import mock
 
 from hzbot.net import http as H
 
@@ -51,6 +52,13 @@ def _mk_client(conc: int, delay=0.05):
     c._tok_lock = asyncio.Lock()
     c._tokens = 10 ** 6                      # 令牌桶给足，隔离出"并发闸"这一个变量
     c._tok_last = time.monotonic()
+    # 分层桶（Phase 1.2）同样给足：这些用例量的是**并发闸/退避**，不是限流。
+    c._hot_tokens = c._bg_tokens = 10 ** 6
+    c._hot_last = c._bg_last = time.monotonic()
+    c._n_hot_over = c._n_wall_gated = 0
+    c._429_t = []
+    c._wall_until = 0.0
+    c._n_by_gid = {}
     c._attempt_t = []
     c._stat_at = time.monotonic()
     c._n_get = c._n_post = c._n_429 = c._n_seq0 = 0
@@ -76,11 +84,15 @@ class _Stub429:
 
 
 class Backoff429Test(unittest.IsolatedAsyncioTestCase):
-    """429 后的退避必须**按 urgent 分开**（2026-09-12）。
+    """429 后的退避必须**分档**（2026-09-12 起，2026-10-07 Phase 1.3 收紧普通档）。
 
     服务端建议退避 `Retry-After: 1s`，但碰/吃窗口只有 1s —— 动作老实退 1s 等于判死刑
-    （实测 M10 下 429 达 ~9/分钟，每次让那一桌瞎掉 1 秒）。故动作改 0.1s 快退避；
-    长轮询不卡窗口，保持长退避（猛重试只会打出更多 429）。
+    （实测 M10 下 429 达 ~9/分钟，每次让那一桌瞎掉 1 秒）。故动作走 `ACT_429_BACKOFF`（0.1s）。
+
+    **普通档从 1.0~1.5s 收到 `NORM_429_BACKOFF`（0.35s，封顶 0.6s）**，理由：桶以 ~12/s 回填，
+    0.35s ≈ 4 个令牌，够重试；而 1s 对 1s 的碰窗等于判死刑。
+    ⚠️ 旧注释说"删退避 429 翻倍"，那是在**严格记账（Phase 1.1）之前**测的 ⇒ R2 必须重测；
+    真翻倍就回退到 0.5。这条测试只锁"分档结构"，不锁具体数字。
     """
 
     async def test_action_backoff_is_short(self):
@@ -94,14 +106,104 @@ class Backoff429Test(unittest.IsolatedAsyncioTestCase):
         self.assertLess(dt, 1.0, f"动作 429 退避太长：{dt:.2f}s（应≈0.2s，非 2s）")
         self.assertEqual(c._n_429, 2)
 
-    async def test_poll_backoff_stays_long(self):
+    async def test_poll_backoff_is_bounded_not_a_second(self):
+        """普通档退避必须**明显短于服务端建议的 1s**，且不超上限（Phase 1.3）。"""
         c = _mk_client(conc=2)
         c.max_429_retries = 1
         c._client = _Stub429(1)
         t0 = time.monotonic()
         await c.request("GET", "/x", timeout=45)
         dt = time.monotonic() - t0
-        self.assertGreater(dt, 0.9, f"长轮询 429 退避被改短了：{dt:.2f}s（应≈1s）")
+        self.assertGreaterEqual(dt, H.NORM_429_BACKOFF * 0.8,
+                                f"普通档退避比设定还短：{dt:.2f}s —— 那会把 429 打成风暴")
+        self.assertLess(dt, 0.9,
+                        f"普通档 429 退避仍≈1s：{dt:.2f}s —— 1s 碰窗等不起（Phase 1.3 要的是短退避）")
+
+
+class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
+    """分层令牌桶 + 严格记账（2026-10-07 Phase 1.1 / 1.2）。
+
+    这三件事分开测，因为它们在真服上**错得看不出来**：
+    · 超发不记账 ⇒ `rps1s` 越过 16/s 墙而日志里一切正常（R1 实测 >15 占 14.1%）；
+    · `bg` 也能超发 ⇒ 全量快照/补拉把开窗的 GET 饿在后面（`GET_bucket` p99 1651ms）；
+    · 没有墙守卫 ⇒ "顶满"和"撞墙"之间没有刹车，越撞越退避、越退避越超窗。
+    """
+
+    async def test_hot_over_issue_records_debt(self):
+        """hot 拿不到令牌而超发 ⇒ 桶必须扣成**负数**（负债），否则总量会越墙。
+
+        ⚠️ 必须把桶的回填压到接近 0 才测得到：`HOT_RPS=12` × `HOT_WAIT=0.15s` = 等待窗内
+        就回填 1.8 个令牌 ⇒ **单个**请求几乎总能等到令牌，超发只发生在**多桌同时抢**时。
+        所以这里显式模拟"10 桌一起来"的争抢（回填 ≈0）。
+        """
+        c = _mk_client(conc=2)
+        c._hot_tokens = 0.0
+        c._hot_last = time.monotonic()
+        with mock.patch.object(H, "HOT_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
+            await c._acquire(False, "hot")
+        self.assertEqual(c._n_hot_over, 1)
+        self.assertLessEqual(c._hot_tokens, 0.0,
+                             "超发没记账 = 白送请求，rps1s 会越墙（Phase 1.1 修的正是这个）")
+
+    async def test_strict_off_restores_free_over_issue(self):
+        """`HZ_STRICT_TOKENS=0` 必须精确恢复今日的"白送"行为（对拍臂）。"""
+        c = _mk_client(conc=2)
+        c._hot_tokens = 0.0
+        c._hot_last = time.monotonic()
+        with mock.patch.object(H, "HOT_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05), \
+                mock.patch.object(H, "STRICT_TOKENS", False):
+            await c._acquire(False, "hot")
+        self.assertEqual(c._n_hot_over, 1)
+        self.assertGreaterEqual(c._hot_tokens, 0.0, "关掉记账后不该留下负债")
+
+    async def test_bg_never_over_issues(self):
+        """`bg` 是**硬上限**：没令牌就等，绝不超发 —— 这样它永远饿不死开窗的 hot。"""
+        c = _mk_client(conc=2)
+        c._bg_tokens = 0.0
+        c._bg_last = time.monotonic()
+        task = asyncio.create_task(c._acquire(False, "bg"))
+        try:
+            await asyncio.sleep(0.2)
+            self.assertFalse(task.done(), "bg 超发了 —— 全量快照会来抢令牌")
+        finally:
+            task.cancel()
+
+    async def test_bg_refill_rate_is_capped(self):
+        """`bg` 桶按 `BG_RPS` 回填：0.2s 只该攒到 ~0.6 个令牌（不足 1 ⇒ 仍等）。"""
+        c = _mk_client(conc=2)
+        c._bg_tokens = 0.0
+        c._bg_last = time.monotonic()
+        await asyncio.sleep(0.2)
+        self.assertLess(c._bg_tokens + 0.2 * H.BG_RPS, 1.0 + 0.25,
+                        "bg 回填速率明显超过 BG_RPS")
+
+    async def test_wall_guard_blocks_over_issue(self):
+        """5s 内 429 超阈值 ⇒ 关掉 hot 超发（改成老实等令牌），冷却期后自动恢复。"""
+        c = _mk_client(conc=2)
+        c._429_t = [time.monotonic()] * (H.WALL_429_GUARD + 1)
+        c._hot_tokens = 0.0
+        c._hot_last = time.monotonic()
+        self.assertTrue(c._wall_blocked(), "429 超阈值却没触发守卫")
+        until = c._wall_until
+        self.assertTrue(c._wall_blocked(), "冷却期内应继续返回 True")
+        self.assertEqual(c._wall_until, until, "重复判定把冷却期**越延越长**了")
+        # 冷却期内：老实等令牌，不许超发
+        await asyncio.wait_for(c._acquire(False, "hot"), timeout=2.0)
+        self.assertEqual(c._n_hot_over, 0, "撞墙期间还在超发 —— 守卫形同虚设")
+        self.assertEqual(c._n_wall_gated, 1)
+
+    async def test_retries_go_through_bucket(self):
+        """429 重试也是**真实尝试**，必须过桶（Phase 1.1）。"""
+        c = _mk_client(conc=2)
+        c.max_429_retries = 2
+        c._client = _Stub429(2)
+        c._hot_tokens = 10 ** 6
+        c._hot_last = time.monotonic()
+        before = c._hot_tokens
+        await c.request("POST", "/x", body={}, urgent=True)
+        # 1 次首发 + 2 次重试 = 3 个令牌；旧版只有首发扣令牌（重试白送）。
+        self.assertLessEqual(c._hot_tokens, before - 3.0 + 0.5,
+                             f"重试没过桶：只扣了 {before - c._hot_tokens:.1f} 个令牌")
 
 
 class ConcGateTest(unittest.IsolatedAsyncioTestCase):

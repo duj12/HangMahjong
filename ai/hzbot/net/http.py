@@ -9,6 +9,7 @@ import asyncio
 import logging
 import os
 import random
+import re
 import time
 
 import httpx
@@ -16,6 +17,11 @@ import httpx
 from hzbot.net.latency import ClockEstimator
 
 log = logging.getLogger("hzbot.http")
+
+# 从路径里抠出对局 id（`/api/games/<gid>/state?...`），用于逐桌请求计数。
+# **两种前缀都要认**：`a_` = 自由对战/正赛，`t_` = 测试房（只认 `a_` 会让测试房跑批的
+# 逐桌统计整片空掉，而"空掉"看着像"没问题"）。
+_GAME_IN_PATH = re.compile(r"/api/games/([at]_[0-9a-f]{12})")
 
 # 每令牌请求上限（指南 §2.3：state 轮询与 action 同桶、跨对局聚合；notify SSE 不占额度）。
 # 实测顶到文档上限 16/s 会打出 409~1216 次 429/轮（每次退避 sleep 1s），反而拖慢摄入；
@@ -27,6 +33,33 @@ TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "15"))
 # 2026-09-12 M10 专项：并发 6→10（10 桌各挂一条长轮询，6 个槽位意味着永远有 4 桌在排队）。
 # 速率同步 10→12：10 桌 × ~1 轮询/s 恰好占满 10/s，零余量；不提则测试结果会被令牌桶掩盖。
 TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
+# ---- 分层令牌桶（2026-10-07 Phase 1.2）----
+# 为什么分桶：R1（M=10 测试房）实测 `GET_bucket` p99 中位 **1651ms**、`rps1s` >15 占 **14.1%**、
+# 429 1132 次全 GET —— 单桶里"慢请求"和"必须马上发"的请求公平排队，于是**开窗那几个 GET
+# 被自己的补拉/快照饿在后面**。分成 hot（有窗口、有 pending 数据、局间长轮询）与
+# bg（`seq=0` 全量快照、cursor 补拉）后，bg 有**硬上限**，永远饿不死 hot。
+# ⚠️ 诚实备注：R1 实测 `seq=0` 只有 **55 次/角色/13 分钟**（0.07/s）、cursor 补拉 5~10 次，
+#    所以 bg 封顶在**当前**代码里几乎不省流量——它的价值是"**以后**别再有全量快照风暴"
+#    （`game_loop.py:1543` 记着历史上 5132 次全量快照把 429 打爆）。真正降需求的是 1.4 合并短拉。
+PRIO_SPLIT_ON = os.environ.get("HZ_PRIO_SPLIT", "1") != "0"
+BG_RPS = float(os.environ.get("HZ_BG_RPS", "3"))          # bg 硬上限，绝不超发
+HOT_RPS = max(1.0, TOTAL_RPS - BG_RPS)                    # hot 拿到剩下的
+# hot 等桶的**上限**：拿不到就有界超发（记 `_n_hot_over`）。
+# 为什么不给 hot 免桶：10 桌一起免桶就一起撞 16/s 墙，429 连动作一起挡，比病更糟。
+HOT_WAIT = float(os.environ.get("HZ_HOT_WAIT", "0.15"))
+# 墙守卫：最近 5s 内 429 超过这个数 ⇒ 关掉 hot 超发，冷却若干秒后自动恢复。
+# 这是"想顶满又不撞墙"的答案——撞墙的信号由服务端自己给，不用我们猜。
+WALL_429_GUARD = int(os.environ.get("HZ_WALL_429_GUARD", "3"))
+WALL_COOLDOWN = float(os.environ.get("HZ_WALL_COOLDOWN", "5.0"))
+# 非动作请求吃到 429 后的退避上限（秒）。旧值 1.5s/1.0s：桶以 ~12/s 回填 ⇒ 0.2~0.5s
+# 就够重试，而 1.0s 对一个 1s 的碰窗**等于判死刑**。
+# ⚠️ 原注释说"删退避 429 翻倍"，那是在**严格记账（1.1）之前**测的 ⇒ R2 必须重测；
+#    真翻倍就回退到 0.5。
+NORM_429_BACKOFF = float(os.environ.get("HZ_NORM_429_BACKOFF", "0.35"))
+NORM_429_BACKOFF_CAP = float(os.environ.get("HZ_NORM_429_BACKOFF_CAP", "0.6"))
+# 严格记账（Phase 1.1）：超发时**扣令牌记为负债**而不是白送。关掉 = 精确恢复今日的越墙行为，
+# 用来单独量出"记账"这一项贡献了多少（与 `HZ_PRIO_SPLIT` 分开，两项可独立对拍）。
+STRICT_TOKENS = os.environ.get("HZ_STRICT_TOKENS", "1") != "0"
 # 并发在飞上限：服务端掐的是"并发在飞请求"，实测 >~8 即 429（顶到 10 会打出一千多次 429，
 # 每次退避 sleep 1s，反而把摄入拖慢）。默认 6——配合下方 SSE 驱动摄入（不再常挂长轮询）时
 # 根本用不满；HZ_MAX_CONC 可调。
@@ -104,6 +137,16 @@ class Client:
     _link_fails: int = 0
     _link_kinds: dict = {}
     _sse_live: int = 0
+    # 分层桶 / 墙守卫的类级兜底（同 `_link_until`：`__new__` 绕过 `__init__` 时也得有）。
+    # ⚠️ 可变容器（`_429_t` / `_n_by_gid`）**不**放类级默认 —— 那会跨实例共享、互相污染，
+    #    改用 `getattr(self, ..., None)` 惰性建（见 `_wall_blocked` / `_tick_request`）。
+    _hot_tokens: float = TOTAL_BURST
+    _hot_last: float = 0.0
+    _bg_tokens: float = TOTAL_BURST
+    _bg_last: float = 0.0
+    _n_hot_over: int = 0
+    _n_wall_gated: int = 0
+    _wall_until: float = 0.0
 
     def __init__(
         self,
@@ -145,6 +188,18 @@ class Client:
         self._link_kinds: dict[str, int] = {}
         self._tokens = TOTAL_BURST           # 令牌桶：全请求(GET+POST)共享，容量=BURST
         self._tok_last = 0.0
+        # ---- 分层桶状态（`HZ_PRIO_SPLIT=0` 时全部退化成**单桶**，精确恢复今日行为）----
+        # `_tokens` 允许为负 = **令牌负债**：超发的请求事后仍要从桶里扣回来，后续非 hot
+        # 请求会把债等回去 ⇒ 总量不再越墙。这是 Phase 1.1（严格记账）的核心。
+        self._hot_tokens = TOTAL_BURST
+        self._hot_last = 0.0
+        self._bg_tokens = TOTAL_BURST
+        self._bg_last = 0.0
+        self._n_hot_over = 0        # hot 有界超发次数（拿不到令牌也发了）
+        self._n_wall_gated = 0      # 因撞墙守卫而**放弃**超发的次数
+        self._429_t: list[float] = []   # 最近 429 的 monotonic 时刻（墙守卫用）
+        self._wall_until = 0.0          # 墙守卫冷却到期时刻
+        self._n_by_gid: dict[str, int] = {}   # 逐桌请求计数（饿死与否可测）
         # ---- 每秒请求剖面（429/代打归因用；每 5s 一行）----
         self._attempt_t = []     # 最近请求尝试的 monotonic 时刻
         self._stat_at = 0.0      # 上次统计时刻
@@ -171,44 +226,134 @@ class Client:
                      key, len(s), q(.5), q(.9), q(.99), s[-1])
             buf.clear()
 
-    async def _acquire(self, urgent: bool):
-        """全请求令牌桶 10/s；urgent(POST 碰/杠/吃/出牌) 等 ≤0.10s 即放行。
+    def _wall_blocked(self) -> bool:
+        """墙守卫：最近 `WALL_WINDOW` 秒内 429 超过 `WALL_429_GUARD` ⇒ 暂停 hot 超发。
 
-        实测：把 urgent 也严格排队会让 claim 提交排到窗口外，吃碰反而丢更多；给动作留
-        0.10s 优先口子，争取“窗口内发出”，代价是零星 429（退避兜底、且非 claim 丢失主因）。
+        撞墙的信号由服务端自己给（429），不用我们猜速率。冷却 `WALL_COOLDOWN` 后自动恢复
+        —— 恢复是自动的，因为桶本来就以 HOT_RPS 回填，冷却一过超发窗口自然重新打开。
         """
-        max_wait = 0.10 if urgent else None
+        now = time.monotonic()
+        if now < getattr(self, "_wall_until", 0.0):
+            return True
+        t = getattr(self, "_429_t", None)
+        if t is None:
+            t = self._429_t = []
+        cutoff = now - 5.0
+        while t and t[0] < cutoff:
+            t.pop(0)
+        if len(t) > WALL_429_GUARD:
+            self._wall_until = now + WALL_COOLDOWN
+            log.warning("[http-probe] 撞墙守卫：5s 内 429=%d 次 > %d ⇒ 暂停 hot 超发 %.0fs",
+                        len(t), WALL_429_GUARD, WALL_COOLDOWN)
+            return True
+        return False
+
+    async def _acquire(self, urgent: bool, priority: str = ""):
+        """令牌桶取令牌。`action`/`hot` 可**有界超发**（超发的量记为负债），`normal`/`bg` 严格排队。
+
+        三档语义（Phase 1.1 + 1.2）：
+
+        · `action` —— 碰/杠/吃/出牌的 POST。窗只有 1~3s，等不起：等 `HOT_WAIT` 拿不到就
+          **超发并记负债**。原先这里是"不扣令牌白送"，实测把 `rps1s` 推到 16~23（越墙）⇒
+          改成记账后总量不再越墙。优先级本身不变。
+        · `hot` —— 增量 `/state`（含开窗那一帧）、局间长轮询。同样有界超发，但**受墙守卫约束**。
+        · `normal` / `bg` —— 补拉、`seq=0` 全量快照。严格排队，`bg` 另有 `BG_RPS` 硬上限。
+
+        `HZ_PRIO_SPLIT=0` ⇒ 退回单桶、urgent 仍然超发（= 今日行为），用于对拍。
+        """
+        prio = priority or ("action" if urgent else "normal")
+        if not PRIO_SPLIT_ON:
+            # 单桶对拍臂：桶结构退回今天的样子。`HZ_STRICT_TOKENS` 独立控制记账，
+            # 两个开关分开 ⇒ 能单独量出"是分桶的功劳还是记账的功劳"。
+            return await self._acquire_one("single", TOTAL_RPS,
+                                           0.10 if prio in ("action", "hot") else None, True)
+        if prio == "bg":
+            return await self._acquire_one("bg", BG_RPS, None, False)
+        if prio == "normal":
+            return await self._acquire_one("hot", HOT_RPS, None, False)
+        # action / hot：有界超发（撞墙守卫会临时禁掉超发权，转成严格等待）
+        over = not self._wall_blocked()
+        got = await self._acquire_one("hot", HOT_RPS, HOT_WAIT, over)
+        if got == "over":
+            self._n_hot_over += 1
+        elif not over:
+            # 在墙守卫冷却期内**没有**拿到超发权（老老实实等令牌）—— 这个数就是守卫的实际拦截量。
+            self._n_wall_gated += 1
+
+    async def _acquire_one(self, bucket: str, rps: float, max_wait: float | None,
+                           allow_over: bool):
+        """单桶取令牌。返回 `"ok"` | `"over"`（超发；桶已记负债）。
+
+        负令牌 = 负债：`_tokens` 可以扣成负数，后续请求自然要把它等回来 ⇒ 速率不越墙。
+        """
+        if bucket == "bg":
+            tok_attr, last_attr = "_bg_tokens", "_bg_last"
+        elif bucket == "hot":
+            tok_attr, last_attr = "_hot_tokens", "_hot_last"
+        else:
+            tok_attr, last_attr = "_tokens", "_tok_last"
         t0 = time.monotonic()
         while True:
             async with self._tok_lock:
                 now = time.monotonic()
-                self._tokens = min(TOTAL_BURST, self._tokens + (now - self._tok_last) * TOTAL_RPS)
-                self._tok_last = now
-                if self._tokens >= 1.0:
-                    self._tokens -= 1.0
-                    return
-            if max_wait is not None and (time.monotonic() - t0) >= max_wait:
-                return
+                v = min(TOTAL_BURST, getattr(self, tok_attr) + (now - getattr(self, last_attr)) * rps)
+                setattr(self, tok_attr, v)
+                setattr(self, last_attr, now)
+                if v >= 1.0:
+                    setattr(self, tok_attr, v - 1.0)
+                    return "ok"
+            if max_wait is None:
+                # 严格档（normal/bg）：没有超时，一直等到有令牌为止。
+                # `bg` 靠这条拿到 `BG_RPS` 硬上限——它**永远不会超发**，所以饿不死 hot。
+                await asyncio.sleep(0.02)
+                continue
+            if (time.monotonic() - t0) >= max_wait:
+                if allow_over and STRICT_TOKENS:
+                    async with self._tok_lock:
+                        # ★ 严格记账：超发也**扣掉一个令牌**（可以是负的 ⇒ 负债）。
+                        #   旧代码这里是裸 `return`（白送），把 rps1s 推过墙 —— 那才是 429 的源头。
+                        setattr(self, tok_attr, getattr(self, tok_attr) - 1.0)
+                if allow_over:
+                    return "over"
+                max_wait = None        # 不许超发 ⇒ 转成严格等待
+                continue
             await asyncio.sleep(0.02)
 
     def _tick_request(self, method: str, path: str):
         now = time.monotonic()
-        self._attempt_t.append(now)
+        t = getattr(self, "_attempt_t", None)
+        if t is None:
+            t = self._attempt_t = []
+        t.append(now)
         # 只留 5s 窗口
         cutoff = now - 5.0
-        while self._attempt_t and self._attempt_t[0] < cutoff:
-            self._attempt_t.pop(0)
+        while t and t[0] < cutoff:
+            t.pop(0)
         if method == "POST":
             self._n_post += 1
         else:
             self._n_get += 1
             if "seq=0" in path:
                 self._n_seq0 += 1
+        # 逐桌计数（Phase 1.2）：分桶之后"有没有哪张桌被饿死"必须**可测**，不能靠感觉。
+        g = _GAME_IN_PATH.search(path)
+        if g:
+            by = getattr(self, "_n_by_gid", None)
+            if by is None:
+                by = self._n_by_gid = {}
+            by[g.group(1)] = by.get(g.group(1), 0) + 1
         if now - self._stat_at >= 5.0:
-            n1 = sum(1 for t in self._attempt_t if t > now - 1.0)
-            log.info("[req] rps1s=%d rps5s=%.1f GET=%d seq0=%d POST=%d 429=%d",
-                     n1, len(self._attempt_t) / 5.0, self._n_get,
-                     self._n_seq0, self._n_post, self._n_429)
+            n1 = sum(1 for x in t if x > now - 1.0)
+            # 饿死检测：最少的桌 vs 中位数。差得离谱就说明分桶/超发把某桌挤掉了。
+            gids = sorted(getattr(self, "_n_by_gid", {}).values())
+            spread = ""
+            if len(gids) >= 3:
+                spread = " gid_min=%d gid_med=%d" % (gids[0], gids[len(gids) // 2])
+            log.info("[req] rps1s=%d rps5s=%.1f GET=%d seq0=%d POST=%d 429=%d hot_over=%d "
+                     "wall_gated=%d%s",
+                     n1, len(t) / 5.0, self._n_get,
+                     self._n_seq0, self._n_post, self._n_429,
+                     getattr(self, "_n_hot_over", 0), getattr(self, "_n_wall_gated", 0), spread)
             self._stat_at = now
 
     def _note_link_fail(self, kind: str, path: str) -> None:
@@ -262,15 +407,19 @@ class Client:
         await self._client.aclose()
 
     async def request(self, method: str, path: str, *, body=None, timeout: float | None = None,
-                      urgent: bool = False):
+                      urgent: bool = False, priority: str = ""):
         url = self._client.base_url.join(path)
         await self._link_gate(urgent)
-        # 全请求(GET+POST)走共享令牌桶；urgent(POST 动作)最多等 0.10s 即放行。
-        _t0 = time.monotonic()
-        await self._acquire(urgent)
-        self._probe(f"{method}_bucket", (time.monotonic() - _t0) * 1000.0)
+        prio = priority or ("action" if urgent else "normal")
+        self._tick_request(method, path)
         for attempt in range(self.max_429_retries + 1):
-            self._tick_request(method, path)
+            # ★ 每次**真实尝试**都过桶（Phase 1.1）：旧版只在循环外取一次令牌，429 重试
+            #   等于白送请求 —— 实测把 `rps1s` 推到 16~23（越墙），越墙又打出更多 429。
+            #   只有第一次的桶等待进探针（重试的等待没有诊断价值，还会污染分位）。
+            _t0 = time.monotonic()
+            await self._acquire(prio == "action", prio)
+            if attempt == 0:
+                self._probe(f"{method}_bucket", (time.monotonic() - _t0) * 1000.0)
             try:
                 r = await self._send(method, url, body, timeout, urgent)
             except httpx.HTTPError as e:
@@ -286,19 +435,20 @@ class Client:
             self._note_link_ok()
             if r.status_code == 429:
                 self._n_429 += 1
+                self._429_t.append(time.monotonic())
                 retry_after = float(r.headers.get("retry-after", 1))
-                if urgent:
-                    # 动作（碰/吃/杠/出牌）：窗口只有 1s，服务端建议的 1s 退避等于判死刑。
+                if prio in ("action", "hot"):
+                    # 动作（碰/吃/杠/出牌）与有窗帧：窗只有 1~3s，服务端建议的 1s 退避等于判死刑。
                     # 改短退避 + 用满重试次数，把"被挡一下"变成"还能赶上"。
-                    # 动作总量很小（一轮会话 ~150 次），多打几次不会把服务端压出更多 429。
                     backoff = ACT_429_BACKOFF
-                    log.warning("429 RATE_LIMITED on %s %s (动作 attempt %d/%d); 快退避 %.2fs",
-                                method, path, attempt + 1, self.max_429_retries + 1, backoff)
+                    log.warning("429 RATE_LIMITED on %s %s (%s attempt %d/%d); 快退避 %.2fs",
+                                method, path, prio, attempt + 1, self.max_429_retries + 1, backoff)
                 else:
-                    # 长轮询：不卡窗口，猛重试只会打出更多 429（实测删退避 429 翻倍）→ 保持长退避。
-                    backoff = min(retry_after, 1.5)
-                    log.warning("429 RATE_LIMITED on %s %s (attempt %d); backoff %.1fs",
-                                method, path, attempt + 1, backoff)
+                    # 普通/normal/bg：短退避（Phase 1.3）。桶以 ~12/s 回填 ⇒ 0.2~0.6s ≈ 2~7 个令牌，
+                    # 够重试；而旧的 1.0~1.5s 对 1s 碰窗等于判死刑。
+                    backoff = min(max(retry_after, NORM_429_BACKOFF), NORM_429_BACKOFF_CAP)
+                    log.warning("429 RATE_LIMITED on %s %s (%s attempt %d); backoff %.2fs",
+                                method, path, prio, attempt + 1, backoff)
                 await asyncio.sleep(backoff)
                 continue
             try:
@@ -384,8 +534,13 @@ class Client:
             if acquired:
                 self._conc.release()
 
-    async def get(self, path: str, *, timeout: float | None = None):
-        return await self.request("GET", path, timeout=timeout)
+    async def get(self, path: str, *, timeout: float | None = None, priority: str = "hot"):
+        """`priority`：`hot`（有窗口/增量，默认）/ `normal` / `bg`（`seq=0` 快照、补拉）。
+
+        ★ 默认给 `hot` 而不是 `normal`：`/state` 的绝大多数调用都落在**有窗口**的那条路上，
+        默认成低优先级会让"忘了传参"的调用点悄悄被降级（这种静默降级最难查）。
+        """
+        return await self.request("GET", path, timeout=timeout, priority=priority)
 
     async def post(self, path: str, body=None, *, timeout: float | None = None):
         return await self.request("POST", path, body=body, timeout=timeout, urgent=True)

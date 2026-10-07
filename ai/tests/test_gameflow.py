@@ -6,7 +6,9 @@ import time
 import unittest
 from collections import Counter
 from types import SimpleNamespace
+from unittest import mock
 
+import hzbot.net.game_loop as G
 from hzbot.engine.tiles import CODE2ID, ids2codes, parse
 from hzbot.net.game_loop import GamePlayer, _Turn
 from hzbot.net.http import ApiError
@@ -915,6 +917,117 @@ class LocalWindowTest(unittest.TestCase):
         p._win_phase = ""                                # 无窗（如刚打的财神）
         asyncio.run(p._apply_events([self._peng_timeout_ev()]))
         self.assertEqual(p._win_phase_now(), "")         # 不该凭空开出吃窗
+
+
+class ClaimBudgetTest(unittest.TestCase):
+    """提交预算闸（Phase 2.2）：窗内来不及就**只计数**（默认）/真拦（`HZ_CLAIM_BUDGET=1`）。
+
+    ★ 为什么默认不拦：跳过的尝试**既不进 `[claim-probe]` 的分子也不进分母** ⇒ 超窗率会凭空变好。
+      这正是 `6cb3882`（正则空跑报假干净）同一类"不报错的失效"。所以先把 `would_skip` 量出来。
+    """
+
+    HAND = ["1w", "2w", "3w", "5w", "5w", "6w", "7w", "8w", "9w", "1b", "2b", "3b", "9t"]
+
+    def _p(self) -> GamePlayer:
+        p = mk_player(list(self.HAND))
+        p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
+        p._post_rt_ms.extend([80.0] * 16)      # POST p50 = 80ms ⇒ need = 130ms
+        return p
+
+    def test_no_samples_never_gates(self):
+        """样本 < 8 ⇒ 一律放行 —— 拿 0 条样本去拦就是拍脑袋。"""
+        p = mk_player(["1w"] * 13)
+        p._open_window(3, "4w")
+        p._win_deadline = time.monotonic() - 5.0
+        with mock.patch.object(G, "HZ_CLAIM_BUDGET", True):
+            self.assertTrue(p._claim_budget_ok("peng"))
+        self.assertEqual(p._n_claim_budget, 0)
+
+    def test_no_local_window_never_gates(self):
+        """本地没开窗（`_win_deadline == 0`）⇒ 无预算可算，不拦。"""
+        p = self._p()
+        with mock.patch.object(G, "HZ_CLAIM_BUDGET", True):
+            self.assertTrue(p._claim_budget_ok("peng"))
+        self.assertEqual(p._n_claim_budget, 0)
+
+    def test_dry_run_counts_but_still_allows(self):
+        """默认（`HZ_CLAIM_BUDGET=0`）只计数、**照常提交** —— 一个字节的行为都不改。"""
+        p = self._p()
+        p._open_window(3, "4w")
+        p._win_deadline = time.monotonic() + 0.01     # 窗剩 10ms，POST 却要 80ms
+        self.assertTrue(p._claim_budget_ok("peng"), "干跑模式必须照常放行")
+        self.assertEqual(p._n_claim_budget, 1, "干跑没计数 ⇒ 白跑一趟")
+
+    def test_gate_on_refuses_too_late(self):
+        p = self._p()
+        p._open_window(3, "4w")
+        p._win_deadline = time.monotonic() + 0.01
+        with mock.patch.object(G, "HZ_CLAIM_BUDGET", True):
+            self.assertFalse(p._claim_budget_ok("peng"))
+        self.assertEqual(p._n_claim_budget, 1)
+
+    def test_gate_on_allows_when_room_enough(self):
+        p = self._p()
+        p._open_window(3, "4w")                        # 碰窗还剩 ~1s > need 130ms
+        with mock.patch.object(G, "HZ_CLAIM_BUDGET", True):
+            self.assertTrue(p._claim_budget_ok("peng"))
+        self.assertEqual(p._n_claim_budget, 0)
+
+    def test_peng_uses_peng_deadline_not_chi(self):
+        """相位已推进到吃窗 ⇒ `_win_deadline` 已被改成**吃窗**截止，碰必须减回一个 chi。
+
+        不减回来就会以为还剩 0.9s（其实是吃窗那 0.9s），把注定超窗的碰放过去 —— 闸门白装。
+        """
+        p = self._p()
+        p._open_window(3, "4w")
+        p._win_phase = "response_chi"
+        p._win_deadline = time.monotonic() + 0.9     # 吃窗还剩 0.9s ⇒ 碰窗早已过期
+        with mock.patch.object(G, "HZ_CLAIM_BUDGET", True):
+            self.assertFalse(p._claim_budget_ok("peng"), "碰窗早关了，不该放行")
+            self.assertTrue(p._claim_budget_ok("chi"), "同一时刻吃窗还来得及")
+
+    def test_chi_post_suppressed_only_when_gate_on(self):
+        """闸门要真能压住 POST（否则就是个摆设）；干跑模式必须照发。"""
+        for on, want in ((True, []), (False, ["chi"])):
+            with self.subTest(gate_on=on):
+                p = self._p()
+                p._open_window(3, "4w")
+                p._want_chi = {"tile": "4w", "key": (1, 5), "consumes": ["2w", "3w"]}
+                p._win_phase = "response_chi"
+                p._win_deadline = time.monotonic() + 0.01
+                with mock.patch.object(G, "HZ_CLAIM_BUDGET", on):
+                    asyncio.run(p._window_check())
+                # 吃成立后还会紧跟一手出牌 ⇒ 只看**第一条**（本测试关心的是吃有没有发出去）
+                acts = [b["action"] for b in p.client.posted]
+                self.assertEqual(acts[:1], want)
+                self.assertIsNone(p._want_chi, "放弃后必须清掉 _want_chi，否则关窗前反复进来")
+
+
+    def test_claim_skip_counts_only_when_a_claim_was_possible(self):
+        """「策略不要」只该在**本可副露**时+1；碰不了的（手里单张）不算 —— 否则这个数没意义。
+
+        这三者必须互斥：`[claim-probe]` 已尝试 / `[claim-budget]` 超预算放弃 / `[claim-skip]` 策略不要。
+        """
+        hand = ["5w", "5w", "1w", "2w", "3w", "6w", "7w", "8w", "9w", "1b", "2b", "3b", "9t"]
+        p = mk_player(hand)
+        with mock.patch.object(HzPolicy, "decide_claim", return_value=None):
+            # 手里两张 5w ⇒ 本可碰，策略不要 ⇒ +1
+            asyncio.run(p._try_claim({"seq": 1, "type": "tile_discarded", "seat": 2, "tile": "5w"}))
+            self.assertEqual(p._n_claim_skip, 1)
+            # 手里只有一张 6w ⇒ 压根碰不了 ⇒ 不加
+            asyncio.run(p._try_claim({"seq": 2, "type": "tile_discarded", "seat": 2, "tile": "6w"}))
+            self.assertEqual(p._n_claim_skip, 1)
+
+    def test_claim_skip_does_not_touch_probe_or_budget(self):
+        """三结局互斥：策略不要**不能**同时记进 `[claim-probe]` 或 `[claim-budget]`。"""
+        hand = ["5w", "5w", "1w", "2w", "3w", "6w", "7w", "8w", "9w", "1b", "2b", "3b", "9t"]
+        p = mk_player(hand)
+        p._post_rt_ms.extend([80.0] * 16)
+        with mock.patch.object(HzPolicy, "decide_claim", return_value=None):
+            asyncio.run(p._try_claim({"seq": 1, "type": "tile_discarded", "seat": 2, "tile": "5w"}))
+        self.assertEqual(p.client.posted, [], "策略不要却发了 POST")
+        self.assertEqual(p._n_claim_budget, 0)
+        self.assertEqual(p._n_claim_skip, 1)
 
 
 class RoundEndedStatsTest(unittest.TestCase):

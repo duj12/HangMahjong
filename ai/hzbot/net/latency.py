@@ -169,9 +169,17 @@ class ArrivalProbe:
         self._budgets = dict(budgets)
 
     # ---- 摄入 ----
-    def note_event(self, ev: dict, recv_mono: float, *, has_window: bool) -> None:
+    def note_event(self, ev: dict, recv_mono: float, *, has_window: bool) -> float | None:
+        """记一条事件的到达延迟，返回**算出的延迟（毫秒）**。
+
+        返回值是给调用方复用的（Phase 2.3 用它标定出牌兜底）：同一套"服务器 ts + 时钟偏移"
+        的数学**只在这里实现一次**，调用方别自己再算一遍 —— 两边算法一旦漂移，
+        探针报的数字和兜底用的数字就对不上，而那种不一致**看不出来**。
+
+        没有 `ts` 时返回 `None`（**绝不伪造**：只计数 + 一条一次性告警）。
+        """
         if not self._enabled:
-            return
+            return None
         ts = ev.get("ts")
         if not isinstance(ts, (int, float)):
             # **绝不伪造**：没有 ts 就只计数，并明确喊出来，免得"零样本"被当成"零问题"
@@ -180,7 +188,7 @@ class ArrivalProbe:
                 self._warned_no_ts = True
                 log.warning("[latency] %s %s ⚠ 事件无 ts 字段，摄入延迟不可测"
                             "（只计数，不产出延迟数字）", self._role, self._gid)
-            return
+            return None
         self._clock.note_event_ts(ts, recv_mono)
         lag = self._clock.server_epoch_ms(recv_mono) - (float(ts) * 1000.0 + _TS_HALF_MS)
         key = (str(ev.get("type") or "?"), bool(has_window))
@@ -192,6 +200,7 @@ class ArrivalProbe:
                      self._role, self._gid, etype, int(win), _fmt_pcts(buf))
             buf.clear()
             self._epochs += 1
+        return lag
 
     # ---- 提交 ----
     def note_post(self, kind: str, trigger_ts, send_mono: float) -> None:

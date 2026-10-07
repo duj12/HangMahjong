@@ -81,6 +81,9 @@ WINDOW = re.compile(
     r"over=(\d+)/(\d+)\s+budget=(\S+)ms")
 RPS1S = re.compile(r"\[req\] rps1s=(\d+)")
 BUCKET = re.compile(r"\[http-probe\] GET_bucket n=(\d+) p50=(-?\d+) p90=(-?\d+) p99=(-?\d+)")
+# `[claim-budget-dry]` / `[claim-skip]` 都打 `… 本次 +K（累计 M）…` —— **只取增量 K**。
+# ⚠️ 绝不能去解析「累计 M」：那是**每桌各自**的计数器，跨桌相加会翻好几倍（测试锁住这点）。
+DELTA = re.compile(r"\[claim-(?:budget-dry|skip)\].*?本次 \+(\d+)")
 
 
 def _med(xs) -> float:
@@ -120,6 +123,7 @@ class WindowMetrics:
         self.daida_open = 0        # ★ 开局那行**必定**与"疑似服务端代打"同时打 ⇒ 中局 = 总 − 开局
         self.budget_skip = 0       # Phase 2：策略本就不要
         self.budget_abandon = 0    # Phase 2：预算不足主动放弃（未提交）
+        self.budget_dry = 0        # Phase 2.2：干跑（`HZ_CLAIM_BUDGET=0`）下"注定超窗"的提交数
 
     def feed(self, line: str) -> None:
         cm = CLAIM.search(line)
@@ -172,8 +176,13 @@ class WindowMetrics:
             self.daida_open += 1
         if "[claim-budget]" in line:
             self.budget_abandon += 1
-        if "[claim-skip]" in line:
-            self.budget_skip += 1
+        dm2 = DELTA.search(line)
+        if dm2:
+            k = int(dm2.group(1))
+            if "[claim-budget-dry]" in line:
+                self.budget_dry += k
+            else:
+                self.budget_skip += k
 
     # ---------- 渲染 ----------
     def _head(self, L, title: str) -> None:
@@ -263,8 +272,11 @@ class WindowMetrics:
         if self.inconsistent:
             L.append("| ⚠副露决策前手牌不自洽 | %d | 防崩桌硬闸生效（宁可不碰） |" % self.inconsistent)
         if self.budget_abandon or self.budget_skip:
-            L.append("| 预算不足放弃 / 策略不要 | %d / %d | Phase 2 的三结局分计 |"
+            L.append("| 预算不足放弃 / 策略不要 | %d / %d | Phase 2 三结局分计（与 `[claim-probe]` 已尝试互斥） |"
                      % (self.budget_abandon, self.budget_skip))
+        if self.budget_dry:
+            L.append("| 「注定超窗」的提交（干跑） | %d | 闸门装=1 时会被拦下的量；"
+                     "**现在没拦**（默认干跑），所以它仍在 `[claim-probe]` 分母里 |" % self.budget_dry)
         L.append("")
         if self.n429 or self.rps1s:
             L.append("### 限流（撞服务端 16/s 墙的证据）\n")

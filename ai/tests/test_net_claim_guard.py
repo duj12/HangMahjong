@@ -43,6 +43,7 @@ class _Stub:
     cfg = type("C", (), {"role": "t"})()
     gid = "g"
     _rebuild_pub = GamePlayer._rebuild_pub
+    _claim_was_available = GamePlayer._claim_was_available
 
     def _claim_ctx(self, ev, tile):
         """替身：真实现要 `_visible34`/活墙/尾牌，本测试只关心"有没有放行到策略"。"""
@@ -83,6 +84,9 @@ class _Stub:
         self._claimed_tile = (-1, "")
         self.catch_discarder = -1
         self._await_self_discard = False
+        # Phase 2.2：三结局分计的计数器（`_try_claim` 里"策略不要"那一支会碰它们）
+        self._n_claim_skip = 0
+        self._n_claim_skip_logged = 0
         self.policy = _Pol()
 
 

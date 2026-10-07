@@ -226,6 +226,48 @@ class ClaimWindowMetricsTest(unittest.TestCase):
         ])
         self.assertIn("| ⚠副露决策前手牌不自洽 | 1 |", rep)
 
+    def test_claim_budget_dry_sums_deltas_not_cumulative(self):
+        """干跑行是**每桌各自**的累计值 ⇒ 必须取增量 K 相加，不能累加「累计 M」。
+
+        两桌各 3 次、各 5 次 ⇒ 真值 8。若误累加「累计」列会得 3+3+5+5=16（**翻倍**），
+        且桌数越多错得越离谱 —— 这类"看着合理的错数字"正是本期最要防的。
+        """
+        rep = _run([
+            _ev("11:00:00", "[claim-budget-dry] 青龙 a_deadbeef0000_r1_b0_t0 "
+                            "本次 +3（累计 3）次「注定超窗」（本条：窗剩 10ms < 需 130ms）；"
+                            "HZ_CLAIM_BUDGET=1 可真拦"),
+            _ev("11:01:00", "[claim-budget-dry] 青龙 a_deadbeef0000_r1_b0_t0 "
+                            "本次 +3（累计 6）次「注定超窗」；HZ_CLAIM_BUDGET=1 可真拦"),
+            _ev("11:01:00", "[claim-budget-dry] 白虎 a_deadbeef0000_r1_b1_t0 "
+                            "本次 +5（累计 5）次「注定超窗」；HZ_CLAIM_BUDGET=1 可真拦"),
+        ])
+        self.assertIn("| 「注定超窗」的提交（干跑） | 11 |", rep)
+        self.assertNotIn("| 「注定超窗」的提交（干跑） | 16 |", rep)
+        self.assertNotIn("| 「注定超窗」的提交（干跑） | 6 |", rep)
+
+    def test_budget_abandon_counter_is_not_the_dry_counter(self):
+        """`[claim-budget]`（真拦下）与 `[claim-budget-dry]`（只计数）是**两回事**，别互相混。"""
+        rep = _run([
+            _ev("11:00:00", "[claim-budget] 青龙 a_deadbeef0000_r1_b0_t0 peng 放弃提交："
+                            "窗剩 10ms < 需要 130ms（POST p50 80ms）"),
+            _ev("11:00:01", "[claim-budget-dry] 青龙 a_deadbeef0000_r1_b0_t0 "
+                            "本次 +2（累计 2）次「注定超窗」；HZ_CLAIM_BUDGET=1 可真拦"),
+        ])
+        self.assertIn("| 预算不足放弃 / 策略不要 | 1 / 0 |", rep)
+        self.assertIn("| 「注定超窗」的提交（干跑） | 2 |", rep)
+
+    def test_claim_skip_sums_deltas(self):
+        """`[claim-skip]`（策略不要）走的是同一套增量口径，也必须**相加而不是数行数**。"""
+        rep = _run([
+            _ev("11:00:00", "[claim-skip] 青龙 a_deadbeef0000_r1_b0_t0 "
+                            "本次 +4（累计 4）次「本可副露但策略不要」（把策略判断与规则不允许分开）"),
+            _ev("11:01:00", "[claim-skip] 青龙 a_deadbeef0000_r1_b0_t0 "
+                            "本次 +4（累计 8）次「本可副露但策略不要」"),
+        ])
+        self.assertIn("| 预算不足放弃 / 策略不要 | 0 / 8 |", rep)
+        self.assertNotIn("| 预算不足放弃 / 策略不要 | 0 / 2 |", rep)   # 数行数 ⇒ 2，是错的
+        self.assertNotIn("| 预算不足放弃 / 策略不要 | 0 / 12 |", rep)  # 累加「累计」⇒ 12，也是错的
+
 
 if __name__ == "__main__":
     unittest.main()
