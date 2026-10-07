@@ -794,8 +794,13 @@ class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p2.catch_discarder, -1)         # 白打出者本人再出牌 → 抓打圈结束
 
 
-class LocalWindowTest(unittest.TestCase):
-    """本地响应窗口状态机：吃窗判定不得再拉全量快照（FakeClient.get 会抛错即守卫）。"""
+class LocalWindowTest(unittest.IsolatedAsyncioTestCase):
+    """本地响应窗口状态机：吃窗判定不得再拉全量快照（FakeClient.get 会抛错即守卫）。
+
+    基类从 `unittest.TestCase` 换成 `IsolatedAsyncioTestCase`（2026-10-07）：吃窗兜底定时器
+    要 `asyncio.create_task`，必须跑在事件循环里 —— 否则 `async def` 的用例会被静默跳过
+    （协程被丢弃、测试假绿），而"兜底表到底开不开火"正是这里最该锁住的东西。
+    """
 
     def test_win_secs_from_config(self):
         p = mk_player(["1w"] * 13)
@@ -821,6 +826,48 @@ class LocalWindowTest(unittest.TestCase):
         p = mk_player(["1w"] * 13)
         p._open_window(1, "白")
         self.assertEqual(p._win_phase_now(), "")         # 财神不能被吃碰杠
+
+    def test_window_anchor_subtracts_ingest_lag(self):
+        """★ 2026-10-07 R7/R9：响应窗必须锚到**服务端弃牌的 ts**，不是"我们摄入到它"的时刻。
+
+        `recv` 本身已经比服务端弃牌晚了一个摄入延迟 `L`；`recv − L` 才是那张弃牌真正发生的
+        本地时刻。不扣它 ⇒ 整个碰/吃窗相位系统性晚 `L`，而吃窗只有 1s
+        （R7 实测 `chi only in chi window` ×17）。
+        """
+        p = mk_player(["1w"] * 13)
+        p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
+        recv = time.monotonic()
+        p._open_window(2, "5w", recv, lag_ms=400.0)      # 摄入延迟 400ms
+        # 锚点应比 recv 早 0.4s ⇒ 碰窗截止也早 0.4s
+        self.assertAlmostEqual(p._win_deadline, recv - 0.4 + 1.0, delta=0.02)
+
+    def test_claim_anchor_off_restores_recv_anchor(self):
+        """`HZ_CLAIM_ANCHOR=0` 必须精确恢复今日行为：`_win_deadline = recv + peng`。"""
+        p = mk_player(["1w"] * 13)
+        p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
+        recv = time.monotonic()
+        with mock.patch.object(G, "_CLAIM_ANCHOR", False):
+            p._open_window(2, "5w", recv, lag_ms=400.0)  # 关掉后这个 400ms 必须被彻底忽略
+        self.assertAlmostEqual(p._win_deadline, recv + 1.0, delta=0.02)
+
+    async def test_chi_timer_skips_when_window_already_gone(self):
+        """吃窗整段都过去了就别开枪：必吃 `chi only in chi window`，只白送一次 POST + 429。"""
+        p = mk_player(["1w"] * 13)
+        p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
+        p._win_anchor = time.monotonic() - 5.0           # 距服务端弃牌已 5s（窗只有 2s）
+        p._arm_chi_timer()
+        self.assertIsNone(p._chi_task, "吃窗早已过去还挂兜底 → 必吃 409 还添一次 429")
+
+    async def test_chi_timer_fires_early_when_lag_ate_the_window(self):
+        """摄入延迟吃掉大半个碰窗时，吃窗兜底应当**立刻**开火，而不是再等满 peng。"""
+        p = mk_player(["1w"] * 13)
+        p.cfg.rules = {"config": {"PengTimeoutSec": 1, "ChiTimeoutSec": 1}}
+        p._win_anchor = time.monotonic() - 1.5           # 碰窗(1s)已过，吃窗已开 0.5s
+        p._arm_chi_timer()
+        self.assertIsNotNone(p._chi_task)
+        # 老写法要再睡 peng+0.01 ≈ 1s；锚对之后是 ≈0（吃窗已开）
+        await asyncio.sleep(0.2)
+        self.assertTrue(p._chi_task.done(), "吃窗已开却还在等满一个碰窗 → 必然超窗")
 
     def test_other_discard_opens_window_via_events(self):
         p = mk_player(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w",

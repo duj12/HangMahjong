@@ -143,6 +143,12 @@ _DISCARD_ANCHOR = os.environ.get("HZ_DISCARD_ANCHOR", "1") != "0"
 _DISCARD_MIN_DELAY = float(os.environ.get("HZ_DISCARD_MIN_DELAY", "0.12"))
 # POST 预算的兜底估计（秒），仅在 `_post_rt_ms` 样本不足 8 条时使用。
 _DISCARD_POST_EST = float(os.environ.get("HZ_DISCARD_POST_EST", "0.35"))
+# 响应窗（碰/吃）也锚到**服务端弃牌的 ts**，理由与出牌兜底表完全同构（见 `_arm_chi_timer`）。
+# `HZ_CLAIM_ANCHOR=0` 精确恢复今日行为（`_win_deadline = recv + peng`、吃窗定时器从"现在"起算）。
+_CLAIM_ANCHOR = os.environ.get("HZ_CLAIM_ANCHOR", "1") != "0"
+# 吃窗定时器相对"吃窗开启"的后置余量（秒）。时钟估计有偏差时，**早到**会被
+# `chi only in chi window` 拒 —— 与晚到一样废，所以留一点余量比抢那几十毫秒划算。
+_CHI_MARGIN = float(os.environ.get("HZ_CHI_MARGIN", "0.08"))
 # 合并短拉的等待窗（毫秒，Phase 1.4）。**默认 0 = 现状**，一个字节的行为都不改。
 #
 # 为什么需要它：R1（M=10）实测 GET 8135 次 / 事件 16396 条 ⇒ **每次拉取只带回 2.0 个事件**，
@@ -391,6 +397,9 @@ class GamePlayer:
             enabled=os.environ.get("HZ_LATENCY_PROBE", "1") != "0")
         self._lat_draw_ts = None       # 自家最近一次摸牌事件的 ts（秒）
         self._lat_win_ts = None        # 最近一次开响应窗那张弃牌事件的 ts（秒）
+        # 本次响应窗的**服务端锚点**（本地 monotonic）：= 收到弃牌的时刻 − 实测摄入延迟。
+        # 碰/吃两个窗的相位都从它推（见 `_open_window`）。`None` = 未开窗。
+        self._win_anchor: float | None = None
         # ★ 本次摸牌的**实测摄入延迟**（毫秒，服务器 ts 侧量出来的；见 `_arm_discard_timer`）。
         #   `None` = 没有可信样本（不是 0！0 会被当成"一点都没晚"，正是旧的误判）。
         self._cur_draw_lag_ms: float | None = None
@@ -466,7 +475,8 @@ class GamePlayer:
 
         return g("PengTimeoutSec"), g("ChiTimeoutSec")
 
-    def _open_window(self, discarder: int, tile: str | None, recv: float | None = None):
+    def _open_window(self, discarder: int, tile: str | None, recv: float | None = None,
+                     lag_ms: float | None = None):
         """他人出牌 → 本地开响应窗：碰/明杠窗先固定走满，之后才是吃窗（§1.1 窗口顺序）。
 
         ★ `recv` = **这个事件到达我们手上的时刻**（`time.monotonic()`），不是"我们开始处理它"的时刻
@@ -475,16 +485,25 @@ class GamePlayer:
         而碰窗只有 1s ⇒ `_win_phase_now` 推的吃窗相位、`_arm_chi_timer` 排的兜底**全部系统性晚 L**。
         `_arm_chi_timer` 自己的 docstring 就承认"算出的吃窗开启只可能晚于服务端真实窗口"——
         锚对了，那句才不成立。
+
+        ★★ 2026-10-07 R7/R9：光锚到 `recv` **还不够** —— `recv` 本身已经比服务端弃牌晚了一个 `L`。
+        `lag_ms` = 这条事件实测的摄入延迟（探针按"服务器 ts + 时钟偏移"算出），
+        `recv − lag` 就是**服务端那张弃牌发生的本地时刻**。用它当锚，两个窗才真正对齐服务端。
+        `_CLAIM_ANCHOR=0` 或不给 `lag_ms`（探针关/无 ts）时退回 `recv`。
         """
         self._win_discarder = discarder
         self._win_tile = tile or None
+        anchor = recv if recv is not None else time.monotonic()
+        if _CLAIM_ANCHOR and lag_ms:
+            anchor -= lag_ms / 1000.0
+        self._win_anchor = anchor
         if not tile or tile == _BAI_CODE:
             self._win_phase = ""          # 财神不能被吃/碰/杠
             self._win_deadline = 0.0
             return
         peng, _ = self._win_secs()
         self._win_phase = "response_peng"
-        self._win_deadline = (recv if recv is not None else time.monotonic()) + peng
+        self._win_deadline = anchor + peng
 
     def _win_phase_now(self) -> str:
         """按本地时钟推进窗口相位并返回当前相位（碰窗走满 → 吃窗 → 关）。
@@ -513,6 +532,7 @@ class GamePlayer:
         self._win_phase = ""
         self._win_tile = None
         self._win_deadline = 0.0
+        self._win_anchor = None
         t = self._chi_task
         if t and not t.done() and t is not asyncio.current_task():
             t.cancel()
@@ -521,13 +541,32 @@ class GamePlayer:
         """吃窗本地定时器（**兜底**）：权威信号是事件流里的 `timeout{response,window:"peng"}`，
         正常情况下碰窗一结束服务端就会推它、即刻提交；这里只是在没等到该事件时兜一把。
 
-        起点是「本座摄入到这张弃牌」的时刻（≥ 服务端弃牌时刻），所以算出的吃窗开启
-        只可能晚于服务端真实窗口，无需再加余量；+0.01 只是保证本地时钟已过相位边界。
+        ★ 2026-10-07 R7/R9：起点必须锚到**服务端那张弃牌的 `ts`**，不是"我们摄入到它"的时刻。
+        旧写法从**现在**睡 `peng+0.01` ⇒ 定时器实际在 `ts + L + peng` 开火，而服务端吃窗是
+        `[ts+peng, ts+peng+chi]` —— 整整一个摄入延迟 `L` 从 1s 的吃窗里被扣掉了
+        （R7 实测 `L` p50=360ms / p90=1256ms，吃窗只有 1s ⇒ 尾部必然超窗）。
+        原 docstring 自己写着"算出的吃窗开启**只可能晚于**服务端真实窗口"——它知道会晚，
+        只是把这件事当成可以接受；**不能接受**。出处见 R7 的 `chi only in chi window` ×17。
+        锚对之后阈值从 `L < 1.0s` 放宽到 `L < 2.0s`。
+        `HZ_CLAIM_ANCHOR=0` 精确恢复今日行为。
         """
         if self._chi_task and not self._chi_task.done():
             self._chi_task.cancel()
-        peng, _ = self._win_secs()
-        self._chi_task = asyncio.create_task(self._chi_after(peng + 0.01))
+        peng, chi = self._win_secs()
+        if not _CLAIM_ANCHOR or self._win_anchor is None:
+            self._chi_task = asyncio.create_task(self._chi_after(peng + 0.01))
+            return
+        elapsed = time.monotonic() - self._win_anchor   # 按**服务端时钟**已流逝的秒数
+        if elapsed > peng + chi:
+            # 吃窗整段都过去了：这一枪必空（服务端回执恒为 `chi only in chi window`），
+            # 只白送一次 POST + 一次 429。不打，留一条可 grep 的记录。
+            log.warning("[%s] %s 吃窗兜底放弃：距服务端弃牌已 %.2fs，超过碰窗+吃窗 %.2fs"
+                        "（摄入延迟吃掉了整段窗口）",
+                        self.cfg.role, self.gid, elapsed, peng + chi)
+            return
+        # `_CHI_MARGIN` 刻意比原来的 +0.01 大一点：时钟估计若有偏差，**早到**会被
+        # `chi only in chi window` 拒（和晚到一样废），留一点余量比抢那 40ms 划算。
+        self._chi_task = asyncio.create_task(self._chi_after(max(0.0, peng + _CHI_MARGIN - elapsed)))
 
     # ---- 出牌兜底定时器：**绝不把出牌权让给服务端** ----
     def _discard_window(self) -> float:
@@ -1331,7 +1370,7 @@ class GamePlayer:
                 else:
                     # 他人出牌：先本地开响应窗（碰窗走满→吃窗），再考虑吃/碰/明杠
                     self._lat_win_ts = ev.get("ts")   # 碰/吃窗预算的计时起点（服务器 ts）
-                    self._open_window(seat, tile, _recv)   # 锚到**事件到达时刻**（Phase 2.1）
+                    self._open_window(seat, tile, _recv, _lag)   # 锚到**服务端弃牌时刻**
                     await self._try_claim(ev)
             elif etype in ("chi", "peng", "gang"):
                 self._count_meld(ev)
