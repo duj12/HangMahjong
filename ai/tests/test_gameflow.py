@@ -1557,10 +1557,10 @@ class DiscardWatchdogTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p._fallback_discard(), "白")
 
     async def test_watchdog_fires_before_server_timeout(self):
-        # 窗 3s、余量 1.2s → 约 1.8s 时兜底自出，早于服务端 3s 的摸切
+        # 窗 3s、POST 预算 0.35s、还没摄入延迟 → 约 2.65s 时兜底自出，早于服务端 3s 的摸切
         p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
                      "1b", "2b", "3b", "东", "白"])
-        p._arm_discard_timer()
+        p._arm_discard_timer(0.0)
         t0 = time.monotonic()
         for _ in range(40):
             if p.client.posted:
@@ -1572,10 +1572,61 @@ class DiscardWatchdogTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p.client.posted[-1]["action"], "discard")
         self.assertNotEqual(p.client.posted[-1]["tile"], "白")
 
+    async def test_watchdog_subtracts_elapsed_ingest_lag(self):
+        """★ 2026-10-07 R7：兜底定时器必须扣掉**本次摸牌已经流逝的摄入延迟**。
+
+        服务端的出牌窗从**发牌那一刻**起算，而我们是在 `L` 之后才开始数 3 秒。
+        旧实现不扣 `L`（`delay = W − safety`，`safety` 只按历史 p90 预留）⇒ 定时器实际在
+        `ts + L + W − L_p90 − P` 开火，只要 `L > L_p90` 就必然晚于服务端截止。
+        R7 实测：105 次兜底自出里 **59 次**下一手就是 `409 cannot discard in phase N`。
+
+        这里锁的是**方向**：`L` 越大，开火越早（而不是不变）。
+        """
+        p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
+                     "1b", "2b", "3b", "东", "白"])
+        p._arm_discard_timer(1500.0)             # 窗内已流逝 1.5s
+        t0 = time.monotonic()
+        for _ in range(40):
+            if p.client.posted:
+                break
+            await asyncio.sleep(0.05)
+        dt = time.monotonic() - t0
+        self.assertTrue(p.client.posted, "摄入延迟后兜底没开火 —— 服务端会替我们摸切")
+        # 3.0 − 0.35 − 1.5 ≈ 1.15s；不扣 L 的话要等到 2.65s。给足调度抖动仍远小于 2.0。
+        self.assertLess(dt, 2.0, f"没扣摄入延迟（{dt:.2f}s ≈ 2.65s 那条老路）")
+
+    async def test_watchdog_gives_up_when_window_already_gone(self):
+        """★ 窗已经过去就别再开枪：那一枪**必空**，只白送一次 POST + 一次 429。
+
+        R7 实测这类占兜底自出的 56%（服务端回执恒为 `cannot discard in phase N`），
+        而 429 恰好加剧了最不该拥塞那一刻的拥塞。
+        """
+        p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
+                     "1b", "2b", "3b", "东", "白"])
+        p._arm_discard_timer(4000.0)             # 摄入延迟 4s > 出牌窗 3s
+        await asyncio.sleep(1.0)
+        self.assertEqual(p.client.posted, [], "窗早已过去还开枪 → 必吃 409 还添一次 429")
+        self.assertFalse(p._discard_owed, "放弃了却还记着'欠一次出牌'")
+
+    async def test_watchdog_anchor_off_restores_old_delay(self):
+        """`HZ_DISCARD_ANCHOR=0` 必须**精确**恢复今日行为（`delay = max(0.2, W − safety)`）。"""
+        p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
+                     "1b", "2b", "3b", "东", "白"])
+        with mock.patch.object(G, "_DISCARD_ANCHOR", False):
+            p._arm_discard_timer(4000.0)         # 恢复后这个 4s 延迟必须被彻底忽略
+            t0 = time.monotonic()
+            for _ in range(40):
+                if p.client.posted:
+                    break
+                await asyncio.sleep(0.05)
+            dt = time.monotonic() - t0
+        self.assertTrue(p.client.posted, "关掉锚点后兜底不开了 —— 那不是'恢复旧行为'")
+        self.assertGreater(dt, 1.5, f"关掉锚点还按 {dt:.2f}s 开火 —— 没走回老公式")
+
     async def test_watchdog_does_not_fire_after_submit(self):
         p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
                      "1b", "2b", "3b", "东", "白"])
-        p._arm_discard_timer()
+        p._arm_discard_timer(1500.0)   # ⚠️ 必须让定时器在 2.2s 内会响，否则这条用例是假绿
         p._settle_discard()                      # 交出去了 → 撤表
         await asyncio.sleep(2.2)
         self.assertEqual(p.client.posted, [], "已提交过还兜底 → 多打一张废牌")
@@ -1587,7 +1638,7 @@ class DiscardWatchdogTest(unittest.IsolatedAsyncioTestCase):
         判据必须是显式的"还欠一次出牌"。"""
         p = self._p(["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w", "9w",
                      "1b", "2b", "3b", "东", "白"])
-        p._arm_discard_timer()
+        p._arm_discard_timer(1500.0)   # 同上：必须在 2.2s 内会响，用例才有效
         p._await_self_discard = False            # 事件已把提交标记重置了（历史 bug 的触发点）
         p._settle_discard()                      # 但"欠一次出牌"已经结清
         await asyncio.sleep(2.2)

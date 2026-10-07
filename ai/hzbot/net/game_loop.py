@@ -118,6 +118,31 @@ _DISCARD_SAFETY_SECS = float(os.environ.get("HZ_DISCARD_SAFETY_SECS", "1.2"))
 # ⚠️ `P` 刻意用 **p50 而不是 p90**：R1 实测 peng 提交 p90=5002ms（拥塞尾巴），拿它当预算
 #    会让 `delay` 直接掉到 0.2s —— 那不是"止损"，那是**放弃思考**。
 _DISCARD_SAFETY_AUTO = os.environ.get("HZ_DISCARD_SAFETY_AUTO", "1") != "0"
+# ★★ 2026-10-07 R7：兜底定时器**按本次摸牌的实测摄入延迟**扣，而不是按历史 p90 扣。
+#
+# R7（M=10 纯默认，4 局）实测：`兜底自出` 105 次，其中 **59 次**（56%）下一次服务端回执
+# 就是 `409 cannot discard in phase 2/3/4/5`（111 次出牌 phase 拒绝与它一一对应）；
+# 另有 89 次中局代打。于是这个"救援机制"实际上是一台**稳定产出废 POST 的机器**。
+#
+# 为什么：`_open_window` 早在 Phase 2.1 就拿 `recv` 当锚了（碰/吃窗），
+# **可出牌兜底表一直没跟上** —— `delay = W − safety` 是从"我们现在才知道"起算的，
+# 而服务端的 3s 是从**它把牌发出去**那一刻起算的，两者差一整个摄入延迟 `L`。
+# 定时器实际在 `ts + L + W − L_p90 − P − 0.15` 开火，要落在窗内需 **`L ≤ L_p90 + 0.15`**
+# ⇒ 摄入延迟的尾部（R7 实测 `L` p50=360ms / p90=1256ms / **max=7857ms**）必然打空。
+# 更糟的是前 8 次摸牌样本不足、`safety` 退回盲猜的 1.2 —— 那一段无一例外全打空。
+#
+# 改法：这次摸牌的 `ts` 我们已经有了（`_lat_draw_ts`），`ArrivalProbe` 也早就把
+# "服务器 ts + 时钟偏移"的数学实现好了（它的 docstring 明说给调用方复用）。
+# 于是 `已流逝 L` 直接量出来，`delay = W − P − margin − L`：
+# `L` 小 ⇒ 和今天差不多；`L` 逼近窗长 ⇒ 立刻开火（那正是最该抢的一手）；
+# `L` 已经超过窗长 ⇒ **窗已经没了，这一枪必空，干脆不发**（省一次 POST + 一次 429）。
+# `HZ_DISCARD_ANCHOR=0` 精确恢复今日行为（`delay = max(0.2, W − safety)`）。
+_DISCARD_ANCHOR = os.environ.get("HZ_DISCARD_ANCHOR", "1") != "0"
+# 锚定模式下 `delay` 的下限：别把"留给策略决策"的时间也一起抢掉。
+# 走到兜底说明策略那条路已经悬了，但仍给它这最后一点时间（策略正常时几百毫秒就出结果）。
+_DISCARD_MIN_DELAY = float(os.environ.get("HZ_DISCARD_MIN_DELAY", "0.12"))
+# POST 预算的兜底估计（秒），仅在 `_post_rt_ms` 样本不足 8 条时使用。
+_DISCARD_POST_EST = float(os.environ.get("HZ_DISCARD_POST_EST", "0.35"))
 # 合并短拉的等待窗（毫秒，Phase 1.4）。**默认 0 = 现状**，一个字节的行为都不改。
 #
 # 为什么需要它：R1（M=10）实测 GET 8135 次 / 事件 16396 条 ⇒ **每次拉取只带回 2.0 个事件**，
@@ -366,6 +391,9 @@ class GamePlayer:
             enabled=os.environ.get("HZ_LATENCY_PROBE", "1") != "0")
         self._lat_draw_ts = None       # 自家最近一次摸牌事件的 ts（秒）
         self._lat_win_ts = None        # 最近一次开响应窗那张弃牌事件的 ts（秒）
+        # ★ 本次摸牌的**实测摄入延迟**（毫秒，服务器 ts 侧量出来的；见 `_arm_discard_timer`）。
+        #   `None` = 没有可信样本（不是 0！0 会被当成"一点都没晚"，正是旧的误判）。
+        self._cur_draw_lag_ms: float | None = None
         # Phase 2.3：兜底 safety 的实测样本（只留最近若干条，够估分位就够）
         self._draw_lag_ms: collections.deque[float] = collections.deque(maxlen=64)
         self._post_rt_ms: collections.deque[float] = collections.deque(maxlen=64)
@@ -509,13 +537,19 @@ class GamePlayer:
         except Exception:  # noqa: BLE001 配置异常不该打死出牌
             return 3.0
 
-    def _arm_discard_timer(self):
+    def _arm_discard_timer(self, lag_ms: float | None = None):
         """轮到我出牌时挂上兜底定时器（窗口将尽仍未提交 → 自己抢着打）。
 
         为什么必须有：服务端超时后是**摸切**——打刚摸的那张。摸到的是财神（白）时，
         这一手等于白送一张财神。实测房 `a_f7da20bbc114_r1_b1_t0` 第 3 局第一手就是这么丢的：
         决策已完成（447ms），但提交被我加的链路闸压了 4 秒 → 409 → 服务端代打打掉了刚摸的白。
         我们能控制的只有"按时把牌交出去"；交不出去，打哪张就永远由服务端说了算。
+
+        `lag_ms` = **本次摸牌已经流逝掉的摄入延迟**（毫秒）。锚定模式（`_DISCARD_ANCHOR`，
+        默认开）下它是 `delay` 的起点修正：服务端的窗从**发牌那一刻**起算，我们却在 `L`
+        之后才开始数 —— 不扣掉它，兜底就系统性晚 `L` 开火（R7：105 次里 59 次必吃 409）。
+        调用方（`_apply_events` 的自家 `tile_drawn`）把探针算出的 `_lag` 直接传进来；
+        `None` 时退化为"从本批到达时刻起算"（副露后补出牌那条路径没有摸牌事件）。
         """
         if self._closed:
             return
@@ -523,8 +557,42 @@ class GamePlayer:
         if t and not t.done() and t is not asyncio.current_task():
             t.cancel()
         self._discard_owed = True            # ★ 显式记"我还欠一次出牌"（见 `_discard_after`）
-        delay = max(0.2, self._discard_window() - self._discard_safety())
-        self._discard_task = asyncio.create_task(self._discard_after(delay))
+        w = self._discard_window()
+        if not _DISCARD_ANCHOR:
+            # 恢复今日行为：从"现在"起算，扣历史 p90。一个字节都不改。
+            self._discard_task = asyncio.create_task(
+                self._discard_after(max(0.2, w - self._discard_safety())))
+            return
+        lag = lag_ms
+        if lag is None:
+            # 无摸牌事件（副露后补出牌）：只能拿本批到达时刻当**下界**
+            # （不含单程网络时间）——偏乐观，但有 `_discard_post_budget` 的 margin 兜着。
+            lag = ((time.monotonic() - self._t_batch_recv) * 1000.0
+                   if self._t_batch_recv is not None else 0.0)
+        budget = w - self._discard_post_budget()      # 从服务器 ts 起算，还能用的秒数
+        delay = budget - lag / 1000.0
+        if delay < 0:
+            # 窗**已经**过去了：这一枪必空。R7 实测这类占兜底自出的 56%
+            # （服务端回执恒为 `cannot discard in phase N`），只白送一次 POST + 一次 429
+            # ——而 429 恰好在最不该有的时刻加剧拥塞。不打，并留一条可 grep 的记录。
+            self._discard_owed = False
+            log.warning("[%s] %s 兜底自出放弃：摄入延迟 %.0fms 已超过出牌窗 %.1fs"
+                        "（预算剩 %.1fs）—— 已注定超窗，不发这一次必空的 POST",
+                        self.cfg.role, self.gid, lag, w, delay)
+            return
+        self._discard_task = asyncio.create_task(
+            self._discard_after(max(_DISCARD_MIN_DELAY, delay)))
+
+    def _discard_post_budget(self) -> float:
+        """交牌出去要花的秒数（**只含 POST**，不含摄入延迟 —— 后者由锚点单独扣）。
+
+        锚定模式下摄入延迟是**实测**的，不再需要按 p90 预留来对冲它 ⇒ 这里只留
+        `POST + margin`。样本不足时用 `_DISCARD_POST_EST`（不从 1.2 起跳：
+        那是"L 也一起预留"的旧口径，会把策略思考时间白白吃掉）。
+        """
+        if len(self._post_rt_ms) >= 8:
+            return _pct(self._post_rt_ms, 0.50) / 1000.0 + 0.15
+        return _DISCARD_POST_EST
 
     def _discard_safety(self) -> float:
         """兜底定时器要比窗口早多少秒触发（Phase 2.3，按实测标定）。
@@ -1143,6 +1211,11 @@ class GamePlayer:
             if _lag is not None and etype == "tile_drawn" and seat == self.seat:
                 # Phase 2.3 的 `L` 样本：**自家摸牌**的摄入延迟（正是吃掉出牌窗的那一段）。
                 self._draw_lag_ms.append(_lag)
+                # ★ 本次摸牌的实测延迟，供兜底定时器扣起点（见 `_arm_discard_timer`）。
+                #   再加上"本批到达 → 处理到这一条"的批内耗时：`_lag` 量到的是**批到达**为止，
+                #   而我们是在批内更晚的时刻才挂表的。这段通常只有几十毫秒，但既然是白算的，
+                #   就没理由留给它一个系统性偏乐观的误差。
+                self._cur_draw_lag_ms = _lag + max(0.0, _now_ev - _recv) * 1000.0
             # 牌墙消耗量（活墙的本地递减；只认**可见**事件，见 `wall_delta`）。
             # 每 `_WALL_RESYNC_DRAWS` 张消耗就拉一次全量快照重锚（低频，防 429 + 校正漂移）。
             _wd = wall_delta(ev)
@@ -1173,7 +1246,7 @@ class GamePlayer:
                     self._own_draw_pending += 1          # 这张还没进 consumed（见其定义处）
                     self._pending_draw = True
                     self._pending_since = time.monotonic()   # 本轮摸牌待行动起点
-                    self._arm_discard_timer()                # ★ 兜底：绝不把出牌权让给服务端
+                    self._arm_discard_timer(self._cur_draw_lag_ms)  # ★ 兜底：绝不把出牌权让给服务端
                     self._rec_draw_self(tile)
             elif etype == "tile_discarded":
                 if tile:
