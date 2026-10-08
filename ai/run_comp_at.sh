@@ -49,7 +49,12 @@ fi
 nohup /usr/bin/caffeinate -dims bash -c "
   sleep $secs
   cd '$PWD' || exit 1
-  if pgrep -f run_comp.sh >/dev/null 2>&1; then
+  # ⚠️ 这里必须写成 [r]un_comp.sh（括号技巧）。本脚本自己就是 caffeinate -dims bash -c \"…\"，
+  #    而 pgrep -f 匹配的是**整条命令行**——脚本正文里就含 run_comp.sh 这串字，于是它命中的
+  #    永远是自己、判定「已在跑」直接退出：**从来没真正启动过 bot**（2026-10-08 实测，
+  #    15:00 的定时器确实触发了、日志也写了「已在跑 → 跳过」，而当时没有任何 bot 在跑）。
+  #    写成 [r]un_comp.sh 后，正则不再匹配自身那份字面文本，但仍能匹配真的 run_comp.sh 进程。
+  if pgrep -f '[r]un_comp.sh' >/dev/null 2>&1; then
     echo \"\$(date '+%F %T') 到点，但 run_comp.sh 已在跑 → 跳过（不重复起）\" >> '$LOG'
     exit 0
   fi
