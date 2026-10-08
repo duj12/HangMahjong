@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 
 from hzbot.config import KNOWN_GUIDE_VERSION, PlayerConfig
 from hzbot.net.game_loop import GamePlayer
@@ -33,6 +34,24 @@ def _transient_api_error(e: ApiError) -> bool:
     return e.status >= 500 or e.status == 429
 
 
+# 服务端**配置/资格类**硬错（403）—— 重试解决不了，但**更不能抛**：抛出去 = 进程退出 =
+# `run_comp.sh` 8s 重启 = 十桌全断线重连 + 日志刷满 traceback（`TOURNAMENT_GONE` 那次就是这么
+# 烧掉开赛三分钟的）。这类要的是**长退避 + 可执行的日志**，不是高频重试。
+# 两条都出自指南 v35 的 BREAKING 清单，与 `TOURNAMENT_GONE` 并列 —— 同样「必须看 body 的 code 判型」：
+#   · `FEATURE_DISABLED`        —— 管理页「设置」把自由匹配/测试房关了，**管理员可能再打开**；
+#   · `PORTAL_BINDING_REQUIRED` —— 令牌不是门户绑定的，**要人换令牌**才可能恢复。
+HARD_ERROR_HINT = {
+    "FEATURE_DISABLED": "管理页「设置」关掉了自由匹配/测试房 —— 等管理员打开才可能恢复",
+    "PORTAL_BINDING_REQUIRED": "令牌不是门户绑定的 —— 需要从门户重新取令牌，重试不会自己好",
+}
+# 长退避秒数。默认 300s：既不空转刷栈，又留了「管理员改回来」的恢复窗口。
+HARD_BACKOFF = float(os.environ.get("HZ_HARD_ERR_BACKOFF", "300"))
+
+
+def _hard_api_error(e: ApiError) -> bool:
+    return e.status == 403 and e.code in HARD_ERROR_HINT
+
+
 class ApiExit(Exception):
     """锦标赛终态（finished/closed/void）或确认淘汰。"""
 
@@ -44,6 +63,30 @@ class TournamentBot:
         self.policy = policy
         self._done_games: set[str] = set()
         self._fails: dict[str, int] = {}   # 单桌异常重试计数（supervise_tables 用）
+
+    async def _retry_or_raise(self, e: ApiError, what: str) -> None:
+        """把一次 `ApiError` 分三档 —— 抛出去 = 进程退出 = `run_comp.sh` 8s 重启 = 十桌全断线，
+        所以只有**真没法继续**的情况才允许走到 `raise`：
+
+          * **瞬断**（`_transient_api_error`）→ 2s 重试，静默恢复；
+          * **硬错**（403 且 code 在 `HARD_ERROR_HINT`）→ **长退避 + 可执行日志**，
+            不刷栈、不空转，也不放弃（管理员可能改回来 / 令牌可能被换上）；
+          * **其它** → 照抛（真没法继续的事，让人看见）。
+
+        ⚠️ 第三档必须写 `raise e` 而**不是裸 `raise`**：裸 `raise` 重抛的是**当前帧**的
+        "正在处理的异常"，而这里是**另一个协程帧**（调用点虽在 `except` 里，但异常态不随
+        `await` 传进来）⇒ 实测会变成 `RuntimeError: No active exception to reraise`，
+        把真正的错因（400/401 之类）盖掉。单测 `RetryOrRaiseTest` 就是钉这个的。
+        """
+        if _hard_api_error(e):
+            log.error("[%s] %s 被服务端拒绝（%s）：%s。%.0fs 后再探一次 —— 期间不进任何对局",
+                      self.cfg.role, what, e, HARD_ERROR_HINT.get(e.code, ""), HARD_BACKOFF)
+            await asyncio.sleep(HARD_BACKOFF)
+            return
+        if not _transient_api_error(e):
+            raise e
+        log.warning("[%s] %s 暂时不可达（%s），2s 后重试", self.cfg.role, what, e)
+        await asyncio.sleep(2.0)
 
     async def run(self):
         await self._check_guide_version()
@@ -63,10 +106,7 @@ class TournamentBot:
             try:
                 t = await self._tournament()
             except ApiError as e:
-                if not _transient_api_error(e):
-                    raise
-                log.warning("[%s] 赛事状态暂时不可达（%s），2s 后重试", self.cfg.role, e)
-                await asyncio.sleep(2.0)
+                await self._retry_or_raise(e, "赛事状态")
                 continue
             status = t["status"]
             log.info("[%s] status=%s %s", self.cfg.role, status, (t.get("stage") or {}).get("name", ""))
@@ -161,10 +201,7 @@ class TournamentBot:
                 act = await self._active_games()
             except ApiError as e:
                 # 打到一半的瞬断不能掀掉整局：这里抛出去 = 进程退出 = 10 桌全断线重连。
-                if not _transient_api_error(e):
-                    raise
-                log.warning("[%s] 活跃场列表暂时不可达（%s），2s 后重试", self.cfg.role, e)
-                await asyncio.sleep(2.0)
+                await self._retry_or_raise(e, "活跃场列表")
                 continue
             new = [g for g in act if g not in self._done_games]
             if not new:

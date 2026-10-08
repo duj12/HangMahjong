@@ -11,7 +11,23 @@ from pathlib import Path
 
 # 接入指南版本自检：本 bot 开发时对应的服务器指南版本。
 # v11 起 state 轮询 8/s→16/s；v12 新增 SSE notify（非必需）。启动比对发现 BREAKING 即告警。
-KNOWN_GUIDE_VERSION = 12
+#
+# ★ v12 → v35（2026-10-08）：比赛当天（15:42）服务端已在 v35，日志里刷了整整一场的 BREAKING 告警。
+#   **六条已逐条核过**，v35 没有我们没实现的东西：
+#     ① `404 TOURNAMENT_GONE` 与 `TOURNAMENT_NOT_FOUND` 共用 404、必须看 body 的 code 判型
+#        → 已实现（`lifecycle._transient_api_error`，提交 `52dd9e5`；比赛场实测吞掉 24 次瞬断）。
+#     ② 全服功能开关（关掉后 `/api/match`、建测试房、test 房重开一律 `403 FEATURE_DISABLED`）
+#        → 已按**硬错**处理（`lifecycle._hard_api_error`：长退避 + 可执行日志，不刷栈不空转）。
+#     ③ 服务端补齐「吃最多 2 摊」校验（第 3 次 chi 被拒）→ **本就是我们既有纪律**
+#        （`strategy/claim.py` 每条 chi 路径都带 `ctx.chi_count < 2`），无需改动。
+#     ④ 删除 `POST /api/users`；存量非门户绑定令牌在 `/api/match` 与正式赛 register 上
+#        返回 `403 PORTAL_BINDING_REQUIRED` → 同上按**硬错**处理。
+#     ⑤ `/api/match` 服务默认房配置 M=1/Rounds=2 → **M=10/Rounds=8**（正是我们在用的口径）——
+#        我们一直**显式**传 M，且 `main_free.py` 记着显式值必须 ≥ 服务默认，10 ≥ 10 仍成立。
+#     ⑥ 分桌机制修复（报名=意向；分桌实到 = 开赛时刻「已确认 ∧ 在线」者，按实到降档、<4 作废）
+#        → 与观测一致（10 桌），无需改动。
+#   再升版本时**照样要逐条读完再改这个数**——它的唯一作用就是逼我们读。
+KNOWN_GUIDE_VERSION = 35
 
 DEFAULT_SERVER = os.environ.get("HZ_SERVER", "https://10.240.169.190:18080")
 AI_DIR = Path(__file__).resolve().parent.parent
