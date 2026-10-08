@@ -4,8 +4,9 @@
 #   ① 软停自由对战：找出在跑的 `run_free_forever.sh`，只 `touch` 它日志目录里的 STOP，
 #      然后等它本轮收工。为什么必须先停：两者共用 `comp_token.txt`，且服务端 16/s 墙是
 #      **per-user 聚合**，并存会互相挤额度（2026-10-08 R6 实测两个进程同轮 = 整轮数字作废）。
-#   ② 等令牌就位：轮询 `comp_token.txt`，直到里面有正式令牌。拿到令牌**粘进去即可**，
-#      不用再碰排程、也不用重开定时器。
+#   ② 等令牌就位：轮询 `comp_token.txt`，直到里面的令牌**被服务端绑到赛事**（查 `/api/me`
+#      的 `tournament_id`；只看格式不够 —— 全局令牌格式一模一样，见 `token_not_scoped`）。
+#      拿到令牌**粘进去即可**，不用再碰排程、也不用重开定时器。
 #   ③ 起 `run_comp.sh`（先查 `[r]un_comp.sh`，避免重复起）。
 #
 # 环境变量（都有默认，cron 不设也能跑）：
@@ -25,6 +26,7 @@ set -u
 cd "$(dirname "$0")" || exit 1
 
 TOKEN_PATH="${COMP_TOKEN:-comp_token.txt}"
+SERVER_BASE="${HZ_SERVER:-https://10.240.169.190:18080}"
 POLICY_NAME="${COMP_POLICY:-smart8}"
 FREE_WAIT_S="${FREE_WAIT_S:-1800}"
 WAIT_LIMIT_S="${WAIT_LIMIT_S:-21600}"
@@ -56,6 +58,41 @@ token_problem() {
   fi
   if [ "${#t}" -lt 20 ]; then echo "长度只有 ${#t}，不像令牌"; return; fi
   return 0
+}
+
+# 令牌是否**已被服务端绑到赛事**：无输出 = 已绑定（可以进场），有输出 = 还不能用的原因。
+#
+# ★ 为什么必须单查一次（2026-10-08 自查发现的缺口）：`token_problem` **只看格式**，
+#   而「全局令牌」与「赛令牌」**格式完全一样**（都是 64 字节纯 ASCII）⇒ 若到点时文件里
+#   还是全局令牌，脚本会照样起 `run_comp.sh`，bot 拿着错令牌每 30s 打一次
+#   「令牌未绑定锦标赛」**永久空转**（`lifecycle.run` 是故意不退出、原地等的）。
+#   更要命的是：此后往文件里粘正式令牌**接不上** —— `run_comp.sh` 把令牌作为 `--token`
+#   传进内层进程，**只有内层进程退出才会重读文件**（run_comp.sh:51-54），而它在空转时
+#   压根不退出 ⇒ **可能整场缺席**。
+#   ⇒ 「等令牌」必须以**服务端亲口说绑上了**为准，不能只看格式。
+token_not_scoped() {
+  local t
+  t="$(tr -d ' \t\n\r' < "$TOKEN_PATH" 2>/dev/null || true)"
+  if [ -z "$t" ]; then echo "令牌文件为空"; return; fi
+  TOKEN="$t" SERVER_BASE="$SERVER_BASE" /usr/bin/python3 - <<'PY'
+import json, os, ssl, sys, urllib.request
+req = urllib.request.Request(
+    os.environ["SERVER_BASE"].rstrip("/") + "/api/me",
+    headers={"Authorization": "Bearer " + os.environ["TOKEN"]})
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+try:
+    with urllib.request.urlopen(req, timeout=15, context=ctx) as r:
+        d = json.load(r)
+except Exception as e:                      # noqa: BLE001
+    print(f"查 /api/me 失败（{type(e).__name__}）")
+    sys.exit(1)
+if d.get("tournament_id"):
+    sys.exit(0)                             # 已绑定 ⇒ 不输出任何东西
+print("令牌未绑定赛事（/api/me 的 tournament_id 为空 ⇒ 这还是自由对战用的全局令牌）")
+sys.exit(1)
+PY
 }
 
 # 在跑的 run_free_forever.sh 的日志目录（绝对路径，一行一个）。用 python 解析 `ps`，
@@ -139,7 +176,9 @@ fi
 say "② 等令牌就位：把正式令牌粘进 $TOKEN_PATH 即可（本脚本自己会接上）"
 waited=0
 while :; do
+  # 两道：先看格式（本地、快），再看**服务端是否已把令牌绑到赛事**（见 token_not_scoped 的说明）。
   reason="$(token_problem)"
+  [ -z "$reason" ] && reason="$(token_not_scoped)"
   [ -z "$reason" ] && break
   say "   还没好：${reason}（已等 ${waited}s）"
   if [ "$waited" -ge "$WAIT_LIMIT_S" ]; then
@@ -150,7 +189,7 @@ while :; do
   sleep 30
   waited=$(( waited + 30 ))
 done
-say "   ✅ 令牌就位（长度 $(tr -d ' \t\n\r' < "$TOKEN_PATH" | wc -c | tr -d ' ') 字节）"
+say "   ✅ 令牌就位：已绑定赛事（长度 $(tr -d ' \t\n\r' < "$TOKEN_PATH" | wc -c | tr -d ' ') 字节）"
 
 # ---- ③ 起比赛 ----
 if [ "$DRY_RUN" = "1" ]; then say "[DRY_RUN] 到这里才会启动 ./run_comp.sh"; exit 0; fi
