@@ -134,15 +134,38 @@ except Exception:
 }
 
 # 返回 0=可开局；1=网络不通（退避重试）；2=令牌无效（该退出）
+#
+# ★ 除了 401/403，还要拦「**已绑定赛事**的令牌」。`/api/me` 对它是 **200**，只看状态码会放行，
+#   但 `main_free.py` 会 SystemExit（"这是报名令牌…自由对战需全局 token"）⇒ 外层 forever
+#   循环每轮重启一次、日志刷满，还和正赛共用一个 16/s 桶（见 [[feedback-no-leftover-runner]]）。
+#   2026-10-08 晚：`comp_token.txt` 已换成 10-10 正赛令牌（绑定 `t_48e77f5778b7`），
+#   这个坑从"理论"变成了"**默认路径**"—— 自由对战请显式给全局令牌：
+#     TOKEN_FILE=comp_token.txt.bak.global_20261008 ./run_free_forever.sh <logdir>
 probe() {
-  local code
-  code=$(curl -sk -m 10 -o /dev/null -w '%{http_code}' \
+  local code body rc
+  body=$(mktemp)
+  code=$(curl -sk -m 10 -o "$body" -w '%{http_code}' \
           -H "Authorization: Bearer $(_token)" "$SERVER/api/me" 2>/dev/null)
   case "$code" in
-    200) return 0 ;;
-    401|403) echo "令牌无效（HTTP ${code}）——请更新 $TOKEN_FILE" >&2; return 2 ;;
-    *) return 1 ;;
+    200)
+      # 令牌绑了赛事 ⇒ 不是自由对战用的令牌（判据与 hzbot/main_free.py:48 一致）。
+      #   python 退出 0 = **未绑定**（可用）；非 0 = 已绑定（不可用）。
+      if /usr/bin/python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(1 if (d.get("tournament_id") or "") else 0)
+' "$body" 2>/dev/null; then
+        rc=0
+      else
+        echo "令牌已绑定赛事（$TOKEN_FILE 是正赛令牌）——自由对战需全局令牌" >&2
+        rc=2
+      fi
+      ;;
+    401|403) echo "令牌无效（HTTP ${code}）——请更新 $TOKEN_FILE" >&2; rc=2 ;;
+    *) rc=1 ;;
   esac
+  rm -f "$body"
+  return "$rc"
 }
 
 # 跑一轮会话，带看门狗。日志超过 STALL_SECS 秒没增长就杀掉重开。
