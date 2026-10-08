@@ -673,37 +673,54 @@ class FinalRoundDrainTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p.hand, self._WIN + ["1w"])         # 手牌没被动
 
 
-class SseDefaultTest(unittest.TestCase):
-    """SSE 摄入默认开（2026-09-12）。
+class IngestModeDefaultTest(unittest.TestCase):
+    """摄入模式默认值（2026-10-08 翻转；旧约定见 git 历史）。
 
-    实测 A/B：碰成率 65%→84%、吃 95%→98%；`GET_bucket` 689→123ms、
-    `GET_net` 12→212ms（长轮询不再"永远有积压"=不再落后）、`apply` p90 1279→1ms。
-    依据门户 §2.3：`/notify` 不占 state 的 16/s 额度、每用户并发连接 ≤32。
+    **默认 = 纯长轮询**（`HZ_LONGPOLL=1`）：门户 §2.1 把 `/notify` 写成**可选**的信号通道，
+    而 `/state` 的长轮询"在发牌那一刻被唤醒并下发新局快照、轮询循环无需任何改动" ⇒
+    平台本来就是按"一条长轮询挂一桌"设计的（v11：M=10-11 桌需求 ≈13.4/s，16/s 下全覆盖）。
+    SSE 那条路的代价是把内容推后了一跳，而这一跳正好吃在 1s 的开窗事件上。
+
+    这里锁住的是**三条契约**：默认长轮询 / 能一键回到 SSE / 回退臂的语义不变。
     """
 
-    def _mk(self, env=None):
-        """按给定环境构造一个 GamePlayer（env=None 表示确保 HZ_SSE_INGEST 未设置）。"""
+    def _mk(self, longpoll=None, sse=None):
+        """构造一个 GamePlayer；参数为 None 表示把对应环境变量**清掉**（= 用出厂默认）。"""
         import os
         from types import SimpleNamespace
         cfg = SimpleNamespace(role="测", rules={"config": {"M": 2}})
-        old = os.environ.get("HZ_SSE_INGEST")
-        if env is None:
-            os.environ.pop("HZ_SSE_INGEST", None)
-        else:
-            os.environ["HZ_SSE_INGEST"] = env
+        keys = {"HZ_LONGPOLL": longpoll, "HZ_SSE_INGEST": sse}
+        old = {k: os.environ.get(k) for k in keys}
+        for k, v in keys.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         try:
             return GamePlayer(FakeClient(), "g1", HzPolicy(), cfg)
         finally:
-            if old is None:
-                os.environ.pop("HZ_SSE_INGEST", None)
-            else:
-                os.environ["HZ_SSE_INGEST"] = old
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
-    def test_sse_ingest_on_by_default(self):
-        self.assertTrue(self._mk()._sse_ingest)
+    def test_default_is_longpoll_not_sse(self):
+        p = self._mk()
+        self.assertTrue(p._longpoll)
+        self.assertFalse(p._sse_ingest)
 
-    def test_can_opt_out_with_env(self):
-        self.assertFalse(self._mk(env="0")._sse_ingest)
+    def test_can_opt_back_into_sse(self):
+        """`HZ_LONGPOLL=0` 必须**完整**回到 SSE 那条路（含 notify 任务与短拉）。"""
+        p = self._mk(longpoll="0")
+        self.assertFalse(p._longpoll)
+        self.assertTrue(p._sse_ingest)
+
+    def test_can_turn_sse_ingest_off_inside_legacy_path(self):
+        """回退臂里 `HZ_SSE_INGEST=0` 的旧语义不变（给 R2/R3/R7g 的对拍留门）。"""
+        p = self._mk(longpoll="0", sse="0")
+        self.assertFalse(p._longpoll)
+        self.assertFalse(p._sse_ingest)
 
 
 class ProbeLogTest(unittest.TestCase):

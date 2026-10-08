@@ -48,6 +48,7 @@ def _mk_client(conc: int, delay=0.05):
     c = H.Client.__new__(H.Client)          # 不走 __init__（避免真建 httpx/令牌）
     c._client = _StubHTTP(delay)
     c._conc = asyncio.Semaphore(conc)
+    c._hang = asyncio.Semaphore(24)          # 挂起的长轮询专用额度（2026-10-08）
     c._probes = {}                           # 分段探针容器（http._probe 用）
     c._tok_lock = asyncio.Lock()
     c._tokens = 10 ** 6                      # 令牌桶给足，隔离出"并发闸"这一个变量
@@ -672,3 +673,62 @@ class NetSplitTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ReadTimeout", errs[0], "失败键要带异常类型，才分得清超时与连接错")
         self.assertNotIn("GET_net[state.short]", c._probes,
                          "失败样本不许混进成功行 —— 否则分位数被截断在成功的最大值上")
+
+
+class HangSlotTest(unittest.IsolatedAsyncioTestCase):
+    """挂起的长轮询**单独一条额度**（2026-10-08，门户 §2.1 的纯长轮询路线）。
+
+    为什么需要它：`_conc`（默认 10）是"**在飞干活**"的并发闸，而 10 张桌各挂一条长轮询
+    正好把它占满 ⇒ 快照 / cursor 补拉 / 任何别的 GET 全排到后面（R2/R3 那两轮长轮询臂的
+    指标变差被记到"长轮询"头上，其实是并发槽被自己占满）。门户 §2.3 允许**每用户 32 条
+    并发挂起**，且挂起期间不占 CPU、不发字节 ⇒ 给一条独立宽闸，并在桶上走**严格档**。
+    """
+
+    async def test_hang_does_not_wait_on_the_in_flight_gate(self):
+        c = _mk_client(conc=1)
+        await c._conc.acquire()               # 唯一的"在飞"槽位被占死
+        try:
+            t0 = time.monotonic()
+            r = await c.request("GET", "/api/games/g/state?seq=1", timeout=45.0,
+                                priority="hang")
+            dt = time.monotonic() - t0
+        finally:
+            c._conc.release()
+        self.assertEqual(r, {"ok": True})
+        self.assertLess(dt, 0.30, f"长轮询被 `_conc` 挡住了 {dt:.2f}s —— 那正是要修的")
+
+    async def test_hang_still_bounded_by_its_own_budget(self):
+        """独立额度 ≠ 无限：`_hang` 自己也要能挡住超额挂起（防泄漏刷连接）。"""
+        c = _mk_client(conc=4)
+        c._hang = asyncio.Semaphore(1)
+        await c._hang.acquire()
+        task = asyncio.create_task(
+            c.request("GET", "/api/games/g/state?seq=1", timeout=45.0, priority="hang"))
+        await asyncio.sleep(0.2)
+        self.assertFalse(task.done(), "`_hang` 用满时该等，不该绕过自己的闸")
+        c._hang.release()
+        await task
+
+    async def test_hang_waits_for_a_real_token_instead_of_over_issuing(self):
+        """桶空时：`hot` 有界超发（首发等 150ms 就走），`hang` **老实等真令牌**。
+
+        理由：长轮询本来就在等事件，等令牌这段**零成本**；超发只会把请求打进墙换成 429，
+        而每次 429 重试又要再取一次令牌 ⇒ 把「桶取用率」推高（R2/R3：15.96 / 19.35）。
+        """
+        c = _mk_client(conc=4)
+        with mock.patch.object(H, "TOTAL_RPS", 0.5), \
+             mock.patch.object(H, "HOT_WAIT", 0.05):
+            c._hot_tokens = 0.0
+            c._hot_last = time.monotonic()
+            t0 = time.monotonic()
+            await c.request("GET", "/api/games/g/state?seq=1", timeout=1.5, priority="hot")
+            self.assertLess(time.monotonic() - t0, 0.3, "hot 首发那一次仍应有界超发")
+            c._hot_tokens = 0.0
+            c._hot_last = time.monotonic()
+            task = asyncio.create_task(
+                c.request("GET", "/api/games/g/state?seq=2", timeout=45.0, priority="hang"))
+            await asyncio.sleep(0.3)
+            self.assertFalse(task.done(), "长轮询超发了：桶空时它必须等真令牌")
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task

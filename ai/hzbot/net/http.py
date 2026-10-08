@@ -29,10 +29,22 @@ _GAME_IN_PATH = re.compile(r"/api/games/([at]_[0-9a-f]{12})")
 # 令牌桶速率。**门户 §2.3 配额表**（权威）：state 轮询 16 次/秒、每用户并发挂起轮询 ≤32、
 # 自动匹配 10 次/分。曾经这里写 10、"并发上限 ~8"——那是**旧架构下的经验推断**，不是门户规定；
 # 按门户我们可以用满 16/s（留一点余量取 15），且 10 条长轮询远在 32 并发之内。
-TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "15"))
+# ★ 2026-10-08：桶参数**按摄入模式分别标定**（`HZ_LONGPOLL`，见 game_loop）。
+#   长轮询模式：每次返回都**自带内容** ⇒ 需求量 ≈ 事件率。门户 v11 原文就是按这个形状算的
+#   ——「M=10-11 桌事件驱动 bot 需求 ≈10×事件率 1.34/s ≈ **13.4/s**，16/s 下全覆盖」
+#   ⇒ 取平台口径上限 16，把余量用满（旧默认 15 是 SSE 形状下标定的）。
+#   SSE 模式（回退）：需求 10.47/s + 第二跳，维持 15 不动，保住 R0–R14 选出来的那个点。
+_LONGPOLL_MODE = os.environ.get("HZ_LONGPOLL", "1") != "0"
+TOTAL_RPS = float(os.environ.get("HZ_TOTAL_RPS", "16" if _LONGPOLL_MODE else "15"))
 # 2026-09-12 M10 专项：并发 6→10（10 桌各挂一条长轮询，6 个槽位意味着永远有 4 桌在排队）。
 # 速率同步 10→12：10 桌 × ~1 轮询/s 恰好占满 10/s，零余量；不提则测试结果会被令牌桶掩盖。
-TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "1"))
+# ★ 2026-10-08：桶容量（突发额度）。**默认 1 = 任何时候最多攒 1 个令牌**，含义是
+#   "任何同拍突发都被串行化"——10 桌在事件到达的同一瞬间一起重挂长轮询，最后一条要等
+#   ~0.56s 才发得出去，而它在等的正是**下一个 1s 窗口**。
+#   长轮询模式下重挂是天然同拍的（10 桌各自 poll 返回即重挂），所以给容量：6 个令牌
+#   ⇒ 10 条同拍里 6 条立即走、4 条最多等 0.25s，长期均值仍被 `TOTAL_RPS` 卡住。
+#   ⚠️ 这是**本次要标定的第一个参数**：若 429/s 随容量上升，说明服务端对突发敏感，回落到 1~2。
+TOTAL_BURST = float(os.environ.get("HZ_TOTAL_BURST", "6" if _LONGPOLL_MODE else "1"))
 # ---- 分层令牌桶（2026-10-07 Phase 1.2；同日由 R1/R2/R2b/R3 四臂实测定稿）----
 # 四条臂（M=10 测试房，同一房同一指标）：
 #   R1  严格 15/s            p99 1651ms · 超窗 11.9% · 代打 24 · 429 1132
@@ -97,6 +109,12 @@ STRICT_TOKENS = os.environ.get("HZ_STRICT_TOKENS", "0") != "0"
 # 每次退避 sleep 1s，反而把摄入拖慢）。默认 6——配合下方 SSE 驱动摄入（不再常挂长轮询）时
 # 根本用不满；HZ_MAX_CONC 可调。
 MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "10"))   # 门户 §2.3：并发挂起轮询 ≤32
+# ★ 2026-10-08：**挂起的长轮询单独一条额度**，不吃 `_conc`。
+#   门户 §2.3 明写「每用户并发挂起轮询 ≤32」，而 `_conc` 本意是"在飞干活"的闸（默认 10）
+#   —— 10 张桌各挂一条长轮询就把它占满，于是快照 / cursor 补拉 / 任何别的 GET 全排到后面
+#   （R2/R3 那两轮长轮询臂的错误归因就在这：指标变差被记到"长轮询"头上，其实是并发槽被自己占满）。
+#   挂起期间不占 CPU、不发字节（服务端不推就不动）⇒ 给它一条独立的宽闸。
+HANG_CONC = int(os.environ.get("HZ_HANG_CONC", "24"))
 # 动作 POST 为并发槽位最多等多久（秒）。见 request() 里的说明：绝不为槽位久等。
 ACT_CONC_WAIT = float(os.environ.get("HZ_ACT_CONC_WAIT", "0.15"))
 # 动作 POST 吃到 429 后的退避（秒）。服务端给的建议退避是 1s，但碰/吃窗口只有 1s
@@ -270,6 +288,7 @@ class Client:
         self.clock = ClockEstimator()
         self._tok_lock = asyncio.Lock()
         self._conc = asyncio.Semaphore(MAX_CONC)   # 并发在飞上限（服务端 >~8 即 429）
+        self._hang = asyncio.Semaphore(HANG_CONC)  # 挂起的长轮询**专用**额度（不吃 _conc）
         self._sse_slots = asyncio.Semaphore(MAX_SSE)   # SSE 流槽位（治泄漏任务刷连接）
         self._sse_live = 0                             # 当前活着的 SSE 流数（探针/告警用）
         # 链路级共享退避（见 `_note_link_fail`）
@@ -413,6 +432,13 @@ class Client:
             # ★ 两道闸：先 bg 自己的天花板，再主桶。顺序不能反 —— 反过来会先扣掉一个主桶
             #   令牌再干等 bg，等于 bg 排队时白占着主桶额度（正是要修的那类浪费）。
             await self._acquire_one("bg", BG_RPS, None, False)
+            return await self._acquire_one("hot", TOTAL_RPS, None, False)
+        if prio == "hang":
+            # ★ 2026-10-08：**挂起的长轮询走严格档**（不超发）。两条理由：
+            #   ① 它本来就在等事件，等令牌这段时间**零成本**（不像短拉那样是在吃掉一个 1s 窗口）；
+            #   ② 超发只会把请求打进服务端墙换成 429，而每次 429 重试又要再取一次令牌
+            #      ⇒ 把「桶取用率」推高（R2/R3 实测 15.96 / 19.35，SSE 臂才 10.47）。
+            #   ⇒ 需求量就是需求量，交给 `TOTAL_RPS` 平滑，别用超发去抢。
             return await self._acquire_one("hot", TOTAL_RPS, None, False)
         if prio == "normal":
             return await self._acquire_one("hot", TOTAL_RPS, None, False)
@@ -595,7 +621,7 @@ class Client:
                 self._probe(f"{method}_bucket", (time.monotonic() - _t0) * 1000.0)
             self._n_send = getattr(self, "_n_send", 0) + 1     # R6：物理发送（含重试）
             try:
-                r = await self._send(method, url, body, timeout, urgent)
+                r = await self._send(method, url, body, timeout, urgent, prio)
             except httpx.HTTPError as e:
                 kind = type(e).__name__
                 # 判"链路不可达"：连接类错误一律算；读超时只在"这次本来等很久"时算
@@ -670,7 +696,7 @@ class Client:
         else:
             self._probe(f"{method}_neterr[{lab}/{type(err).__name__}]", dt)
 
-    async def _send(self, method: str, url, body, timeout, urgent: bool):
+    async def _send(self, method: str, url, body, timeout, urgent: bool, priority: str = ""):
         """发请求；并发在飞 ≤MAX_CONC（服务端 >~8 即 429 的根治）。
 
         **动作 POST 绝不为了并发槽位久等**（2026-09-12，M10 碰窗专项）：10 桌各挂一条长轮询
@@ -683,6 +709,10 @@ class Client:
         只要有 MAX_CONC 个请求卡在网络上（半开连接、池等待），**其余所有请求永久排队**，
         主循环再也转不动（实测 0914 夜場冻结期那两桌触发 `心跳僵死 60s/74s`）。
         现在超时即抛 `ApiError(0)`，让上层退避重试 —— 宁可少打一次，不可全局僵死。
+
+        ★ 2026-10-08 新增 `priority="hang"`（挂起的长轮询）：**走 `_hang` 那条独立额度，
+        完全不吃 `_conc`**。理由见 `HANG_CONC` 的注释：挂起不占 CPU、不发字节，而 10 张桌
+        各挂一条正好把"在飞"的 10 个槽占满，快照/补拉/动作全被排在后面。
         """
         # ★ 2026-10-05：`timeout` 传 **float** 时，语义是「**读**超时」（调用方只想说
         #   "这段时间没事件就算了"），但 httpx 收到 float 会包成 `Timeout(t)` ——
@@ -703,6 +733,24 @@ class Client:
                                connect=self.default_timeout.connect,
                                write=self.default_timeout.write,
                                pool=self.default_timeout.pool)
+        if priority == "hang":
+            # 挂起的长轮询：专用额度 + **不设等待上限**（挂起本来就是它的工作方式）。
+            t0 = time.monotonic()
+            await self._hang.acquire()
+            self._probe(f"{method}_hangslot", (time.monotonic() - t0) * 1000.0)
+            t1 = time.monotonic()
+            err = None
+            try:
+                r = await self._client.request(
+                    method, str(url), json=body if body is not None else None, timeout=to)
+                self.clock.note_response(t1, time.monotonic(), r.headers.get("date"))
+                return r
+            except BaseException as e:                 # noqa: BLE001 记完就原样抛出
+                err = e
+                raise
+            finally:
+                self._probe_net(method, url, timeout, t1, err)
+                self._hang.release()
         if not urgent:
             t0 = time.monotonic()
             try:

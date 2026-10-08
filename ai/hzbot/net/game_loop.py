@@ -539,7 +539,21 @@ class GamePlayer:
         # GET_net 12→212ms「不再落后」、apply p90 1279→1ms）。依据门户 §2.3：/notify **不占**
         # state 的 16/s 额度、每用户并发连接 ≤32。**默认开**；关掉用 HZ_SSE_INGEST=0
         # （退回长轮询，作对照臂）。
-        self._sse_ingest = os.environ.get("HZ_SSE_INGEST", "1") != "0"
+        #
+        # ★★ 2026-10-08：**改用平台口径的纯长轮询**（`HZ_LONGPOLL`，默认开）。
+        #   门户 §2.1 把 `/notify` 写成**可选**的信号通道（"不想高频轮询发现他人动作，可开"），
+        #   而把 `/state` 的设计讲得很明确：挂起中的长轮询**在发牌那一刻被唤醒并下发新局快照**、
+        #   "轮询循环无需任何改动、超时预算也不必调整"。也就是说平台是先想好了"一条长轮询挂一桌"
+        #   才把 `/state` 的墙从 8/s 抬到 16/s 的（v11 原文：M=10-11 桌事件驱动 bot 需求
+        #   ≈10×1.34/s = 13.4/s，16/s 下全覆盖）。
+        #   SSE 那条路的代价是把内容推后了一跳（每帧还要再 GET 一次内容才能决策），
+        #   而这一跳正好吃在**开窗事件**上（吃碰窗只有 1s）：实测开窗摄入 p90 1158~1365ms。
+        #   纯长轮询把内容直接装在响应里 ⇒ 没有第二跳。
+        #   ⇒ 默认 `HZ_LONGPOLL=1`（长轮询摄入 + **不再起 notify 任务** + 批尾查窗）；
+        #     要回到 SSE 那条路：`HZ_LONGPOLL=0`。
+        self._longpoll = os.environ.get("HZ_LONGPOLL", "1") != "0"
+        self._sse_ingest = (not self._longpoll
+                            and os.environ.get("HZ_SSE_INGEST", "1") != "0")
         self._short_back = 0.0            # 短拉失败后的指数退避游标（见主循环）
         self._last_seen = time.monotonic()   # 最近一次活着/心跳的时刻（main_free 心跳监控用）
         # 连续提交失败计数：409（窗关了，正常）不计；其余错误累加，到 _SUBMIT_FAIL_LIMIT
@@ -998,10 +1012,15 @@ class GamePlayer:
         = 令牌桶等待 + 并发槽排队 + 长轮询挂起（等下一个事件）。三者都在这里面，
         与 http 层的分段探针（`GET_bucket` / `GET_conc` / `GET_net`）对起来就知道卡在哪层。
         健康时它应≈本桌的事件间隔（~1s）；若经常 2~5s，说明这桌在排队而不是在等事件。
+
+        ★ 2026-10-08：走 `priority="hang"` —— **挂起的长轮询不吃 `_conc`**（那条闸是给
+        "在飞干活"的请求用的，10 张桌各挂一条会把它占满），改用 `HANG_CONC` 这条独立额度；
+        取令牌也走严格档（挂起时等令牌零成本，超发只会换来 429）。
         """
         t0 = time.monotonic()
         try:
-            return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}", timeout=45.0)
+            return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}",
+                                         timeout=45.0, priority="hang")
         finally:
             self._probe_add("poll_rt", (time.monotonic() - t0) * 1000.0)
 
@@ -1134,7 +1153,17 @@ class GamePlayer:
         board = await self._full_snapshot()
         self._sync(board)
         await self._decide_snapshot_turn(board, "局初")   # 初始：若已是我的回合（含庄家开牌）即决策
-        notify_task = asyncio.create_task(self._notify_loop())
+        # ★ 2026-10-08：**纯长轮询模式下不起 notify 任务**。理由有两条，缺一不可：
+        #   ① 长轮询的响应里**直接带着内容**，`_wake_seq`/`_wake_ing` 这套"水位→再拉一次"
+        #      的信号机制在长轮询模式下根本没有消费者；
+        #   ② 留着一半代价：10 条 SSE 流仍然占着连接、局末仍会被服务端推一帧就关流、
+        #      再按 `_SSE_HEALTHY_SECS` 退避重连（R7g 那条"长轮询臂"就背着这个包袱，
+        #      所以它不是纯长轮询）。
+        #   开火那条路（`_window_check`）不再依赖 notify：改到主循环每批处理完之后调用，
+        #   见 `self._longpoll and await self._window_check()`。
+        notify_task = None
+        if not self._longpoll:
+            notify_task = asyncio.create_task(self._notify_loop())
         closed_at = None   # 上批真实内容的处理起点（测“处理→决策→再武装”的摄入闭环时长）
         prefetch: asyncio.Task | None = None   # 已发出、待消费的长轮询（流水线重武装，见下）
         try:
@@ -1320,7 +1349,8 @@ class GamePlayer:
                              self.cfg.role, self.gid, self.seat, net, self.end_scores)
                     self.policy.on_game_end(self.gid, {"scores": self.end_scores,
                                                        "net": net})
-                    notify_task.cancel()
+                    if notify_task is not None:
+                        notify_task.cancel()
                     if prefetch is not None:
                         prefetch.cancel()
                     return
@@ -1347,10 +1377,17 @@ class GamePlayer:
                 else:
                     await self._apply_events(res.get("events") or [])
                 self._probe_add("apply", (time.monotonic() - t_ret) * 1000.0)
+                if self._longpoll:
+                    # ★ 2026-10-08：纯长轮询模式下**没有 notify 任务**，而吃窗开火原先
+                    #   只挂在 notify 那条路上（见下面那行旧注释）⇒ 必须在这里补一次。
+                    #   时机比 notify 只早不晚：本批刚处理完（事件已经在手），
+                    #   而 `_window_check` 只用**本地相位 + 本地手牌**判、不 GET 快照。
+                    await self._window_check()
                 # ② 吃窗只由 SSE/notify 侧驱动（_window_check 移到 notify 任务）——主循环批处理
                 #    尾部不再查窗，摄入闭环不再被吃窗快照占用；吃可丢、出牌窗口不能丢。
         except GameOverSignal:
-            notify_task.cancel()
+            if notify_task is not None:
+                notify_task.cancel()
             if prefetch is not None:
                 prefetch.cancel()
             # 走到这里说明 game_ended 在本批里；`_apply_events` 已把同批的末局 round_ended
@@ -1370,7 +1407,8 @@ class GamePlayer:
             # 会一直打着连接。铁证：0914 夜場 5 个崩溃点与该夜 /notify 请求数 top5
             # 一一对应（最高 12208 次），第 6、7 名正是冻结期被心跳取消的两桌。
             self._closed = True
-            notify_task.cancel()
+            if notify_task is not None:
+                notify_task.cancel()
             if prefetch is not None:
                 prefetch.cancel()
             if self._chi_task is not None:
