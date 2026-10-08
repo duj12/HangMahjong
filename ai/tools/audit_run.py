@@ -138,6 +138,12 @@ NETSPLIT = re.compile(
 # `[claim-budget-dry]` / `[claim-skip]` 都打 `… 本次 +K（累计 M）…` —— **只取增量 K**。
 # ⚠️ 绝不能去解析「累计 M」：那是**每桌各自**的计数器，跨桌相加会翻好几倍（测试锁住这点）。
 DELTA = re.compile(r"\[claim-(?:budget-dry|skip)\].*?本次 \+(\d+)")
+# ★ R8：摄入端的失败量。**这是低方差仪器**（不像超窗率那样单轮 ±7 点），跑臂该拿它当判据之一。
+#   `×N（分类 {…}）` 是**每桌各自**的累计数（限频日志，每 30s 一条）⇒ 每桌只取**最后一次**再相加，
+#   与 `DELTA` 同一个坑：跨桌把累计值相加会翻好几倍。
+POLL_MISS = re.compile(r"短拉失败 ×(\d+)（分类 \{([^}]*)\}）")
+# 收官行（每桌一条）：`合计 N，其中**已知有新闻** M` —— 这一档才是病灶（见 game_loop 的 R8 段）。
+KNOWN_MISS = re.compile(r"短拉失败收官：合计 (\d+)，其中\*\*已知有新闻\*\* (\d+)")
 
 
 def _med(xs) -> float:
@@ -169,7 +175,9 @@ class WindowMetrics:
         self.fallback = 0          # 兜底自出（抢在服务端摸切之前自己打出）
         self.disc_over: list = []  # 弃牌提交距摸牌 ms（>1s 才打日志，所以这些都是超窗的）
         self.inconsistent = 0      # ⚠副露决策前手牌不自洽（宁可不碰也不崩桌）
-        self.loop_warn = 0         # 摄入闭环 >1.2s
+        self.loop_warn = 0         # 摄入闭环 >1.2s（**本批处理**慢，见 R8 归因修正）
+        self.poll_miss: dict = {}  # gid → (累计失败数, 分类 dict)，每桌只留最后一次
+        self.known_miss = 0        # 短拉失败里「已知有新闻却拉不到」的合计（R8：这一档是病灶）
         self.n429 = collections.Counter()      # GET / POST
         self.n429_by = collections.Counter()   # (方法, 优先级, 路径类别) → 次数（R7c 归因）
         self.rps1s = collections.Counter()     # 每秒请求数分布（撞 16/s 墙的证据）
@@ -237,6 +245,14 @@ class WindowMetrics:
             self.inconsistent += 1
         if "摄入闭环" in line and "(>1.2s)" in line:
             self.loop_warn += 1
+        pm = POLL_MISS.search(line)
+        if pm:
+            gid = GID.search(line)
+            self.poll_miss[gid.group(1) if gid else "?"] = (
+                int(pm.group(1)), dict(re.findall(r"'(\w+)': (\d+)", pm.group(2))))
+        km = KNOWN_MISS.search(line)
+        if km:
+            self.known_miss += int(km.group(2))
         r4 = R429.search(line)
         if r4:
             self.n429[r4.group(1)] += 1
@@ -444,7 +460,19 @@ class WindowMetrics:
         if self.disc_over:
             L.append("| 弃牌提交距摸牌 >1s | %d 次，中位 %dms，最长 %dms | 出牌窗（3s）被吃掉的直接证据 |"
                      % (len(self.disc_over), _med(self.disc_over), max(self.disc_over)))
-        L.append("| 摄入闭环 >1.2s | %d | 长轮询重武装偏晚 |" % self.loop_warn)
+        L.append("| 摄入闭环 >1.2s | %d | **本批处理**（事件+决策+POST）慢；尾部是 POST 的"
+                 "服务端响应尾巴（R8 修正：旧标注「长轮询重武装偏晚」是错的，"
+                 "这个数按源码装不下任何拉取） |" % self.loop_warn)
+        if self.poll_miss:
+            _tot = sum(n for n, _ in self.poll_miss.values())
+            _by = collections.Counter()
+            for _, d in self.poll_miss.values():
+                for k, v in d.items():
+                    _by[k] += int(v)
+            _split = " / ".join("%s %d" % (k, v) for k, v in _by.most_common())
+            L.append("| 短拉失败（摄入端，%d 桌） | **%d**（%s） | 拉不到 ≠ 没事件；"
+                     "**其中「已知有新闻」%d** 才是真病灶（R8） |"
+                     % (len(self.poll_miss), _tot, _split, self.known_miss))
         if self.inconsistent:
             L.append("| ⚠副露决策前手牌不自洽 | %d | 防崩桌硬闸生效（宁可不碰） |" % self.inconsistent)
         if self.budget_abandon or self.budget_skip:

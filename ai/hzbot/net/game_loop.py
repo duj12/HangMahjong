@@ -276,6 +276,51 @@ _QUIET_MARGIN = float(os.environ.get("HZ_QUIET_MARGIN", "0.10"))
 # 所以 R2 先把 `[claim-budget-dry]` 的 `would_skip` 量出来，再决定要不要开。
 HZ_CLAIM_BUDGET = os.environ.get("HZ_CLAIM_BUDGET", "0") != "0"
 
+# ★★ 2026-10-08 R8：**「已知有新闻」的短拉失败不该被当成「没事」**（`HZ_INGEST_KNOWN_NEWS`）。
+#
+# **病灶分档**（自由对战 1651s / 20 桌实测，`logs/free_prod_1008_verify2`）：
+# `短拉失败` 合计 **1047 次 = RATE_LIMITED 639（61%）+ ReadTimeout 408（39%）**，
+# 而 `CONC_BUSY` **0 次** ⇒ 与并发槽无关（`GET_conc` p50=0 是同一个结论的另一个仪器），
+# 病灶是**桶突发（429）**与**第二跳慢（ReadTimeout）**。
+#
+# **为什么这是缺陷、不是"本来就没事"**：主循环在 `_poll_short` 返回 None 时**一律**当成
+# 「这段时间没事件」，然后指数退避 0.2→1.0s。但 SSE 路径**能分辨**这两种情形：
+#   · `cursor >= _wake_seq` —— 兜底空拉，确实可能没事件 ⇒ 退避是对的；
+#   · `cursor <  _wake_seq` —— notify 水位**已经越过**我们的 cursor，即**服务端亲口说了有新闻**。
+#     此时失败只可能是传输/限流，**不是"没有"**。按"没有"处理 = 白等一个退避周期，
+#     而那条事件（可能正是开窗的那张弃牌）还躺在服务端。
+#
+# **两侧都改、方向相反**（所以抽成纯函数、好单独钉单测）：
+#   · 已知有新闻：读超时**放宽**到 `_KNOWN_NEWS_TIMEOUT` —— 内容一定在来，等到比放弃强；
+#     失败后退避**不增长**（固定 `_KNOWN_NEWS_BACKOFF`）⇒ 尽快再补一枪；
+#   · 兜底空拉：维持今日行为（1.5s + 指数退避）。
+#
+# 默认 0 = 今日行为（照 R5 纪律：先跑臂，赢了再改默认）。
+_INGEST_KNOWN_NEWS = os.environ.get("HZ_INGEST_KNOWN_NEWS", "0") != "0"
+_KNOWN_NEWS_TIMEOUT = float(os.environ.get("HZ_KNOWN_NEWS_TIMEOUT", "2.5"))
+_KNOWN_NEWS_BACKOFF = float(os.environ.get("HZ_KNOWN_NEWS_BACKOFF", "0.05"))
+# 短拉缺省读超时。**单一来源**：`_poll_short` 的签名默认值也指向它，免得两处各写一个 1.5。
+_SHORT_POLL_TIMEOUT = float(os.environ.get("HZ_SHORT_POLL_TIMEOUT", "1.5"))
+
+
+def _ingest_poll_timeout(known_news: bool) -> float:
+    """本次短拉该给多长读超时。开关关着时**恒** `_SHORT_POLL_TIMEOUT`（= 今日行为）。"""
+    if _INGEST_KNOWN_NEWS and known_news:
+        return _KNOWN_NEWS_TIMEOUT
+    return _SHORT_POLL_TIMEOUT
+
+
+def _ingest_retry_plan(known_news: bool, short_back: float) -> tuple[float, float, bool]:
+    """一次短拉**失败**之后：(睡多久, 新的指数退避游标, 是否算「已知有新闻的失败」)。
+
+    开关关着时恒返回 `(min(max(short_back*2, 0.2), 1.0), 同上, False)` —— 与今日行为逐位一致，
+    否则跑臂量到的是别的东西。
+    """
+    if _INGEST_KNOWN_NEWS and known_news:
+        return _KNOWN_NEWS_BACKOFF, short_back, True
+    nxt = min(max(short_back * 2, 0.2), 1.0)
+    return nxt, nxt, False
+
 
 def _pct(xs, p: float) -> float:
     """从样本里取分位数（空集调用方自己兜）。与探针/体检脚本同一口径。"""
@@ -501,6 +546,16 @@ class GamePlayer:
         self._poll_miss: dict[str, int] = {}
         self._poll_miss_n = 0
         self._poll_miss_t = 0.0
+        # ★ R8：其中「**已知有新闻**（cursor < _wake_seq）却拉失败」的次数 —— 这一档是**病灶**，
+        #   与"兜底空拉失败"（多半本来就没事）分开数，否则跑臂时两者会互相掩盖。
+        self._known_miss = 0
+        # ★ R8 的**判据仪器**：`known_fetch` = 从「notify 水位越过我们」到「内容到手」的毫秒数，
+        #   **跨失败重试累加**（第一次失败不清零）⇒ 它量的正是"这条事件被我们晚了多久拿到"。
+        #   为什么必须要它：跑臂若只看超窗率，单轮 n≈100 的 CI 约 ±7 点（R7f 实测 7.8% vs 12.7%），
+        #   什么改动都读不出来；而这个量轴是**同一条链上的秒表**，才是能分辨的仪器。
+        self._known_t0: float | None = None
+        self._n_known_poll = 0     # 分母①：摄入端"已知有新闻"的拉取次数
+        self._n_ingest_poll = 0    # 分母②：摄入端拉取总次数（判别这一档到底占多少）
         # cursor 被跳过的量（补拉埋点，见 `_advance_cursor`）
         self._cursor_gap_n = 0
         self._cursor_gap_ev = 0
@@ -917,7 +972,8 @@ class GamePlayer:
         finally:
             self._probe_add("poll_rt", (time.monotonic() - t0) * 1000.0)
 
-    async def _poll_short(self, seq: int, timeout: float = 1.5, priority: str = "hot"):
+    async def _poll_short(self, seq: int, timeout: float = _SHORT_POLL_TIMEOUT,
+                          priority: str = "hot"):
         """短超时拉增量（不挂长轮询）：无新事件→超时→返回 None（当作无事，稍后再拉）。
 
         这样 10 桌不再各挂一条长轮询（并发 10 > 服务端 ~8 上限 → 429）；改由 SSE notify 唤醒
@@ -1055,8 +1111,20 @@ class GamePlayer:
                     closed_ms = (time.monotonic() - closed_at) * 1000.0
                     self._last_closed_ms = closed_ms   # 供「弃牌晚」归因（见 _submit）
                     if closed_ms > 1200:
-                        # 摄入闭环过长=长轮询重新武装偏晚，新事件会积压到窗口外（服务端代打高危）
-                        log.warning("[%s] %s 摄入闭环 %.0fms(>1.2s)——长轮询重武装偏晚，新事件易积压超窗",
+                        # ★★ 2026-10-08 R8：**归因修正**（旧话是「长轮询重武装偏晚」+「/notify 只推
+                        #   {seq} 的第二跳」——**错**，而且是两种错叠在一起，故留档）：
+                        #   · **装不下拉取**：这个数只量「上一批**到达** → 处理完绕回循环顶」这一段，
+                        #     源码上就是 `closed_at`（紧挨 `_apply_events` 那一行）到循环顶的距离。
+                        #     等待唤醒与 `_poll_short` 都发生在**下一次** `closed_at` 赋值**之后**
+                        #     ⇒ 第二跳根本不在这个窗口里。
+                        #   · **文档自己反证过**：B5 的三段拆解写着「决策 + POST + 摄入闭环」里
+                        #     「摄入闭环 **0**」—— 若它真是摄入/重挂，那里不可能恒为 0。
+                        # ⇒ 它超 1.2s = **本批处理（处理事件 + 决策 + POST /action）慢**，
+                        #   实测尾部就是 POST 的服务端响应尾巴（B5：POST 占 93%）。
+                        # **保留 `摄入闭环` 这个字样**：`tools/audit_run.py` 按这个子串计数，改名会让
+                        # 体检静默少一列（正是本仓库最忌讳的"仪器坏了却报干净"）。
+                        log.warning("[%s] %s 摄入闭环 %.0fms(>1.2s)——本批处理（事件+决策+POST）慢；"
+                                    "尾部是 POST 的服务端响应尾巴，**与拉取/重挂无关**",
                                     self.cfg.role, self.gid, closed_ms)
                     closed_at = None
                 if self._needs_resync:
@@ -1119,15 +1187,36 @@ class GamePlayer:
                         self._n_quiet_skip += 1
                         await asyncio.sleep(self._quiet_remaining())
                         continue
-                    res = await self._poll_short(self.cursor)
+                    # ★ R8：本次拉取「已知有新闻」吗？判据就是 notify 水位 —— `_wake_seq` 由
+                    #   `_notify_loop` 推进，`cursor < _wake_seq` = 服务端说了有新事件而我们还没拿到。
+                    #   开关关着时 `_ingest_poll_timeout` 恒返回缺省 1.5s ⇒ 与今日行为一致。
+                    _known = self.cursor < self._wake_seq
+                    self._n_ingest_poll += 1
+                    if _known:
+                        self._n_known_poll += 1
+                        # 起点**跨这次失败重试保持**（第一次失败不清零）⇒ `known_fetch` 量的是
+                        # "从服务端说有新闻 到 内容真到手"的全长，而不是"最后一次成功那一下"。
+                        if self._known_t0 is None:
+                            self._known_t0 = time.monotonic()
+                    res = await self._poll_short(self.cursor,
+                                                 timeout=_ingest_poll_timeout(_known))
                     if res is None:
                         # 短拉 429/超时：**指数退避** 0.2→0.4→0.8 封顶 1s。
                         # 旧实现固定睡 0.1s 再重试 —— 落后时（cursor < wake_seq）会连着被 429、
                         # 每 0.1s 再打一次，形成重试风暴（实测 429 涨到 ~20/分钟、rps1s 贴住 15 上限）。
-                        self._short_back = min(max(self._short_back * 2, 0.2), 1.0)
-                        await asyncio.sleep(self._short_back)
+                        # ⇒ 但"落后时退避"本身就是把两种失败混为一谈（见 `_INGEST_KNOWN_NEWS` 段）：
+                        #   **已知有新闻时退避不增长**（固定 50ms），兜底空拉才走指数。
+                        _sleep, self._short_back, _known_miss = _ingest_retry_plan(
+                            _known, self._short_back)
+                        if _known_miss:
+                            self._known_miss += 1
+                        await asyncio.sleep(_sleep)
                         continue
                     self._short_back = 0.0
+                    if self._known_t0 is not None:
+                        # 内容到手 → 收一次"已知有新闻"的获取全长（含中间所有失败与退避）。
+                        self._probe_add("known_fetch", (time.monotonic() - self._known_t0) * 1000.0)
+                        self._known_t0 = None
                     if self._win_phase:
                         # R5：本窗口内的第 N 次拉取（`_open_window` 已把弃牌那一拉记成 1）。
                         self._win_polls += 1
@@ -1267,6 +1356,18 @@ class GamePlayer:
                     # 总数倒推，分不清是合并起了作用还是这一轮本来就闲。
                     log.info("[quiet] %s %s 吃窗静默合并：省掉 %d 次拉取",
                              self.cfg.role, self.gid, self._n_quiet_skip)
+                if self._poll_miss_n:
+                    # ★ R8：把「已知有新闻却拉失败」单独报一次（**零样本也要报**，
+                    #   否则跑臂时分不清"这一档没发生"和"这一档没在数"）。
+                    log.info("[net-health] %s %s 短拉失败收官：合计 %d，其中"
+                             "**已知有新闻** %d（cursor<_wake_seq 却拉不到）",
+                             self.cfg.role, self.gid, self._poll_miss_n, self._known_miss)
+                # ★ R8 判据仪器收官：`known_fetch` 的分位由 `_probe_add` 每 200 条打一行，
+                #   这里补"这一档占摄入端多少"的分母 —— 占比小的话，开关再对也不值得开。
+                log.info("[ingest] %s %s 摄入端拉取 %d 次，其中**已知有新闻** %d 次（%.0f%%）",
+                         self.cfg.role, self.gid, self._n_ingest_poll, self._n_known_poll,
+                         100.0 * self._n_known_poll / max(1, self._n_ingest_poll))
+                self._known_t0 = None      # 未完成的那一轮（收桌时还挂着）不计入，避免假样本
                 self.client.clock.check()
             except Exception:  # noqa: BLE001 探针收工绝不能影响收摊
                 log.debug("[%s] %s 探针收工异常", self.cfg.role, self.gid, exc_info=True)
