@@ -295,6 +295,54 @@ class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(c._hot_tokens, before - 3.0 + 0.5,
                              f"重试没过桶：只扣了 {before - c._hot_tokens:.1f} 个令牌")
 
+    async def test_hot_over_switch_off_forces_strict_queue(self):
+        """`HZ_HOT_OVER=0` ⇒ hot 严格排队；`action` **不受影响**（碰/吃窗等不起）。
+
+        2026-10-08 真服自由对战：一轮里 `hot_over` 累计 **2996**（全部 GET 的 37.6%），
+        被拒率 2.3%→**18.3%** —— 同一轮我们发的 GET **更少**（7966 vs 8355）、429 却 **8 倍**
+        （1461 vs 194）。超发在真服是纯代价，所以必须可关、可测。
+        """
+        c = _mk_client(conc=2)
+        c._hot_tokens = 0.0                      # 桶抽干 + 几乎不回填 ⇒ 超发档才走得出去
+        c._hot_last = time.monotonic()
+        with mock.patch.object(H, "TOTAL_RPS", 0.01), \
+                mock.patch.object(H, "HOT_WAIT", 0.05), \
+                mock.patch.object(H, "HOT_OVER", False):
+            task = asyncio.create_task(c._acquire(False, "hot"))
+            try:
+                await asyncio.sleep(0.3)
+                self.assertFalse(task.done(), "hot 关掉超发后还在超发（该老实等令牌）")
+                self.assertEqual(c._n_hot_over, 0)
+                self.assertEqual(c._n_wall_gated, 0, "被开关关掉的超发被记成了「撞墙拦截」")
+            finally:
+                task.cancel()
+        # `action` **不受影响** —— 碰/吃窗只有 1s，等不起
+        c2 = _mk_client(conc=2)
+        c2._hot_tokens = 0.0
+        c2._hot_last = time.monotonic()
+        with mock.patch.object(H, "TOTAL_RPS", 0.01), \
+                mock.patch.object(H, "HOT_WAIT", 0.05), \
+                mock.patch.object(H, "HOT_OVER", False):
+            await asyncio.wait_for(c2._acquire(True, "action"), timeout=1.0)
+        self.assertEqual(c2._n_hot_over, 1, "`action` 被连带关掉了超发 —— 会丢碰窗")
+
+    async def test_hot_over_switch_off_in_single_bucket(self):
+        """`HZ_PRIO_SPLIT=0` 时开关同样生效（不许只在分桶路径上有效）。"""
+        c = _mk_client(conc=2)
+        c._tokens = 0.0
+        c._tok_last = time.monotonic()
+        with mock.patch.object(H, "TOTAL_RPS", 0.01), \
+                mock.patch.object(H, "HOT_WAIT", 0.05), \
+                mock.patch.object(H, "HOT_OVER", False), \
+                mock.patch.object(H, "PRIO_SPLIT_ON", False):
+            task = asyncio.create_task(c._acquire(False, "hot"))
+            try:
+                await asyncio.sleep(0.3)
+                self.assertFalse(task.done(), "单桶模式下 hot 还在超发")
+                self.assertEqual(c._n_hot_over, 0)
+            finally:
+                task.cancel()
+
 
 class ConcGateTest(unittest.IsolatedAsyncioTestCase):
     async def test_urgent_action_does_not_wait_for_saturated_slots(self):

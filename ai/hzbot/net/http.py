@@ -53,6 +53,16 @@ BG_RPS = float(os.environ.get("HZ_BG_RPS", "3"))          # bg 硬上限，绝�
 # 超发档等桶的**上限**：拿不到就直接发（记 `_n_hot_over`）。
 # 为什么不给超发档免桶：10 桌一起免桶就一起撞墙，429 连动作一起挡，比病更糟。
 HOT_WAIT = float(os.environ.get("HZ_HOT_WAIT", "0.15"))
+# 增量 `/state` **是否允许有界超发**（默认 1 = 现在行为）。
+# 关掉（`HZ_HOT_OVER=0`）⇒ hot 转严格排队。`bg` 另有 3/s 硬上限，饿不死 hot，所以
+# 最坏等待 ≈ 桶回填间隔（`TOTAL_BURST`/`TOTAL_RPS` ≈ 67ms）× 队列深度，不是秒级。
+# ★ 为什么会有这个开关（2026-10-08 真服自由对战实测）：超发是**在测试房里**定案的
+#   （R2b 超窗 5.1% vs R1 严格 11.9%），但那一轮里"要不要超发"是与**房间负载**耦合的。
+#   真服自由对战的一轮里，10 桌外侧还有别的账号在抢同一个服务端，`hot_over` 累计
+#   **2996 次 = 全部 GET 的 37.6%**，而被拒率从旧码的 2.3% 涨到 **18.3%** ——
+#   同一轮里我们发的 GET **更少**（7966 vs 8355）、429 却 **8 倍**（1461 vs 194）。
+#   超发把请求打进服务端墙里，每个 429 又让那条 hot 拉取晚一拍。所以这里必须可关、可测。
+HOT_OVER = os.environ.get("HZ_HOT_OVER", "1") != "0"
 # 墙守卫：最近 5s 内 429 超过这个数 ⇒ 关掉 hot 超发，冷却若干秒后自动恢复。
 # 这是"想顶满又不撞墙"的答案——撞墙的信号由服务端自己给，不用我们猜。
 WALL_429_GUARD = int(os.environ.get("HZ_WALL_429_GUARD", "3"))
@@ -73,6 +83,8 @@ NORM_429_BACKOFF_CAP = float(os.environ.get("HZ_NORM_429_BACKOFF_CAP", "0.6"))
 # 关掉也意味着桶不再是速率闸（超发免费）⇒ 服务端会看到我们的突发并回 429（R2b：32% GET 被拒）。
 #   这是**明知的取舍**：429 会被重试接住（POST 429 = 0），代价记在服务端而不是我们的窗口上。
 #   要回到"严格限速、宁可丢窗也不撞墙"就把这里设 1。
+#   ⚠️ 2026-10-08 真服自由对战补测：上面那条取舍**在真服不成立**（超发买不到超窗率、
+#      429 涨 8 倍）⇒ 见 `HOT_OVER`。这里保持默认关（= 不记负债），否则会回到 R2 的秒级排队。
 STRICT_TOKENS = os.environ.get("HZ_STRICT_TOKENS", "0") != "0"
 # 并发在飞上限：服务端掐的是"并发在飞请求"，实测 >~8 即 429（顶到 10 会打出一千多次 429，
 # 每次退避 sleep 1s，反而把摄入拖慢）。默认 6——配合下方 SSE 驱动摄入（不再常挂长轮询）时
@@ -306,8 +318,10 @@ class Client:
         """
         prio = priority or ("action" if urgent else "normal")
         if not PRIO_SPLIT_ON:
+            # 单桶模式下 `HZ_HOT_OVER=0` 同样生效（开关不能只在分桶路径上有效）。
             return await self._acquire_one("single", TOTAL_RPS,
-                                           0.10 if prio in ("action", "hot") else None, True)
+                                           0.10 if prio in ("action", "hot") else None,
+                                           True if prio != "hot" else HOT_OVER)
         if prio == "bg":
             # ★ 两道闸：先 bg 自己的天花板，再主桶。顺序不能反 —— 反过来会先扣掉一个主桶
             #   令牌再干等 bg，等于 bg 排队时白占着主桶额度（正是要修的那类浪费）。
@@ -316,11 +330,16 @@ class Client:
         if prio == "normal":
             return await self._acquire_one("hot", TOTAL_RPS, None, False)
         # action / hot：有界超发（撞墙守卫会临时禁掉超发权，转成严格等待）
-        over = not self._wall_blocked()
+        # `HZ_HOT_OVER=0` ⇒ **只让 `action` 超发**，hot 转严格排队（见 `HOT_OVER` 的注释）。
+        # ⚠️ 开关关掉的超发**不记进 `_n_wall_gated`**：那个数是"墙守卫实际拦了多少"，
+        #    被开关关掉是配置、不是撞墙，混进去会让体检误读成"守卫在起作用"。
+        wall = self._wall_blocked()
+        off_by_switch = (not wall) and prio == "hot" and not HOT_OVER
+        over = (not wall) and not off_by_switch
         got = await self._acquire_one("hot", TOTAL_RPS, HOT_WAIT, over)
         if got == "over":
             self._n_hot_over += 1
-        elif not over:
+        elif wall:
             # 在墙守卫冷却期内**没有**拿到超发权（老老实实等令牌）—— 这个数就是守卫的实际拦截量。
             self._n_wall_gated += 1
 
