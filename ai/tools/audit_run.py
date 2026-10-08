@@ -51,7 +51,38 @@ TS = re.compile(r"^(\d\d):(\d\d):(\d\d)\s")
 # 对局 id 前缀**两种都要认**：`a_` = 自由对战/正赛，`t_` = **测试房**（`t_<12hex>_rN_bN_tN`）。
 # ⚠️ 只认 `a_` 会让整张 `games` 表在测试房跑批上**空掉**，于是「单桌沉默 ✅」「被放弃的桌 ✅」
 #    变成**空跑的假干净**（与 `6cb3882` 修的手长正则同一个坑：不报错的失效最危险）。
-GID = re.compile(r"\b([at]_[0-9a-f]{12})_r(\d+)_b(\d+)_t(\d+)\b")
+#
+# ⚠️⚠️ 轮次段 `_r<N>` 必须**可选**（2026-10-08 修，第二个同类坑）：
+#    **比赛场**的对局 id 是 `t_e3c195576228_b12_t0`（赛事 id + `_b<批>_t<桌>`）—— **没有 `_r` 段**。
+#    写死 `_r(\d+)` 的后果与上面那次一模一样且更疼：脏掉的是**唯一一场真比赛**，
+#    `房数/桌数 0/0`、`单桌沉默 0 处`、`被放弃的桌 0`、`疑似服务端代打 0` 全是空跑。
+#    （实测：同一份 2026-10-08 比赛日志，改前房数/桌数 = `0/0`；改后 = `1/10`。）
+GID = re.compile(r"\b([at]_[0-9a-f]{12})(?:_r(\d+))?_b(\d+)_t(\d+)\b")
+# 无分组版本，供「锚在 id 上的其它正则」复用（如 `/notify` 计数）—— 两处必须同步，
+# 故由同一个字符串长出来，并有一条单测盯着它们不许漂移。
+GID_BODY = r"[at]_[0-9a-f]{12}(?:_r\d+)?_b\d+_t\d+"
+
+# ---- R7c（2026-10-08）：429 归因到「谁在打墙」 ----
+# 429 行形如：`429 RATE_LIMITED on GET /api/games/<gid>/state?seq=35 (hot attempt 1/3); 快退避 0.10s`
+# —— **方法、路径、优先级三样都在行里**，所以不用碰被测代码就能拆账。
+# 为什么非拆不可：`429 总数` 只是个吓人的大数，砍不动；拆出来才知道该砍谁。
+# 比赛场实测（52 分钟，6964 个）：增量 `/state` **6945**、全量快照 **19**、guide **2**、POST 0
+# ⇒ 需求侧就是「10 桌 × 事件率 ≈ 13.4/s 硬挤 16/s 墙」，与全量快照无关。
+R429 = re.compile(r"429 RATE_LIMITED on (\w+) (\S+) \((?:(\w+) )?attempt")
+
+
+def _path_class(p: str) -> str:
+    """把 URL 归到路径类别（与 `net/http.py::_net_label` 同口径，便于两边对着看）。"""
+    p = p.split("?", 1)[0]
+    for suf, name in (("/state", "state"), ("/action", "action"), ("/notify", "notify"),
+                      ("/api/me", "me"), ("/match", "match")):
+        if p.endswith(suf):
+            return name
+    if "/tournaments" in p:
+        return "tourneys"
+    if "/guide/" in p:
+        return "guide"
+    return "other"
 # ⚠️ 角色名**不能写死**：原先是 `\[diag\] bot1 (\S+) 决策=`，两处都会静默失效 ——
 #    ① 真服跑批的角色是 `token`（令牌文件里那个名字），不是 `bot1`；
 #    ② `[diag]` 行 2026-10-02 起多了 `seq=` 字段（对账用）。
@@ -140,6 +171,7 @@ class WindowMetrics:
         self.inconsistent = 0      # ⚠副露决策前手牌不自洽（宁可不碰也不崩桌）
         self.loop_warn = 0         # 摄入闭环 >1.2s
         self.n429 = collections.Counter()      # GET / POST
+        self.n429_by = collections.Counter()   # (方法, 优先级, 路径类别) → 次数（R7c 归因）
         self.rps1s = collections.Counter()     # 每秒请求数分布（撞 16/s 墙的证据）
         self.round_req = []                    # 每轮 (逻辑GET, 逻辑POST, 物理send)
         self._last_req = None
@@ -205,9 +237,16 @@ class WindowMetrics:
             self.inconsistent += 1
         if "摄入闭环" in line and "(>1.2s)" in line:
             self.loop_warn += 1
-        r4 = re.search(r"429 RATE_LIMITED on (\w+) ", line)
+        r4 = R429.search(line)
         if r4:
             self.n429[r4.group(1)] += 1
+            # R7c（2026-10-08）：429 行自带 **路径 + 优先级** ⇒ 不必改被测代码就知道
+            # **是谁在打墙**。比赛场实测 6964 个 429 里 **6945 是增量 `/state` 短拉**，
+            # 全量快照只占 19 —— 与「全量快照把 429 打爆」的旧说法相反。
+            cls = _path_class(r4.group(2))
+            if cls == "state":
+                cls = "state[seq=0 全量快照]" if "seq=0" in r4.group(2) else "state[增量短拉]"
+            self.n429_by[(r4.group(1), r4.group(3) or "-", cls)] += 1
         rp = RPS1S.search(line)
         if rp:
             self.rps1s[int(rp.group(1))] += 1
@@ -421,6 +460,19 @@ class WindowMetrics:
             L.append("|---|---|")
             L.append("| 429 总数 | %d（GET %d / POST %d） |"
                      % (sum(self.n429.values()), self.n429.get("GET", 0), self.n429.get("POST", 0)))
+            if self.n429_by:
+                L.append("")
+                L.append("**429 归因（谁在打墙）** —— 只有拆到「路径类别 × 优先级」才知道该砍谁：\n")
+                L.append("| 方法 | 优先级 | 路径类别 | 429 次数 | 占比 |")
+                L.append("|---|---|---|---|---|")
+                tot429 = sum(self.n429_by.values()) or 1
+                for (m, prio, cls), n in self.n429_by.most_common():
+                    L.append("| %s | `%s` | `%s` | %d | %.1f%% |" % (m, prio, cls, n, 100.0 * n / tot429))
+                L.append("")
+                L.append("> 读法：**需求侧的真凶就在这张表的榜首**。若榜首是 `state[增量短拉]`，"
+                         "那问题不是某一类请求写错了，而是「每事件一次短拉」这个结构本身"
+                         "（`/notify` 只推 `{seq}` ⇒ 每个事件都要第二跳）。")
+                L.append("")
             if self.round_req:
                 for i, (g, p, s) in enumerate(self.round_req, 1):
                     ratio = s / float(g + p) if (g + p) else 0.0
@@ -527,7 +579,7 @@ def audit(path: Path) -> str:
         elif "自由对战入席" in line and pending_end is not None:
             round_gap_spans.append((pending_end, t))
             pending_end = None
-        nid = re.search(r"([at]_[0-9a-f]{12}_r\d+_b\d+_t\d+)/notify", line)
+        nid = re.search(rf"({GID_BODY})/notify", line)
         if nid:
             notify[nid.group(1)] += 1
         if "单桌异常退出" in line:

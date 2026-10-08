@@ -14,11 +14,12 @@
 """
 from __future__ import annotations
 
+import re
 import tempfile
 import unittest
 from pathlib import Path
 
-from tools.audit_run import audit
+from tools.audit_run import GID, GID_BODY, audit
 
 
 def _http(t: str) -> str:
@@ -114,6 +115,32 @@ class TestRoomIdTest(unittest.TestCase):
             _ev("11:10:00", "a_deadbeef0000_r1_b0_t0 终局 seat=1"),
         ])
         self.assertIn("| 房数 / 桌数 | 1 / 1 |", rep)
+
+    def test_competition_id_without_round_segment(self):
+        """**比赛场**的对局 id 没有 `_r<N>` 段：`t_<赛事id>_b<N>_t<N>`（2026-10-08）。
+
+        ★ 为什么值得一条测试：比赛当天实测，`GID` 写死 `_r(\\d+)_b(\\d+)_t(\\d+)` ⇒
+          比赛场**一条都匹配不上** ⇒ `房数/桌数 0/0`、`单桌沉默 0 处`、`被放弃的桌 0`
+          —— **唯一一场真比赛的体检整个是空跑的**。`t_` 前缀那次的翻版，同一个「不报错的失效」。
+        """
+        rep = _run([
+            _http("11:00:00"),
+            _ev("11:00:00", "t_e3c195576228_b0_t9 进入比赛"),
+            _ev("11:00:01", "t_e3c195576228_b12_t0 进入比赛"),
+            _ev("11:00:02", "t_e3c195576228_b0_t9 疑似服务端代打"),
+            _ev("11:10:00", "t_e3c195576228_b0_t9 终局 seat=1"),
+            _ev("11:10:00", "t_e3c195576228_b12_t0 终局 seat=2"),
+        ])
+        self.assertIn("| 房数 / 桌数 | 1 / 2 |", rep)
+        self.assertIn("| 疑似服务端代打 | 1 |", rep)
+
+    def test_two_id_patterns_cannot_drift(self):
+        """`GID` 与 `GID_BODY` 是同一件事的两种写法 —— 改一个忘一个就又会静默失效。"""
+        for gid in ("a_deadbeef0000_r1_b0_t0", "t_c73ab0930fd1_r2_b11_t3",
+                    "t_e3c195576228_b0_t9", "t_e3c195576228_b12_t0"):
+            self.assertTrue(GID.search(gid), "GID 不认 %s" % gid)
+            self.assertTrue(re.search(r"(%s)/notify" % GID_BODY, gid + "/notify"),
+                            "GID_BODY 不认 %s" % gid)
 
 
 def _claim(t, gid, act, ok, dec=10, post=100, total=110):
@@ -322,3 +349,34 @@ class NetSplitReportTest(unittest.TestCase):
     def test_absent_split_lines_say_nothing(self):
         """旧日志没有分桶行 ⇒ **整段不出现**（零样本不许报 ✅，也不许凭空造表）。"""
         self.assertNotIn("网络段分桶", _run(["10:00:10 INFO  HTTP Request: GET https://h/x \"HTTP/1.1 200 OK\"\n"]))
+
+
+class Rate429AttributionTest(unittest.TestCase):
+    """R7c：429 必须拆到「路径类别 × 优先级」。
+
+    为什么：`429 总数` 只是个砍不动的大数。比赛场实测 6964 个里 **6945 是增量 `/state` 短拉**、
+    全量快照只有 19 —— 拆开才知道需求侧的真凶是「每事件一次短拉」这个结构，而不是某类请求写错了。
+    """
+
+    def test_429_split_by_path_and_priority(self):
+        rep = _run([
+            "11:00:00 WARNING 429 RATE_LIMITED on GET /api/games/a_deadbeef0000_r1_b1_t0/state?seq=35"
+            " (hot attempt 1/3); 快退避 0.10s\n",
+            "11:00:01 WARNING 429 RATE_LIMITED on GET /api/games/a_deadbeef0000_r1_b1_t0/state?seq=0"
+            " (bg attempt 1); backoff 0.60s\n",
+            "11:00:02 WARNING 429 RATE_LIMITED on GET /portal/api/guide/version"
+            " (attempt 1); backoff 1.0s\n",
+        ])
+        self.assertIn("**429 归因（谁在打墙）**", rep)
+        self.assertIn("| GET | `hot` | `state[增量短拉]` | 1 | 33.3% |", rep)
+        self.assertIn("| GET | `bg` | `state[seq=0 全量快照]` | 1 | 33.3% |", rep)
+        self.assertIn("| GET | `-` | `guide` | 1 | 33.3% |", rep)
+
+    def test_429_without_priority_is_not_dropped(self):
+        """旧格式 `(attempt 1)` 没有优先级 —— 归到 `-`，**不能整行丢掉**（丢总数就变小）。"""
+        rep = _run([
+            "11:00:00 WARNING 429 RATE_LIMITED on GET /api/games/a_deadbeef0000_r1_b1_t0/state?seq=35"
+            " (attempt 1); backoff 1.0s\n",
+        ])
+        self.assertIn("| 429 总数 | 1（GET 1 / POST 0） |", rep)
+        self.assertIn("| GET | `-` | `state[增量短拉]` | 1 | 100.0% |", rep)
