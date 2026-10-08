@@ -11,12 +11,26 @@ import logging
 
 from hzbot.config import KNOWN_GUIDE_VERSION, PlayerConfig
 from hzbot.net.game_loop import GamePlayer
+from hzbot.net.http import ApiError
 from hzbot.net.supervise import supervise_tables
 from hzbot.strategy.base import Policy
 
 log = logging.getLogger("hzbot.lifecycle")
 
 TERMINAL = {"finished", "closed", "void"}
+
+
+def _transient_api_error(e: ApiError) -> bool:
+    """指南 v35：404 与 TOURNAMENT_NOT_FOUND **共用状态码**，判型必须看 body 的 `code` ——
+    `TOURNAMENT_GONE` 是「房暂时不可达」（应重试），`TOURNAMENT_NOT_FOUND` 才是「房不存在」（应放弃）。
+    5xx / 429 同样算暂时性。
+
+    为什么必须在主循环里吞掉：`run_comp.sh` 把非 0 退出当崩溃、要等 8s 才重启 —— 开赛分桌那一瞬
+    只要撞上一次瞬断，bot 就正好离线（2026-10-08 实测：15:43 前后服务端数次 TOURNAMENT_GONE，
+    bot 8s 一崩、刷满 traceback）。"""
+    if e.status == 404:
+        return e.code != "TOURNAMENT_NOT_FOUND"
+    return e.status >= 500 or e.status == 429
 
 
 class ApiExit(Exception):
@@ -46,7 +60,14 @@ class TournamentBot:
                             self.cfg.role, e)
                 await asyncio.sleep(30)
         while True:
-            t = await self._tournament()
+            try:
+                t = await self._tournament()
+            except ApiError as e:
+                if not _transient_api_error(e):
+                    raise
+                log.warning("[%s] 赛事状态暂时不可达（%s），2s 后重试", self.cfg.role, e)
+                await asyncio.sleep(2.0)
+                continue
             status = t["status"]
             log.info("[%s] status=%s %s", self.cfg.role, status, (t.get("stage") or {}).get("name", ""))
             if status in TERMINAL:
@@ -136,7 +157,15 @@ class TournamentBot:
         # —— 不清就会跨场次一直累积。清在这里 = 每阶段重新给每桌 max_fails 次机会。
         self._fails.clear()
         while True:
-            act = await self._active_games()
+            try:
+                act = await self._active_games()
+            except ApiError as e:
+                # 打到一半的瞬断不能掀掉整局：这里抛出去 = 进程退出 = 10 桌全断线重连。
+                if not _transient_api_error(e):
+                    raise
+                log.warning("[%s] 活跃场列表暂时不可达（%s），2s 后重试", self.cfg.role, e)
+                await asyncio.sleep(2.0)
+                continue
             new = [g for g in act if g not in self._done_games]
             if not new:
                 return
