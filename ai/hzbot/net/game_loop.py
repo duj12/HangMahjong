@@ -1124,8 +1124,11 @@ class GamePlayer:
                         # **保留 `摄入闭环` 这个字样**：`tools/audit_run.py` 按这个子串计数，改名会让
                         # 体检静默少一列（正是本仓库最忌讳的"仪器坏了却报干净"）。
                         log.warning("[%s] %s 摄入闭环 %.0fms(>1.2s)——本批处理（事件+决策+POST）慢；"
-                                    "尾部是 POST 的服务端响应尾巴，**与拉取/重挂无关**",
-                                    self.cfg.role, self.gid, closed_ms)
+                                    "尾部是 POST 的服务端响应尾巴，**与拉取/重挂无关**"
+                                    "（本次拆解：决策 %.0fms / POST %.0fms）",
+                                    self.cfg.role, self.gid, closed_ms,
+                                    self._plan_ms,
+                                    self._post_rt_ms[-1] if self._post_rt_ms else 0.0)
                     closed_at = None
                 if self._needs_resync:
                     if prefetch is not None:       # 重同步会跳 cursor → 在飞的那条作废
