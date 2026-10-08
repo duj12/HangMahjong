@@ -302,6 +302,14 @@ _KNOWN_NEWS_BACKOFF = float(os.environ.get("HZ_KNOWN_NEWS_BACKOFF", "0.05"))
 # 短拉缺省读超时。**单一来源**：`_poll_short` 的签名默认值也指向它，免得两处各写一个 1.5。
 _SHORT_POLL_TIMEOUT = float(os.environ.get("HZ_SHORT_POLL_TIMEOUT", "1.5"))
 
+# ★ 探针窗宽**按 key 定**：缺省 200（沿用旧行为），但样本稀疏的 key 必须调小。
+#   `known_fetch` 就是后者：只有「已知有新闻」的拉取才取样，而实测它只占摄入拉取的
+#   **20%**（2026-10-08 基线臂 `[ingest]` 口径：b8 桌 599 次拉取里 122 次），
+#   每桌一整轮下来才 ~120 条 ⇒ 按 200 一窗**一行都不打**。
+#   R8 基线臂就这样白跑了一轮（把「仪器没打印」误读成「没有延迟」），故窗宽降到 50
+#   （每桌 ~2 窗，全队 ~20 窗），并在收摊时 `_probe_flush()` 冲掉尾巴。
+_PROBE_WINDOW = {"known_fetch": 50}
+
 
 def _ingest_poll_timeout(known_news: bool) -> float:
     """本次短拉该给多长读超时。开关关着时**恒** `_SHORT_POLL_TIMEOUT`（= 今日行为）。"""
@@ -617,20 +625,35 @@ class GamePlayer:
         if self._t_poll_return is not None:
             self._probe_add("poll_gap", (time.monotonic() - self._t_poll_return) * 1000.0)
 
+    def _probe_emit(self, key: str, buf: list[float]):
+        s = sorted(buf)
+
+        def q(p):
+            return s[min(int(len(s) * p), len(s) - 1)]
+
+        log.info("[probe] %s %s %s(ms) n=%d p50=%.0f p90=%.0f p99=%.0f max=%.0f",
+                 self.cfg.role, self.gid, key, len(s), q(.5), q(.9), q(.99), s[-1])
+
     def _probe_add(self, key: str, ms: float):
         # 按 key 分桶。**别用 `if key == "poll_gap" else ...` 这种二选一**——新增第三个 key
         # （poll_rt）时会被静默塞进别人的桶，把两个指标混在一起（踩过）。
         buf = self._probes.setdefault(key, [])
         buf.append(ms)
-        if len(buf) >= 200:
-            s = sorted(buf)
-
-            def q(p):
-                return s[min(int(len(s) * p), len(s) - 1)]
-
-            log.info("[probe] %s %s %s(ms) n=%d p50=%.0f p90=%.0f p99=%.0f max=%.0f",
-                     self.cfg.role, self.gid, key, len(s), q(.5), q(.9), q(.99), s[-1])
+        # ★ 窗宽**按 key 定**，不是一律 200：见 `_PROBE_WINDOW` 的说明（R8 的仪器盲区）。
+        if len(buf) >= _PROBE_WINDOW.get(key, 200):
+            self._probe_emit(key, buf)
             buf.clear()
+
+    def _probe_flush(self):
+        """收摊：把每个桶里**不满一窗的尾巴**也照打一行。
+
+        没有这一步，样本数不到一窗的指标就**一行都不打** —— 跑臂的人会把它读成
+        「没有延迟/没有事件」，而其实是「仪器没打印」（2026-10-08 R8 踩过）。
+        """
+        for key, buf in list(self._probes.items()):
+            if buf:
+                self._probe_emit(key, buf)
+                buf.clear()
 
 
     # ---- 基础 ----
@@ -1209,9 +1232,14 @@ class GamePlayer:
                         # 每 0.1s 再打一次，形成重试风暴（实测 429 涨到 ~20/分钟、rps1s 贴住 15 上限）。
                         # ⇒ 但"落后时退避"本身就是把两种失败混为一谈（见 `_INGEST_KNOWN_NEWS` 段）：
                         #   **已知有新闻时退避不增长**（固定 50ms），兜底空拉才走指数。
-                        _sleep, self._short_back, _known_miss = _ingest_retry_plan(
+                        # ★ **计数不受开关控制**：`_ingest_retry_plan` 的第三位在开关关着时
+                        #   恒 False（它描述的是"要不要改行为"），若用它计数，基线臂就会
+                        #   把「已知有新闻的失败」恒报成 0 —— 那正是对照组最需要的那一列
+                        #   （R8 首轮基线臂就踩了这个，见 `_PROBE_WINDOW` 的说明）。
+                        #   计数只认事实：本次拉取**是不是**「已知有新闻」。
+                        _sleep, self._short_back, _ = _ingest_retry_plan(
                             _known, self._short_back)
-                        if _known_miss:
+                        if _known:
                             self._known_miss += 1
                         await asyncio.sleep(_sleep)
                         continue
@@ -1365,12 +1393,15 @@ class GamePlayer:
                     log.info("[net-health] %s %s 短拉失败收官：合计 %d，其中"
                              "**已知有新闻** %d（cursor<_wake_seq 却拉不到）",
                              self.cfg.role, self.gid, self._poll_miss_n, self._known_miss)
-                # ★ R8 判据仪器收官：`known_fetch` 的分位由 `_probe_add` 每 200 条打一行，
+                # ★ R8 判据仪器收官：`known_fetch` 的分位由 `_probe_add` 打分位窗，
                 #   这里补"这一档占摄入端多少"的分母 —— 占比小的话，开关再对也不值得开。
                 log.info("[ingest] %s %s 摄入端拉取 %d 次，其中**已知有新闻** %d 次（%.0f%%）",
                          self.cfg.role, self.gid, self._n_ingest_poll, self._n_known_poll,
                          100.0 * self._n_known_poll / max(1, self._n_ingest_poll))
                 self._known_t0 = None      # 未完成的那一轮（收桌时还挂着）不计入，避免假样本
+                # ★ 冲尾：把每个探针桶里**不满一窗**的样本也打出来。`known_fetch` 每桌
+                #   一整轮才 ~120 条，不冲尾就是一行都不打（R8 首轮基线臂的教训）。
+                self._probe_flush()
                 self.client.clock.check()
             except Exception:  # noqa: BLE001 探针收工绝不能影响收摊
                 log.debug("[%s] %s 探针收工异常", self.cfg.role, self.gid, exc_info=True)

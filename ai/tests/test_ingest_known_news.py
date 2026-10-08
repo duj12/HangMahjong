@@ -118,5 +118,82 @@ class KnobTest(unittest.TestCase):
         self.assertIs(sig.parameters["timeout"].default, gl._SHORT_POLL_TIMEOUT)
 
 
+class ProbeWindowTest(unittest.TestCase):
+    """探针窗宽**按 key 定**，且收摊必须冲尾（2026-10-08 R8 基线臂踩的仪器盲区）。
+
+    背景：`known_fetch` 只对「已知有新闻」的拉取取样，而实测它只占摄入拉取的 **20%**
+    （基线臂 `[ingest]`：599 次拉取里 122 次）⇒ 每桌一整轮才 ~120 条。按旧的一律 200
+    一窗，**一行都不会打**，跑臂的人会把「仪器没打印」读成「没有延迟」。
+    """
+
+    @staticmethod
+    def _bare():
+        """只装探针需要的字段，避开 GamePlayer 的重构造。"""
+        p = object.__new__(gl.GamePlayer)
+        p._probes = {}
+        p.cfg = mock.Mock(role="token")
+        p.gid = "g_test"
+        return p
+
+    def test_known_fetch_window_is_smaller_than_default(self):
+        win = gl._PROBE_WINDOW["known_fetch"]
+        self.assertLess(win, 200)          # 缺省窗
+        self.assertGreater(win, 0)
+        # 每桌 ~120 条 ⇒ 窗必须小到一轮内能打出来（至少一窗）。
+        self.assertLessEqual(win, 120)
+
+    def test_known_fetch_emits_within_one_round_worth_of_samples(self):
+        p = self._bare()
+        win = gl._PROBE_WINDOW["known_fetch"]
+        with mock.patch.object(gl.log, "info") as lg:
+            for i in range(win - 1):
+                p._probe_add("known_fetch", float(i))
+            self.assertEqual(lg.call_count, 0, "不满一窗不该打")
+            p._probe_add("known_fetch", 1.0)
+            self.assertEqual(lg.call_count, 1, "满一窗必须打")
+            self.assertEqual(p._probes["known_fetch"], [], "打完要清空")
+
+    def test_other_keys_keep_the_200_window(self):
+        p = self._bare()
+        with mock.patch.object(gl.log, "info") as lg:
+            for i in range(199):
+                p._probe_add("apply", float(i))
+            self.assertEqual(lg.call_count, 0)
+            p._probe_add("apply", 1.0)
+            self.assertEqual(lg.call_count, 1)
+
+    def test_flush_emits_the_partial_tail(self):
+        """收摊冲尾：不满一窗的尾巴也要出一行，否则小样本指标永远静默。"""
+        p = self._bare()
+        with mock.patch.object(gl.log, "info") as lg:
+            for i in range(3):
+                p._probe_add("known_fetch", float(i))
+            self.assertEqual(lg.call_count, 0)
+            p._probe_flush()
+            self.assertEqual(lg.call_count, 1, "尾巴必须被冲出来")
+            self.assertEqual(p._probes["known_fetch"], [])
+
+    def test_flush_is_silent_on_empty_buffers(self):
+        """没有样本就**不该**打行 —— 零样本与"没在数"是两件事，别造假行。"""
+        p = self._bare()
+        with mock.patch.object(gl.log, "info") as lg:
+            p._probe_flush()
+            self.assertEqual(lg.call_count, 0)
+
+
+class KnownMissCountingIsNotGatedTest(unittest.TestCase):
+    """**计数不受开关控制** —— 否则基线臂会把「已知有新闻的失败」恒报成 0。
+
+    这是首轮基线臂真实踩过的坑：`_ingest_retry_plan` 第三位在开关关着时恒 False
+    （它描述"要不要改行为"），拿它计数 ⇒ 对照组最需要的那一列永远是 0。
+    """
+
+    def test_source_counts_on_fact_not_on_behavior_flag(self):
+        import inspect
+        src = inspect.getsource(gl.GamePlayer.run)
+        self.assertIn("if _known:", src)
+        self.assertNotIn("if _known_miss:", src)
+
+
 if __name__ == "__main__":
     unittest.main()
