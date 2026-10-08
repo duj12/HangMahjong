@@ -102,6 +102,23 @@ ACT_CONC_WAIT = float(os.environ.get("HZ_ACT_CONC_WAIT", "0.15"))
 # 动作 POST 吃到 429 后的退避（秒）。服务端给的建议退避是 1s，但碰/吃窗口只有 1s
 # —— 老实退 1s 等于判死刑（实测 M10 下 429 达 ~9/分钟，每次瞎 1 秒）。故动作改短退避。
 ACT_429_BACKOFF = float(os.environ.get("HZ_ACT_429_BACKOFF", "0.1"))
+# ★★ 2026-10-08 R6：**重试风暴**的治理。真服实测（R0，900s）：**物理发送 10324 次 vs
+# 逻辑请求 7966 次 = +29.6%**，多出来的 **2358 次全是重试**，占全部发送量的 22.8%。
+# 而重试的两条路都在**把重试重新同步**（= 雷群，thundering herd）：
+#   ① `ACT_429_BACKOFF=0.1` 是**常数** ⇒ 同一瞬 429 的 N 个请求，0.1s 后**又同时**回来；
+#   ② `_acquire` 在**重试循环里面**（`request()`），⇒ 重试**和首发享有同一条白送权**，
+#      等 150ms 拿不到令牌就一起发出去。
+# 而桶**本来就是错开器**：`TOTAL_RPS=15` ⇒ 每 67ms 放一个令牌 ⇒ N 个重试只要**真去排队**
+# 就自然摊成 N×67ms（10 个 → 670ms）。上面两条把它绕过了。
+# 三个开关**默认全 0 = 今日行为**（照 R5 的纪律：先跑臂，赢了再改默认）：
+#   `HZ_RETRY_STRICT=1`      —— 重试不许白送：改走严格等待（**不记负债**，见下面 `over` 的推导）
+#   `HZ_RETRY_JITTER=1`      —— hot 的退避改成抖动指数（随机数只负责打散"同时醒来"这件事）
+#   `HZ_RETRY_WINDOW_ONLY=1` —— 平峰（没有窗口开着）的增量拉取**不重试**：`seq=N` 的语义是
+#                               "给我 N 之后的所有事件"，下一次唤醒会一次补回来
+RETRY_STRICT = os.environ.get("HZ_RETRY_STRICT", "0") != "0"
+RETRY_JITTER = os.environ.get("HZ_RETRY_JITTER", "0") != "0"
+RETRY_BASE = float(os.environ.get("HZ_RETRY_BASE", "0.35"))    # 抖动退避的基数（秒）
+RETRY_CAP = float(os.environ.get("HZ_RETRY_CAP", "1.0"))       # 抖动退避的上限（秒）
 # 动作 POST 自身的超时（秒）。出牌窗 DiscardTimeoutSec=3s，超过这个再返回也已经丢窗，
 # 但不设超时的后果**严重得多**：半开连接上它既不返回也不抛错 → `_submit` 的
 # `except ApiError` 永不触发 → 该桌整局静默、无异常无日志、只有 heartbeat 才救得回。
@@ -241,6 +258,10 @@ class Client:
         self._n_post = 0
         self._n_429 = 0
         self._n_seq0 = 0
+        # R6：**物理发送**计数（含 429 重试）。`_n_get`/`_n_post` 是**逻辑请求**（`request()`
+        # 入口记一次），所以 `SEND / (GET+POST)` 就是重试放大倍数 —— 真服基线 10324/8784 = 1.18
+        # （只算 GET 是 10324/7966 = 1.30）。目标 <1.05。
+        self._n_send = 0
 
     def _probe(self, key: str, ms: float):
         """按段记请求耗时（M10 排查用）：桶等待 / 并发槽等待 / 实际网络往返。
@@ -314,8 +335,16 @@ class Client:
             return True
         return False
 
-    async def _acquire(self, urgent: bool, priority: str = ""):
+    async def _acquire(self, urgent: bool, priority: str = "", force_strict: bool = False):
         """令牌桶取令牌。`action`/`hot` **有界超发**；`normal`/`bg` 严格排队。
+
+        `force_strict`（R6）：即使 `prio` 是 `hot`/`action` 也**不许超发**，改成严格等令牌。
+        只给**重试**用（`HZ_RETRY_STRICT`）—— 首发那一次照旧有界超发，因为"10 桌同拍唤醒，
+        严格排队 = 排在最后的必丢 1s 碰窗"这条理由对**首发**仍然成立；而重试是**已经晚了的
+        数据**，让它去排队反而正确：桶每 67ms 放一个令牌，N 个重试自然摊成 N×67ms。
+
+        ⚠️ 这里是 `allow_over=False` 的严格等待，**不是** `STRICT_TOKENS` 的负债路径
+        —— 负债会让桶变负几千，撞墙守卫一收权就从 67ms 变成秒级排队（R2 2622ms vs R2b 188ms）。
 
         四档语义（Phase 1.1 + 1.2；2026-10-07 由 R1/R2/R2b/R3 四臂实测定稿）：
 
@@ -335,9 +364,11 @@ class Client:
         prio = priority or ("action" if urgent else "normal")
         if not PRIO_SPLIT_ON:
             # 单桶模式下 `HZ_HOT_OVER=0` 同样生效（开关不能只在分桶路径上有效）。
+            # `force_strict` 同样必须生效：否则 R6 的"重试不许白送"在单桶臂上会静默失效。
+            single_over = (True if prio != "hot" else HOT_OVER) and not force_strict
             return await self._acquire_one("single", TOTAL_RPS,
                                            0.10 if prio in ("action", "hot") else None,
-                                           True if prio != "hot" else HOT_OVER)
+                                           single_over)
         if prio == "bg":
             # ★ 两道闸：先 bg 自己的天花板，再主桶。顺序不能反 —— 反过来会先扣掉一个主桶
             #   令牌再干等 bg，等于 bg 排队时白占着主桶额度（正是要修的那类浪费）。
@@ -351,7 +382,8 @@ class Client:
         #    被开关关掉是配置、不是撞墙，混进去会让体检误读成"守卫在起作用"。
         wall = self._wall_blocked()
         off_by_switch = (not wall) and prio == "hot" and not HOT_OVER
-        over = (not wall) and not off_by_switch
+        # `force_strict`（R6 重试）在最后一道否决：重试即使够格也不许白送。
+        over = (not wall) and not off_by_switch and not force_strict
         got = await self._acquire_one("hot", TOTAL_RPS, HOT_WAIT, over)
         if got == "over":
             # ★ 两个来源**分开计数**（2026-10-08 加）：合在一起时"`hot_over` 还在涨"
@@ -429,17 +461,24 @@ class Client:
             by[g.group(1)] = by.get(g.group(1), 0) + 1
         if now - self._stat_at >= 5.0:
             n1 = sum(1 for x in t if x > now - 1.0)
+            # ★ R6 取证（零行为改动）：**最近 1 秒内相邻请求的间隔**里有多少对 ≤20ms。
+            # 这是"10 桌是不是真的同拍唤醒"的直接证据 —— 若大量堆在 0~20ms，同拍成立，
+            # "首发错峰"才有意义；若本来就铺开，那错峰根本不需要（只治重试侧即可）。
+            # 日志前缀只有整秒，量不出这个，只能在这里算（`_attempt_t` 本来就是单调时钟）。
+            w = [x for x in t if x > now - 1.0]
+            tight = sum(1 for a, b in zip(w, w[1:]) if b - a <= 0.02)
+            burst = " burst=%d/%d" % (tight, max(0, len(w) - 1))
             # 饿死检测：最少的桌 vs 中位数。差得离谱就说明分桶/超发把某桌挤掉了。
             gids = sorted(getattr(self, "_n_by_gid", {}).values())
             spread = ""
             if len(gids) >= 3:
                 spread = " gid_min=%d gid_med=%d" % (gids[0], gids[len(gids) // 2])
             log.info("[req] rps1s=%d rps5s=%.1f GET=%d seq0=%d POST=%d 429=%d hot_over=%d "
-                     "act_over=%d wall_gated=%d%s",
+                     "act_over=%d wall_gated=%d send=%d%s%s",
                      n1, len(t) / 5.0, self._n_get,
                      self._n_seq0, self._n_post, self._n_429,
                      getattr(self, "_n_hot_over", 0), getattr(self, "_n_act_over", 0),
-                     getattr(self, "_n_wall_gated", 0), spread)
+                     getattr(self, "_n_wall_gated", 0), getattr(self, "_n_send", 0), burst, spread)
             self._stat_at = now
 
     def _note_link_fail(self, kind: str, path: str) -> None:
@@ -496,19 +535,25 @@ class Client:
         await self._client.aclose()
 
     async def request(self, method: str, path: str, *, body=None, timeout: float | None = None,
-                      urgent: bool = False, priority: str = ""):
+                      urgent: bool = False, priority: str = "", max_429_retries: int | None = None):
+        """`max_429_retries`（R6）：本次调用的重试上限**覆盖**实例默认值。
+        `0` = 一次都不重试（429 直接当失败），给"平峰的增量拉取"用 —— 见 `HZ_RETRY_WINDOW_ONLY`。"""
         url = self._client.base_url.join(path)
         await self._link_gate(urgent)
         prio = priority or ("action" if urgent else "normal")
+        tries = self.max_429_retries if max_429_retries is None else max(0, max_429_retries)
         self._tick_request(method, path)
-        for attempt in range(self.max_429_retries + 1):
+        for attempt in range(tries + 1):
             # ★ 每次**真实尝试**都过桶（Phase 1.1）：旧版只在循环外取一次令牌，429 重试
             #   等于白送请求 —— 实测把 `rps1s` 推到 16~23（越墙），越墙又打出更多 429。
             #   只有第一次的桶等待进探针（重试的等待没有诊断价值，还会污染分位）。
+            # ★ R6：重试**不再享有超发权**（`force_strict`）—— 首发照旧有界超发，重试去排队。
             _t0 = time.monotonic()
-            await self._acquire(prio == "action", prio)
+            await self._acquire(prio == "action", prio,
+                                force_strict=RETRY_STRICT and attempt > 0)
             if attempt == 0:
                 self._probe(f"{method}_bucket", (time.monotonic() - _t0) * 1000.0)
+            self._n_send = getattr(self, "_n_send", 0) + 1     # R6：物理发送（含重试）
             try:
                 r = await self._send(method, url, body, timeout, urgent)
             except httpx.HTTPError as e:
@@ -539,9 +584,17 @@ class Client:
                 if prio in ("action", "hot"):
                     # 动作（碰/吃/杠/出牌）与有窗帧：窗只有 1~3s，服务端建议的 1s 退避等于判死刑。
                     # 改短退避 + 用满重试次数，把"被挡一下"变成"还能赶上"。
-                    backoff = ACT_429_BACKOFF
-                    log.warning("429 RATE_LIMITED on %s %s (%s attempt %d/%d); 快退避 %.2fs",
-                                method, path, prio, attempt + 1, self.max_429_retries + 1, backoff)
+                    if prio == "hot" and RETRY_JITTER:
+                        # R6：hot 的**常数** 0.1s 是个同步器 —— 同一瞬 429 的 N 个请求 0.1s 后
+                        # 又同时回来（雷群）。改成抖动指数：基数 0.35s × 2^attempt，再乘 U(0.5,1.5)。
+                        # 随机数在这里只负责**打散"同时醒来"**，主力错开仍靠桶（见 `RETRY_STRICT`）。
+                        # 动作 POST 的 0.1s 不动 —— 那条"退 1s = 判死刑"的理由只对它成立。
+                        backoff = min(RETRY_CAP, RETRY_BASE * (2 ** attempt)) * random.uniform(0.5, 1.5)
+                    else:
+                        backoff = ACT_429_BACKOFF
+                    log.warning("429 RATE_LIMITED on %s %s (%s attempt %d/%d); 快退避 %.2fs%s",
+                                method, path, prio, attempt + 1, tries + 1, backoff,
+                                "（抖动）" if prio == "hot" and RETRY_JITTER else "")
                 else:
                     # 普通/normal/bg：短退避（Phase 1.3）。桶以 ~12/s 回填 ⇒ 0.2~0.6s ≈ 2~7 个令牌，
                     # 够重试；而旧的 1.0~1.5s 对 1s 碰窗等于判死刑。
@@ -633,7 +686,8 @@ class Client:
             if acquired:
                 self._conc.release()
 
-    async def get(self, path: str, *, timeout: float | None = None, priority: str = "hot"):
+    async def get(self, path: str, *, timeout: float | None = None, priority: str = "hot",
+                  max_429_retries: int | None = None):
         """`priority`：`hot`（增量 `/state`，**有界超发**，默认）/ `normal`（严格排队）/ `bg`。
 
         ★ 默认 `hot`（超发）而不是 `normal`（严格）—— 这是**实测选出来的**，不是推理：
@@ -644,7 +698,8 @@ class Client:
         限流在 M=10 下无解**，只能超发。
         `bg` 仍传严格档（`seq=0` 快照、cursor 补拉是 best-effort，不值得抢令牌）。
         """
-        return await self.request("GET", path, timeout=timeout, priority=priority)
+        return await self.request("GET", path, timeout=timeout, priority=priority,
+                                  max_429_retries=max_429_retries)
 
     async def post(self, path: str, body=None, *, timeout: float | None = None):
         return await self.request("POST", path, body=body, timeout=timeout, urgent=True)

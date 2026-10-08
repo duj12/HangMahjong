@@ -1837,3 +1837,52 @@ class QuietDeferTest(unittest.TestCase):
         p._win_polls += 1                               # ② 碰窗关拉取完成
         self.assertTrue(p._quiet_deferrable(), "第 3 次（吃窗关）该被省")
         self.assertEqual(p._n_quiet_skip, 0)            # 计数由摄入循环写，判据本身不写
+
+
+class RetryWindowOnlyTest(unittest.IsolatedAsyncioTestCase):
+    """R6（2026-10-08）：平峰拉取不许重试。
+
+    `/state?seq=N` 的语义是「把 N 之后的**所有**事件给我」⇒ 丢一批不丢数据，下次唤醒
+    自然补回来。而 22.8% 的物理发送是重试，其中大半是这类"丢了也没事"的增量拉。
+    所以只留一条规则：**没有窗口相位时，429 一次都不重试**。
+    """
+
+    class _Rec:
+        def __init__(self):
+            self.kw = []
+
+        async def get(self, path, **kw):
+            self.kw.append(kw)
+            return {"events": []}
+
+        async def post(self, path, body, **kw):
+            return {}
+
+    def _player(self):
+        p = mk_player(["1w"] * 13)
+        p.client = self._Rec()
+        return p
+
+    async def test_no_retry_when_no_window(self):
+        p = self._player()
+        p._win_phase = ""
+        with mock.patch.object(G, "_RETRY_WINDOW_ONLY", True):
+            await p._poll_short(7)
+        self.assertEqual(p.client.kw[0].get("max_429_retries"), 0,
+                         "平峰增量拉还在重试 —— 那 22.8% 砍不掉")
+
+    async def test_retry_kept_when_window_open(self):
+        """有窗口（碰/吃窗开着）时必须**保留**重试 —— 那批事件里可能就有那张牌。"""
+        p = self._player()
+        p._win_phase = "response_peng"
+        with mock.patch.object(G, "_RETRY_WINDOW_ONLY", True):
+            await p._poll_short(7)
+        self.assertIsNone(p.client.kw[0].get("max_429_retries"),
+                          "开窗时的重试被误关了")
+
+    async def test_switch_off_restores_default(self):
+        p = self._player()
+        p._win_phase = ""
+        await p._poll_short(7)
+        self.assertIsNone(p.client.kw[0].get("max_429_retries"),
+                          "默认行为被改了 —— 开关必须能精确退回")

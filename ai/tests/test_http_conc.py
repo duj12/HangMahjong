@@ -525,3 +525,96 @@ class LinkGateTest(unittest.IsolatedAsyncioTestCase):
     async def test_gate_off_by_default(self):
         """默认不压轮询 —— 压轮询就是压摄入，直接换来过牌窗的超时摸切。"""
         self.assertFalse(H.LINK_GATE_ON)
+
+
+class RetryStormTest(unittest.IsolatedAsyncioTestCase):
+    """R6（2026-10-08）：重试风暴治理的三个开关。
+
+    依据（真服 R0，900s）：**物理发送 10324 vs 逻辑请求 7966 = +29.6%**，多出来的全是重试。
+    而两条路在把重试**重新同步**：常数退避 0.1s（雷群）+ 重试也享有超发白送权。
+    桶本身是错开器（`TOTAL_RPS=15` ⇒ 每 67ms 一个令牌），这两个开关只是**别再绕过它**。
+    """
+
+    @staticmethod
+    def _drain(c):
+        """把 hot 桶**当场**抽干。
+
+        只置 `_hot_tokens=0` 是不够的：`_mk_client` 的 `_hot_last` 是构造时的时刻，
+        回填算出来是天文数字 ⇒ `min(TOTAL_BURST, …) = 1` ⇒ 永远 "ok"，超发路径根本走不到。
+        `HOT_WAIT` 归零同理：不归零时 0.15s 足够回填满 `TOTAL_BURST=1` 个令牌（15/s ⇒ 67ms/个），
+        超发也走不到。两者一起做，超发路径才是**确定性**的。
+        """
+        c._hot_tokens = 0.0
+        c._hot_last = time.monotonic()
+
+    async def test_retry_does_not_overshoot_when_strict(self):
+        """`HZ_RETRY_STRICT=1` ⇒ **首发可以超发，重试必须真等令牌**（不记负债的那条严格路）。
+
+        判据用 `_n_hot_over`：桶抽干后首发白送 1 次；重试若也白送就是 2 次。"""
+        c = _mk_client(conc=2)
+        c.max_429_retries = 1
+        c._client = _Stub429(1)          # 第一次 429，第二次 200
+        self._drain(c)
+        with mock.patch.object(H, "HOT_WAIT", 0.0), \
+             mock.patch.object(H, "RETRY_STRICT", True):
+            await c.request("GET", "/x", priority="hot", timeout=45)
+        self.assertEqual(c._n_hot_over, 1,
+                         "重试也走了超发白送 —— 那正是 22.8% 发送量的来源")
+
+    async def test_retry_overshoots_when_switch_off(self):
+        """默认（`HZ_RETRY_STRICT=0`）必须**逐字保留今日行为**：重试同样白送。
+
+        ⚠️ 这里必须把 `ACT_429_BACKOFF` 也归零，否则测不出来 —— 0.1s 的常数退避在 15/s
+        的桶下**恰好回填一个令牌**，于是重试"碰巧"总能拿到真令牌，白送路径被掩盖。
+        真服上桶被 20+ 并发请求长期压空，掩不住 ⇒ 这几行测的正是"桶空时重试干什么"。
+        这本身也说明了一件事：**0.1s 常数退避是个和桶速共振的数**，稳态下看不出问题。"""
+        c = _mk_client(conc=2)
+        c.max_429_retries = 1
+        c._client = _Stub429(1)
+        self._drain(c)
+        with mock.patch.object(H, "HOT_WAIT", 0.0), \
+             mock.patch.object(H, "ACT_429_BACKOFF", 0.0):
+            await c.request("GET", "/x", priority="hot", timeout=45)
+        self.assertEqual(c._n_hot_over, 2, "默认行为被改了 —— 开关必须能精确退回")
+
+    async def test_jitter_backoff_is_longer_than_the_constant(self):
+        """`HZ_RETRY_JITTER=1` ⇒ hot 的退避不再是同步器那个 0.1s 常数。"""
+        c = _mk_client(conc=2)
+        c.max_429_retries = 1
+        c._client = _Stub429(1)
+        t0 = time.monotonic()
+        with mock.patch.object(H, "RETRY_JITTER", True):
+            await c.request("GET", "/x", priority="hot", timeout=45)
+        dt = time.monotonic() - t0
+        self.assertGreaterEqual(dt, H.RETRY_BASE * 0.5 * 0.9,
+                                f"抖动退避最短档应 ≈{H.RETRY_BASE * 0.5:.2f}s，实测 {dt:.2f}s")
+
+    async def test_jitter_never_applies_to_action_posts(self):
+        """动作 POST 的 0.1s **不许**被抖动改掉 —— "退 1s = 判死刑"只对它成立。"""
+        c = _mk_client(conc=2)
+        c.max_429_retries = 1
+        c._client = _Stub429(1)
+        t0 = time.monotonic()
+        with mock.patch.object(H, "RETRY_JITTER", True):
+            await c.request("POST", "/x", body={}, urgent=True)
+        self.assertLess(time.monotonic() - t0, 0.2,
+                        "动作 POST 的短退避被抖动吃掉了")
+
+    async def test_zero_retries_override(self):
+        """`max_429_retries=0`（平峰拉取用）⇒ 429 直接失败，**一次都不重发**。"""
+        c = _mk_client(conc=2)
+        c.max_429_retries = 2
+        c._client = _Stub429(1)
+        with self.assertRaises(H.ApiError):
+            await c.request("GET", "/x", priority="hot", timeout=45, max_429_retries=0)
+        self.assertEqual(c._n_429, 1)
+        self.assertEqual(c._n_send, 1, "号称不重试却发了不止一次")
+
+    async def test_send_counter_is_physical(self):
+        """`send` 计**物理发送**（含重试）；`GET` 计**逻辑请求**。两者之比就是重试放大倍数。"""
+        c = _mk_client(conc=2)
+        c.max_429_retries = 2
+        c._client = _Stub429(2)
+        await c.request("GET", "/x", priority="hot", timeout=45)
+        self.assertEqual(c._n_get, 1, "GET 应只在 request() 入口记一次")
+        self.assertEqual(c._n_send, 3, "两次 429 + 一次成功 = 3 次物理发送")

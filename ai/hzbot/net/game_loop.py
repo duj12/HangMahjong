@@ -146,6 +146,17 @@ _DISCARD_POST_EST = float(os.environ.get("HZ_DISCARD_POST_EST", "0.35"))
 # 响应窗（碰/吃）也锚到**服务端弃牌的 ts**，理由与出牌兜底表完全同构（见 `_arm_chi_timer`）。
 # `HZ_CLAIM_ANCHOR=0` 精确恢复今日行为（`_win_deadline = recv + peng`、吃窗定时器从"现在"起算）。
 _CLAIM_ANCHOR = os.environ.get("HZ_CLAIM_ANCHOR", "1") != "0"
+# ★★ 2026-10-08 R6：**平峰的增量拉取不重试**（配合 http 层的 `HZ_RETRY_STRICT` / `HZ_RETRY_JITTER`）。
+#
+# 依据（R0 真服实测）：物理发送 10324 次 vs 逻辑请求 7966 次 ⇒ **重试占了 22.8% 的发送量**，
+# 而它是**纯自伤** —— 服务端从没要求我们重试。更关键的是**根本不需要**：
+# `/state?seq=N` 的语义是"给我 **N 之后的所有事件**"，一次 429 丢掉的那批，**下一次唤醒会
+# 连本带利一次补回来**。而 `_poll_short` 现在 429 后本来就 `return None`（当本轮无数据，
+# 调用方不会紧循环），所以"不重试"是安全的。
+# 只有**窗口开着**（`_win_phase` 非空，我们正在等 T+1 碰关 / T+2 吃关 那条权威信号）时才值得
+# 重试 —— 那一次拉取是有时效的，丢了就丢窗。
+# `HZ_RETRY_WINDOW_ONLY=0` 精确恢复今日行为（一律重试）。
+_RETRY_WINDOW_ONLY = os.environ.get("HZ_RETRY_WINDOW_ONLY", "0") != "0"
 # ★ 2026-10-07 R10 事故：`lag` 单条样本**不可用于亚秒级抢窗**。
 #
 # 事件 `ts` 只有整秒精度。探针已经按 `ts+0.5` 去偏（`latency._TS_HALF_MS`），
@@ -925,8 +936,12 @@ class GamePlayer:
         `_advance_cursor` 的补拉传 `bg` —— 它是 best-effort 补救，**不该跟增量拉取抢令牌**。
         """
         try:
+            # R6：平峰不重试（见 `_RETRY_WINDOW_ONLY`）。用**原始属性** `_win_phase` 而不是
+            # `_win_phase_now()` —— 后者有副作用（按本地时钟推进相位），不该在这里被触发。
+            retries = 0 if (_RETRY_WINDOW_ONLY and priority == "hot" and not self._win_phase) else None
             return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}",
-                                         timeout=timeout, priority=priority)
+                                         timeout=timeout, priority=priority,
+                                         max_429_retries=retries)
         except ApiError as e:
             if e.status in (0, 429):     # 超时(无事件) / 429 → 本轮无数据
                 self._note_poll_miss(e)
