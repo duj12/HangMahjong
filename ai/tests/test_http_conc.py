@@ -618,3 +618,57 @@ class RetryStormTest(unittest.IsolatedAsyncioTestCase):
         await c.request("GET", "/x", priority="hot", timeout=45)
         self.assertEqual(c._n_get, 1, "GET 应只在 request() 入口记一次")
         self.assertEqual(c._n_send, 3, "两次 429 + 一次成功 = 3 次物理发送")
+
+
+class NetSplitTest(unittest.IsolatedAsyncioTestCase):
+    """R7a：网络段分桶 —— 把「`_client.request` 里 4~6s 的尾巴」归到具体请求类型上。
+
+    依据：`_poll_short`（read=**1.5s**）与 `_poll`（read=**45s**）打的是**同一个 URL**
+    `/api/games/{gid}/state?seq=N`。于是「`GET_net` p99 秒级」有两种相反的解释：
+    短拉自己慢（真问题）vs 长轮询在等（良性）。不分桶，就可能把局间等待读成摄入延迟。
+    一个**成功**耗时 4.9s 的 GET 在短拉下不可能 ⇒ 那批只能是长轮询。
+    """
+
+    def test_state_short_vs_long_are_separated(self):
+        self.assertEqual(H._net_label("GET", "https://h/api/games/g1/state?seq=7", 1.5),
+                         "state.short")
+        self.assertEqual(H._net_label("GET", "https://h/api/games/g1/state?seq=7", 45.0),
+                         "state.long")
+        self.assertEqual(H._net_label("GET", "https://h/api/games/g1/state?seq=7", None),
+                         "state.long", "不带超时走 default(45s) ⇒ 是长轮询")
+
+    def test_snapshot_is_its_own_bucket(self):
+        """`seq=0` 全量快照与增量 `/state` 是**同一个 endpoint** —— 历史上 5132 次
+        全量快照把 429 打爆，混在一起就分不清是谁在拖尾巴。"""
+        self.assertEqual(H._net_label("GET", "https://h/api/games/g1/state?seq=0", 1.5), "snap")
+        self.assertNotEqual(H._net_label("GET", "https://h/api/games/g1/state?seq=0", 1.5), "state.short")
+
+    def test_other_paths(self):
+        self.assertEqual(H._net_label("GET", "https://h/api/me", None), "me")
+        self.assertEqual(H._net_label("POST", "https://h/api/games/g1/action", 45.0), "act")
+
+    async def test_successful_request_records_split_key(self):
+        c = _mk_client(conc=2)
+        await c.get("/api/games/g1/state?seq=9", timeout=1.5)
+        self.assertIn("GET_net[state.short]", c._probes)
+        self.assertIn("GET_net", c._probes, "整体键必须保留 —— 旧体检行照旧读得到")
+
+    async def test_failed_request_is_no_longer_invisible(self):
+        """★ 旧探针的盲区：非 urgent 路径把 `_probe` 放在 `try/finally` **之后**，
+        请求一抛异常就直接出去了 ⇒ **失败样本一个都进不了统计**，
+        `GET_net max` 看着像"最慢的成功请求"，而更慢的 ConnectTimeout 全被丢掉。"""
+        class Boom:
+            base_url = _BaseURL()          # `request()` 先 join，再进 `_send`
+
+            async def request(self, method, url, **kw):
+                raise H.httpx.ReadTimeout("boom")
+
+        c = _mk_client(conc=2)
+        c._client = Boom()
+        with self.assertRaises(Exception):
+            await c.get("/api/games/g1/state?seq=9", timeout=1.5)
+        errs = [k for k in c._probes if k.startswith("GET_neterr[")]
+        self.assertTrue(errs, f"失败样本又丢了：{list(c._probes)}")
+        self.assertIn("ReadTimeout", errs[0], "失败键要带异常类型，才分得清超时与连接错")
+        self.assertNotIn("GET_net[state.short]", c._probes,
+                         "失败样本不许混进成功行 —— 否则分位数被截断在成功的最大值上")

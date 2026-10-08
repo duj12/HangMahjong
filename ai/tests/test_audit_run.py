@@ -300,3 +300,25 @@ class RetryAmplificationTest(unittest.TestCase):
         """跑批中途取体检（还没有 `轮结束` 标记）时，最后一行必须被收下，别静默消失。"""
         rep = _run([self._req("10:00:10", 50, 10, 90)])
         self.assertIn("**重试放大倍数（第 1 轮）** | **1.500**", rep)
+
+
+class NetSplitReportTest(unittest.TestCase):
+    """R7a：分桶表必须把**短拉**与**长轮询**分开报，否则秒级尾巴不可解读。"""
+
+    LINES = [
+        "10:00:10 INFO  [http-probe] GET_net[state.short] n=300 p50=120 p90=900 p99=1600 max=4900\n",
+        "10:00:12 INFO  [http-probe] GET_net[state.long] n=18 p50=8000 p90=12000 p99=30000 max=45000\n",
+        "10:00:14 INFO  [http-probe] GET_neterr[state.short/ReadTimeout] n=33 p50=1500 p90=1500 p99=1500 max=1500\n",
+    ]
+
+    def test_split_rows_are_rendered_separately(self):
+        rep = _run(self.LINES)
+        self.assertIn("## 网络段分桶", rep)
+        self.assertIn("`GET_net[state.short]`", rep)
+        self.assertIn("`GET_net[state.long]`", rep)
+        # 失败行去掉异常类型归到同一标签下的**独立行**，不许并进成功行
+        self.assertIn("`GET_neterr[state.short]`", rep)
+
+    def test_absent_split_lines_say_nothing(self):
+        """旧日志没有分桶行 ⇒ **整段不出现**（零样本不许报 ✅，也不许凭空造表）。"""
+        self.assertNotIn("网络段分桶", _run(["10:00:10 INFO  HTTP Request: GET https://h/x \"HTTP/1.1 200 OK\"\n"]))

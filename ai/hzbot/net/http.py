@@ -140,6 +140,46 @@ SSE_SLOT_WAIT = float(os.environ.get("HZ_SSE_SLOT_WAIT", "5.0"))
 # 非 urgent 请求等并发槽位的上限（秒）。超时抛 ApiError(0) 交给上层退避——
 # 宁可少打一次，也不能让 MAX_CONC 个卡住的请求把整桌主循环永久堵死。
 CONC_WAIT = float(os.environ.get("HZ_CONC_WAIT", "5.0"))
+
+# ---- 探针分桶（R7a，2026-10-08）------------------------------------------------
+_SNAP_SEQ0 = re.compile(r"[?&]seq=0\b")
+
+
+def _net_label(method: str, url, timeout) -> str:
+    """把一次请求归到「路径类别 / 超时档」，供 `GET_net[<label>]` 分段统计。
+
+    ★ 为什么要**超时档**（这一版的关键，不是可有可无的细分）：
+    `_poll_short`（read=**1.5s**）与 `_poll`（read=**45s**）打的是**同一个 URL** ——
+    `/api/games/{gid}/state?seq=N`，只有超时不同。于是「`GET_net` p99 秒级」这句话
+    现在有两种完全相反的解释：
+      · 短拉自己就慢 ⇒ 真问题，得修；
+      · 长轮询在等（局间等发牌本来就是几十秒的事）⇒ **良性**，一分钱不用花。
+    一个**成功**耗时 4.9s 的 GET，在短拉下**不可能**（1.5s 就断了）⇒ 那批只能是长轮询。
+    不分超时档，就会把良性的局间等待算成「我们的摄入延迟」—— 这是本次归因最容易踩的坑。
+
+    另一处只有分桶才能看见的：`seq=0` **全量快照**（历史上 5132 次把 429 打爆的那个）
+    与增量 `/state` 打的是同一个 endpoint，混在一起时分不清是谁在拖尾巴。
+    """
+    p = str(url).split("?", 1)[0]
+    if p.endswith("/api/me"):
+        return "me"
+    if p.endswith("/state"):
+        if _SNAP_SEQ0.search(str(url)):
+            return "snap"
+        # 只有 state 需要分短/长：其余路径的超时基本固定，分了也没信息量。
+        t = getattr(timeout, "read", timeout)
+        if t is None:
+            return "state.long"          # 不带超时 ⇒ 走 default(45s) ⇒ 长轮询
+        return "state.short" if float(t) <= 5.0 else "state.long"
+    if p.endswith("/action"):
+        return "act"
+    if p.endswith("/match"):
+        return "match"
+    if "/tournaments" in p:
+        return "tourn"
+    return "other"
+
+
 # ---- 链路级共享退避 ----
 # 任一请求吃到"连接层错误"就**全体让路**：10 桌各退各的会合成持续压力，把恢复拖长
 # （实测 0914 夜場冻结期 10 桌 × 每 2.5s 重试 ≈ 4 次/秒的无效请求，持续 6 分钟）。
@@ -612,6 +652,24 @@ class Client:
             return payload
         raise ApiError(429, {"error": "RATE_LIMITED", "message": "exhausted retries"})
 
+    def _probe_net(self, method: str, url, timeout, t1: float, err=None) -> None:
+        """网络段探针：**整体**（`GET_net`，与旧行同键、体检照旧读得到）+ **分桶**。
+
+        分桶键形如 `GET_net[state.short]` / `GET_neterr[state.short/ReadTimeout]`。
+
+        ★ 这里顺带补了一个旧探针的**盲区**（R7a）：非 urgent 路径原来把 `_probe` 放在
+        `try/finally` **之后**，请求一抛异常就直接出去了 ⇒ **失败样本一个都进不了统计**，
+        于是「`GET_net` max 4.9s」看着像"最慢的成功请求"，其实 `ConnectTimeout`/`ReadTimeout`
+        那些**更慢**的失败全被丢掉了。现在成功与失败分两个键记，失败键同时给出异常类型。
+        """
+        dt = (time.monotonic() - t1) * 1000.0
+        self._probe(f"{method}_net", dt)
+        lab = _net_label(method, url, timeout)
+        if err is None:
+            self._probe(f"{method}_net[{lab}]", dt)
+        else:
+            self._probe(f"{method}_neterr[{lab}/{type(err).__name__}]", dt)
+
     async def _send(self, method: str, url, body, timeout, urgent: bool):
         """发请求；并发在飞 ≤MAX_CONC（服务端 >~8 即 429 的根治）。
 
@@ -660,9 +718,12 @@ class Client:
                 r = await self._client.request(
                     method, str(url), json=body if body is not None else None, timeout=to
                 )
+            except BaseException as e:                 # noqa: BLE001 记完就原样抛出
+                self._probe_net(method, url, timeout, t1, e)
+                raise
             finally:
                 self._conc.release()
-            self._probe(f"{method}_net", (time.monotonic() - t1) * 1000.0)
+            self._probe_net(method, url, timeout, t1)
             # 白嫖 Date 头估服务器时钟偏移（`_probe` 只看网络往返，这里补"时钟"那一维）
             self.clock.note_response(t1, time.monotonic(), r.headers.get("date"))
             return r
@@ -675,14 +736,19 @@ class Client:
             pass                                  # 槽位被长轮询占满 → 超发，不排队
         self._probe(f"{method}_conc", (time.monotonic() - t0) * 1000.0)
         t1 = time.monotonic()
+        err = None
         try:
             r = await self._client.request(
                 method, str(url), json=body if body is not None else None, timeout=to
             )
             self.clock.note_response(t1, time.monotonic(), r.headers.get("date"))
             return r
+        except BaseException as e:                     # noqa: BLE001 记完就原样抛出
+            err = e
+            raise
         finally:
-            self._probe(f"{method}_net", (time.monotonic() - t1) * 1000.0)
+            # urgent 分支原来就在 `finally` 里记（失败样本不丢），保持语义、只加标签。
+            self._probe_net(method, url, timeout, t1, err)
             if acquired:
                 self._conc.release()
 

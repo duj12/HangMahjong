@@ -95,7 +95,15 @@ RPS1S = re.compile(r"\[req\] rps1s=(\d+)")
 # `send/(GET+POST)` 就是重试放大倍数。**必须取「每轮最后一行」**：两者都是进程内累计值，
 # 而 run.log 把多轮拼在一起 —— 拿全局最后一行会把上一轮的账算进来。
 REQ_SEND = re.compile(r"\[req\].*?GET=(\d+).*?POST=(\d+).*?\bsend=(\d+)")
-BUCKET = re.compile(r"\[http-probe\] GET_bucket n=(\d+) p50=(-?\d+) p90=(-?\d+) p99=(-?\d+)")
+BUCKET = re.compile(
+    r"\[http-probe\]\s*(?:\[final\]\s+)?GET_bucket n=(\d+) p50=(-?\d+) p90=(-?\d+) p99=(-?\d+)")
+# R7a：网络段**分桶**行 `GET_net[state.short] n=300 p50=…` 与失败行
+# `GET_neterr[state.short/ReadTimeout] n=33 …`。分桶的意义见 `http.py::_net_label`，
+# 一句话：`/state` 的短拉(1.5s)与长轮询(45s)同 URL，混在一起会把良性的局间等待
+# 读成"我们的摄入延迟"。
+NETSPLIT = re.compile(
+    r"\[http-probe\]\s*(?:\[final\]\s+)?(GET|POST)_net(?:err)?\[([^\]]+)\]\s+"
+    r"n=(\d+) p50=(-?\d+) p90=(-?\d+) p99=(-?\d+) max=(-?\d+)")
 # `[claim-budget-dry]` / `[claim-skip]` 都打 `… 本次 +K（累计 M）…` —— **只取增量 K**。
 # ⚠️ 绝不能去解析「累计 M」：那是**每桌各自**的计数器，跨桌相加会翻好几倍（测试锁住这点）。
 DELTA = re.compile(r"\[claim-(?:budget-dry|skip)\].*?本次 \+(\d+)")
@@ -135,6 +143,7 @@ class WindowMetrics:
         self.rps1s = collections.Counter()     # 每秒请求数分布（撞 16/s 墙的证据）
         self.round_req = []                    # 每轮 (逻辑GET, 逻辑POST, 物理send)
         self._last_req = None
+        self.netsplit = {}                     # (method, 是否err, label) -> [(n,p50,p90,p99,max), …]
         self.bucket: list = []     # 每次 GET_bucket 分位行的 (n, p50, p90, p99)
         self.daida_total = 0
         self.daida_open = 0        # ★ 开局那行**必定**与"疑似服务端代打"同时打 ⇒ 中局 = 总 − 开局
@@ -212,6 +221,14 @@ class WindowMetrics:
         bk = BUCKET.search(line)
         if bk:
             self.bucket.append(tuple(int(bk.group(i)) for i in (1, 2, 3, 4)))
+        ns = NETSPLIT.search(line)
+        if ns:
+            # 键 = (方法, 是否失败, 基础标签)。失败行 `state.short/ReadTimeout` 归到 `state.short`
+            # 同一标签下 —— 我们要的是"哪种请求慢"，异常类型只用来分计数不用来分桶。
+            lab = ns.group(2)
+            key = (ns.group(1), "/" in lab, lab.split("/")[0])
+            self.netsplit.setdefault(key, []).append(
+                tuple(int(ns.group(i)) for i in (3, 4, 5, 6, 7)))
         if "疑似服务端代打" in line:
             self.daida_total += 1
         if "【开局第一手被代打】" in line:
@@ -431,7 +448,34 @@ class WindowMetrics:
                          "事件送到手上时窗早就关了。修复判据：p99 **<150ms**。\n")
             else:
                 L.append("")
+        self._render_netsplit(L)
 
+    def _render_netsplit(self, L) -> None:
+        """网络段**分桶**（R7a）：把 `_client.request` 里那 4~6s 的尾巴归到具体请求类型上。
+
+        没有这块，`GET_net p99 秒级` 这句话是**读不出来的** —— `/state` 的短拉（read=1.5s）
+        与长轮询（read=45s）同 URL，而一个**成功**耗时 4.9s 的 GET 只可能是后者。
+        """
+        if not self.netsplit:
+            return
+        self._head(L, "网络段分桶（尾巴到底在哪类请求上）")
+        L.append("| 请求 | 批数 | 样本 | p50 中位 | p90 中位 | p99 中位/最大批 | max 最大批 |")
+        L.append("|---|---|---|---|---|---|---|")
+        # 成功的先列（按 p99 中位降序，尾巴最大的在前），失败行固定垫底。
+        for (meth, is_err, lab), rows in sorted(
+                self.netsplit.items(), key=lambda kv: (kv[0][1], -_med([r[3] for r in kv[1]]))):
+            p99s = [r[3] for r in rows]
+            L.append("| `%s_net%s[%s]` | %d | %d | %.0f | %.0f | **%.0f / %d** | %d |"
+                     % (meth, "err" if is_err else "", lab, len(rows),
+                        sum(r[0] for r in rows),
+                        _med([r[1] for r in rows]), _med([r[2] for r in rows]),
+                        _med(p99s), max(p99s), max(r[4] for r in rows)))
+        L.append("")
+        L.append("> 读法：**只有 `state.short`（短拉，read=1.5s）那一行才是摄入的真延迟**；"
+                 "`state.long`（长轮询，局间等发牌）本来就该是几十秒级，"
+                 "把它算进「我们的摄入慢」是这份体检最容易踩的坑。"
+                 "`*_neterr` 行是**失败**样本（旧探针把这些全丢了），"
+                 "它们不进上面的成功行，只在这里计数。\n")
 
 def sec(m) -> int:
     return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
