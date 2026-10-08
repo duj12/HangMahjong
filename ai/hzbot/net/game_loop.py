@@ -578,6 +578,9 @@ class GamePlayer:
         self._poll_miss: dict[str, int] = {}
         self._poll_miss_n = 0
         self._poll_miss_t = 0.0
+        # R11：长轮询空等（`pending`）回来的次数 —— 每一次都意味着"这桌刚才没有 poll 在飞"。
+        # 必须看得见：它原来还会额外睡 0.15~0.9s 才重挂，而 `poll_gap` p99 正好是这个量级。
+        self._n_pending = 0
         # ★ R8：其中「**已知有新闻**（cursor < _wake_seq）却拉失败」的次数 —— 这一档是**病灶**，
         #   与"兜底空拉失败"（多半本来就没事）分开数，否则跑臂时两者会互相掩盖。
         self._known_miss = 0
@@ -1351,9 +1354,10 @@ class GamePlayer:
                             # 预取任务也要走同一套容错：它是在"先挂后处理"时发出的，
                             # 若当时 429/断网，异常会在 await 这里才冒出来。
                             if e.status in (0, 429):
-                                log.warning("[%s] %s 预取长轮询 %s，0.2s 后重挂",
+                                log.warning("[%s] %s 预取长轮询 %s，%s",
                                             self.cfg.role, self.gid,
-                                            "网络中断" if e.status == 0 else "429 退避耗尽")
+                                            "网络中断" if e.status == 0 else "429（不重试）",
+                                            "0.2s 后重挂" if e.status == 0 else "立刻重挂")
                                 # ★ R10：429 **不睡**（`_poll` 已 `max_429_retries=0`）——
                                 #   下一次 poll 会把内容全带回来，节奏交给严格桶；睡 0.2s
                                 #   只是白瞎 0.2s。网络中断才让路。
@@ -1404,12 +1408,15 @@ class GamePlayer:
                         prefetch.cancel()
                     return
                 if res.get("pending"):
-                    # 空等(≤30s 无新事件)回来：随机退避再重挂。10 桌的长轮询几乎同刻起步，
-                    # 30s 计时也几乎同刻到期——若这段都没事件，10 个 pending 会在同一秒回来、
-                    # 10 条新长轮询同拍发出 → 撞服务端并发上限(~8) → 429 连锁（每次退避 1s，
-                    # 摄入被拖慢）。退避把重挂摊到 ~0.75s 窗口内削峰。
-                    # 代价可忽略：这是"已经白等 30s 之后"的重挂，不在出牌/吃碰窗口的关键路径上。
-                    await asyncio.sleep(random.uniform(0.15, 0.9))
+                    # ★ 2026-10-09 R11：**不再随机退避**（原为 `uniform(0.15, 0.9)`）。
+                    #   旧注释说"这是已经白等 30s 之后的重挂，不在关键路径上"——**实测不成立**：
+                    #   R11 长跑 3 轮的 `poll_gap` **p99 = 748~1118ms**，与那段退避同量级 ⇒
+                    #   这桌在"空等回来 → 睡 ~0.5s → 才重挂"这段里**完全没有 poll 在飞**，
+                    #   期间别人打的牌收不到；而 25 次副露失败里有 12 次是"提交只有 9~24ms
+                    #   仍被拒"（= 我们拿到时就已过窗）。削峰不需要在这里做：严格桶 + `TOTAL_BURST`
+                    #   已经能把 10 桌同拍重挂摊平（那才是桶容量的用途）。
+                    self._n_pending += 1
+                    await asyncio.sleep(0)      # 只让出事件循环，立刻重挂
                     continue
                 # ★ 先挂下一次长轮询（用本批水位），**再**处理本批事件 → 处理期间本桌不瞎。
                 #   本批事件 seq ≤ res["seq"]，故用新水位重挂不会重收本批。
@@ -1479,6 +1486,11 @@ class GamePlayer:
                              self.cfg.role, self.gid, self._discard_probe_no_ts)
                 self._flush_claim_budget()      # 干跑计数的尾巴（<200 的那一截）
                 self._flush_claim_skip()        # 「策略不要」计数的尾巴
+                if self._n_pending:
+                    # ★ R11：长轮询"空等回来"的次数。先前每次都还要睡 0.15~0.9s 才重挂 ⇒
+                    #   这段没有 poll 在飞；这个计数就是那个空窗的频率（判据：应尽量接近 0 次/桌·轮）。
+                    log.info("[probe] %s %s pending 空等回来 %d 次（重挂前不再退避）",
+                             self.cfg.role, self.gid, self._n_pending)
                 if _INGEST_QUIET_DEFER:
                     # R5 取证：省掉的拉取次数。**必须打**，否则"需求降了"只能靠 `[req]` 的
                     # 总数倒推，分不清是合并起了作用还是这一轮本来就闲。
