@@ -72,8 +72,15 @@ fi
 bad=0
 chk() { printf "  %s %s\n" "$1" "$2"; [ "$1" = "❌" ] && bad=$((bad + 1)); return 0; }
 echo "== 自查 $ZIP （commit ${COMMIT}）=="
-if unzip -l "$ZIP" | awk 'NR>3{print $4}' | grep -v '^\.git/' \
-     | grep -qiE '__pycache__|\.pyc$|^logs/|token|bugs/|\.DS_Store|dist/'; then
+# ⚠️ 2026-10-08 修假阳性：原来用一条 `grep -qiE '…|token|…'` 扫**任意位置**的 "token"，
+#   于是 `ai/tests/test_free_token_guard.py`（**源码**，只是文件名里有 token）把自查打成 ❌，
+#   打包被自己的守卫挡住。分成两条：
+#     · 垃圾/目录类：照旧按路径扫；
+#     · 令牌类：只看**非 .py** 的条目（数据文件才可能是令牌；源码文件名带 token 是正常的）。
+_LIST="$(unzip -l "$ZIP" | awk 'NR>3{print $4}' | grep -v '^\.git/')"
+if printf '%s\n' "$_LIST" | grep -qiE '__pycache__|\.pyc$|(^|/)logs/|(^|/)bugs/|\.DS_Store|^dist/'; then
+  chk ❌ "包内混入敏感/垃圾文件"
+elif printf '%s\n' "$_LIST" | grep -viE '\.py$' | grep -qiE '(^|/)comp_token|(^|/)tokens?[._-]|token\.txt$'; then
   chk ❌ "包内混入敏感/垃圾文件"
 else
   chk ✅ "无敏感/垃圾文件（token*/logs/bugs/pycache）"

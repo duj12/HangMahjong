@@ -938,6 +938,20 @@ class GamePlayer:
         if t and not t.done() and t is not asyncio.current_task():
             t.cancel()
 
+    def _rearm_after_failed_discard(self) -> None:
+        """出牌提交**确定没落地**（网络中断 / 429 退避耗尽）→ 把兜底表重新挂上。
+
+        为什么必须重挂：`_submit` **一开火就把表撤了**（见那里的 R10 注释：防兜底在 POST
+        在飞时把同一张再打一遍）。撤了不补，这一手就彻底没有兜底，服务端会替我们摸切。
+        `_arm_discard_timer(None)` 按**当前**估计的剩余预算算 delay；窗口已过它会自己判
+        "放弃"（不会打出必空的一枪）。**409 不在这里补**：那说明服务端已受理/已过相位，
+        补枪只会再吃一发 `cannot discard in phase N`，交给紧随其后的重同步重判。
+        """
+        if self._closed or self._discard_owed:
+            return
+        self._discard_owed = True
+        self._arm_discard_timer(None)
+
     async def _discard_after(self, delay: float):
         try:
             await asyncio.sleep(delay)
@@ -1112,6 +1126,30 @@ class GamePlayer:
         await self._advance_cursor(res.get("seq"), "全量快照")
         return Board(res.get("snapshot") or {})
 
+    async def _resync_board(self) -> Board:
+        """重同步取快照：**先用当前 cursor 拉**，拿不到再退回 `seq=0`。
+
+        门户 §2.1/v10 原文：poll 的 `seq` **落后当前局**（客户端还停在上一局）时
+        **立即返回全量快照**（`gap:true`，含 `my_hand/round_no/phase`）⇒ 用当前 cursor 拉
+        与 `seq=0` **语义等价**（两者给出的快照都是规范真相），但两点更好：
+          ① **不把游标归零** —— 本局已消费的事件不会被"卷走"再补拉一遍；
+          ② 落在同一局内时它返回的是**增量**，比全量小得多。
+        为什么在意：这一步在主循环上是**阻塞**的（`await` 一轮往返），而实测
+        **88% 的中局摸切前面 4 秒内都有一次 `seq=0` 全量重同步** —— 阻塞的那一轮
+        正好把 3s 出牌窗吃掉。全量 `seq=0` 只在真正需要"从头重建"时用（局初、重连）。
+        """
+        try:
+            res = await self.client.get(f"/api/games/{self.gid}/state?seq={self.cursor}",
+                                        timeout=20.0, priority="bg")
+            self._t_batch_recv = time.monotonic()
+            snap = res.get("snapshot") or {}
+            if snap:
+                self.cursor = max(self.cursor, int(res.get("seq") or 0))
+                return Board(snap)
+        except Exception:                       # noqa: BLE001 退回全量，绝不把异常抛进主循环
+            pass
+        return await self._full_snapshot()
+
     async def _peek_snapshot(self) -> Board:
         """只读快照：不推进轮询 cursor。辅助查窗等探针专用——推进 cursor 会把
         “自己摸牌”等新事件吞掉（事件 seq ≤ 快照 seq 后不再增量投递 → 代打）。"""
@@ -1198,7 +1236,8 @@ class GamePlayer:
                         prefetch = None
                     self._needs_resync = False
                     try:
-                        b = await self._full_snapshot()
+                        # ★ R10：重同步**用当前 cursor**，不用 seq=0（见 `_resync_board`）。
+                        b = await self._resync_board()
                         self._sync(b)
                         await self._decide_snapshot_turn(b, "重同步后")   # 重同步后若正轮到我 → 补决策
                     except Exception:  # noqa: BLE001
@@ -2546,7 +2585,7 @@ class GamePlayer:
                 if await self._submit({"action": "discard", "tile": decline}):
                     return
                 # 拒胡的弃张也被 409 → 快照兜底按权威手出牌，不反悔回头胡
-                b = await self._full_snapshot()
+                b = await self._resync_board()          # ★ R10：cursor 拉，不归零
                 self._sync(b)
                 if b.phase == "draw" and b.turn == self.seat and self.seat >= 0:
                     catch = bool((b.god or {}).get("catch_play"))
@@ -2558,7 +2597,9 @@ class GamePlayer:
             return
         if _retried:
             return
-        b = await self._full_snapshot()  # 409：快照重同步一次
+        # ★ R10：409 后的重同步用**当前 cursor**（v10：落后当前局会立即返回全量快照，
+        #   语义等价但不把游标归零、不卷走本局已消费的事件），且比 seq=0 小得多。
+        b = await self._resync_board()
         was_new = self._sync(b)
         if was_new:
             if self._is_dealer_turn(b):
@@ -2647,6 +2688,14 @@ class GamePlayer:
             # `except ApiError` 永不触发、无日志、不触发监督，只有 heartbeat 60s 才救得回。
             _act = action.get("action")
             if _act == "discard":
+                # ★ 2026-10-08 R10：**开火即撤兜底表**（在 POST 之前）。
+                #   旧行为是"POST 成功返回后才撤" ⇒ 首枪还在网络上飞（服务端响应尾巴
+                #   p99 可以到 2s+）的时候，1 秒后的兜底定时器看到 `_discard_owed` 仍是 True，
+                #   就把**同一张**再打一遍 —— 服务端回 `cannot discard in phase 2`
+                #   （整轮 27 次，是全部 409 里最大的一类）。而 88% 的中局摸切就发生在
+                #   这类 409 之后的重同步窗口里（同一个时钟里既是因也是果）。
+                #   失败时由 `_rearm_after_failed_discard` 按剩余预算补挂（见它的 docstring）。
+                self._settle_discard()
                 if self._lat_draw_ts is None:
                     # 本次出牌没有自家摸牌事件（局初庄家 / 吞牌兜底）⇒ 出牌窗效率**量不了**。
                     # 显式计数（收桌时可见），**绝不**拿上一轮的 ts 硬算 —— 那是假超窗的来源。
@@ -2701,6 +2750,8 @@ class GamePlayer:
                 # （实测：会话里只有一桌 Server disconnected，另外 9 桌陪葬）。
                 log.warning("[%s] %s 动作 %s → %s（视为未提交）", self.cfg.role, self.gid, action,
                             "网络中断" if e.status == 0 else "429 退避耗尽")
+                if action.get("action") == "discard":
+                    self._rearm_after_failed_discard()     # 这一枪确定没落地 → 补兜底
                 return False
             # 其余错误（5xx / 载荷异常…）**一律不抛**：上面的注释写着"绝不 raise"，但旧代码
             # 在这里 raise 了 —— 抛出会穿过 main_free 的 gather 干掉整张桌（实测 2026-09-12
@@ -2715,6 +2766,8 @@ class GamePlayer:
             log.error("[%s] %s 提交 %s 异常（%d/%d）: %r",
                       self.cfg.role, self.gid, action, self._submit_fails + 1,
                       _SUBMIT_FAIL_LIMIT, e)
+            if action.get("action") == "discard":
+                self._rearm_after_failed_discard()
             self._note_submit_fail()
             return False
 
