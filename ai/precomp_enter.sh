@@ -97,25 +97,61 @@ PY
 
 # 在跑的 run_free_forever.sh 的日志目录（绝对路径，一行一个）。用 python 解析 `ps`，
 # 因为脚本正文里含 "run_free_forever.sh" 这串字，`pgrep -f` 会命中自己。
+#
+# ★ 2026-10-08 修：光"命令行里有这串字"**远远不够** —— 任何**别的**进程只要命令行里带上
+#   `run_free_forever.sh <某个词>`（grep 它、tail 日志、编辑器、我自己的 shell），就会被当成
+#   "在跑的跑批"，然后被 `touch <乱路径>/STOP`；更糟的是等待循环 `while [ -n "$(list_free_dirs)" ]`
+#   会一直看见这个幽灵，白等满 FREE_WAIT_S 才带告警进场。这就是本脚本开头说的
+#   `run_comp_at.sh` 那个"匹配到自己"的老毛病，只是换了一处。
+#   两道判据（都要）：
+#     ① 那个 token 必须是一次**真实调用**而不是"被提到"：它在命令行首位，或前一个 token
+#        是 shell / env 类（`bash`/`sh`/`zsh`/`env`/`nohup`/`caffeinate`/`sudo`/`setsid`）
+#        或形如 `K=V` 的环境赋值（`nohup env CODE_DIR=… ./run_free_forever.sh …` 这种写法）；
+#        并且 realpath 能落到我们自己身上。
+#        ⇒ `grep STOP run_free_forever.sh X`、`echo run_free_forever.sh X`、`tail -f …` 全被挡掉。
+#     ② 后面的日志目录必须**真实存在**（`run_free_forever.sh` 开机第一件事就是 `mkdir -p`）。
+#   测试钩子：`PRECOMP_PS_FILE=<文件>` 时改从该文件读 ps 输出（供单测注入）。正常路径不设它。
 list_free_dirs() {
-  /usr/bin/python3 - "$PWD" <<'PY'
+  /usr/bin/python3 - "$PWD" "${PRECOMP_PS_FILE:-}" <<'PY'
 import os, subprocess, sys
 ai = sys.argv[1]
-try:
-    out = subprocess.run(["/bin/ps", "-ax", "-o", "command="],
-                         text=True, capture_output=True).stdout
-except Exception:
-    out = ""
+me = os.path.realpath(os.path.join(ai, "run_free_forever.sh"))
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "env", "nohup", "sudo",
+          "caffeinate", "setsid", "time"}
+inject = sys.argv[2] if len(sys.argv) > 2 else ""
+if inject:
+    try:
+        out = open(inject, encoding="utf-8", errors="replace").read()
+    except Exception:
+        out = ""
+else:
+    try:
+        out = subprocess.run(["/bin/ps", "-ax", "-o", "command="],
+                             text=True, capture_output=True).stdout
+    except Exception:
+        out = ""
 seen = set()
 for line in out.splitlines():
     toks = line.split()
     idx = next((i for i, t in enumerate(toks)
-                if t.endswith("run_free_forever.sh")), None)
+                if os.path.basename(t) == "run_free_forever.sh"), None)
     if idx is None or idx + 1 >= len(toks):
+        continue
+    # ① 必须像"调用"而不是"提到"
+    if idx > 0:
+        prev = toks[idx - 1]
+        if os.path.basename(prev) not in SHELLS and "=" not in prev:
+            continue
+    cand = toks[idx]
+    if not (os.path.realpath(cand) == me
+            or os.path.realpath(os.path.join(ai, cand)) == me):
         continue
     d = toks[idx + 1]
     d = d if os.path.isabs(d) else os.path.join(ai, d)
     d = os.path.normpath(d)
+    # ② 必须是真实存在的目录
+    if not os.path.isdir(d):
+        continue
     if d not in seen:
         seen.add(d)
         print(d)

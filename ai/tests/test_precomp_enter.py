@@ -15,6 +15,7 @@ import http.server
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -51,6 +52,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 class _FakeServer:
     def __enter__(self):
+        _Handler.tournament_id = ""   # 类属性会被各测试改，这里复位，免得上一条污染下一条
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
@@ -135,6 +137,85 @@ class ScriptWiringTest(unittest.TestCase):
     def test_syntax_is_valid_bash(self):
         r = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+
+def _extract(pyfunc_marker: str) -> str:
+    """抠出脚本里内嵌的那段 python（从 marker 到 heredoc 结束符 `PY`）。"""
+    src = SCRIPT.read_text(encoding="utf-8")
+    start = src.index(pyfunc_marker, src.index("list_free_dirs() {"))
+    end = src.index("\nPY\n", start)
+    return src[start:end]
+
+
+class ListFreeDirsTest(unittest.TestCase):
+    """「哪张桌在跑跑批」的识别器 —— 别把**提到**脚本名的进程当成**在跑**它。
+
+    2026-10-08 实测踩到：`grep STOP run_free_forever.sh 从哪读` 这种命令行会被抓成"在跑的
+    跑批"，于是 ① 往乱路径 touch STOP，② 等待循环一直看见幽灵、白等满 30 分钟才带告警进场。
+    这正是脚本开头记的 `run_comp_at.sh`「匹配到自己」的老毛病换了个地方。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.code = _extract("import os, subprocess, sys")
+
+    def _run(self, ps_lines, tmpdir):
+        psf = Path(tmpdir) / "ps.txt"
+        psf.write_text("\n".join(ps_lines) + "\n", encoding="utf-8")
+        r = subprocess.run([sys.executable, "-c", self.code, str(AI), str(psf)],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [l for l in r.stdout.splitlines() if l.strip()]
+
+    def test_real_invocations_are_reported(self):
+        with tempfile.TemporaryDirectory() as td:
+            a, b, c = (Path(td) / n for n in ("dA", "dB", "dC"))
+            for p in (a, b, c):
+                p.mkdir()
+            got = self._run([
+                f"bash ./run_free_forever.sh {a}",
+                f"nohup env MAX_HOURS=48 CODE_DIR=/x ./run_free_forever.sh {b}",
+                f"{AI}/run_free_forever.sh {c}",
+            ], td)
+        self.assertEqual(sorted(got), sorted([str(a), str(b), str(c)]))
+
+    def test_mere_mentions_are_not_runners(self):
+        """命令行里只是**提到**脚本名的进程，一概不算在跑。"""
+        with tempfile.TemporaryDirectory() as td:
+            dirs = []
+            for n in ("dD", "dE", "dF"):
+                p = Path(td) / n
+                p.mkdir()
+                dirs.append(str(p))
+            got = self._run([
+                f"grep STOP run_free_forever.sh {dirs[0]}",
+                f"echo run_free_forever.sh {dirs[1]}",
+                f"tail -n 20 run_free_forever.sh {dirs[2]}",
+            ], td)
+        self.assertEqual(got, [])
+
+    def test_different_script_with_same_basename_is_ignored(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "dG"
+            d.mkdir()
+            other = Path(td) / "other" / "run_free_forever.sh"
+            other.parent.mkdir()
+            other.write_text("#!/bin/sh\n", encoding="utf-8")
+            got = self._run([f"bash {other} {d}"], td)
+        self.assertEqual(got, [])
+
+    def test_nonexistent_log_dir_is_ignored(self):
+        with tempfile.TemporaryDirectory() as td:
+            got = self._run(["bash ./run_free_forever.sh logs/没有这个目录"], td)
+        self.assertEqual(got, [])
+
+    def test_duplicate_dirs_collapse(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "dH"
+            d.mkdir()
+            got = self._run([f"bash ./run_free_forever.sh {d}",
+                             f"nohup ./run_free_forever.sh {d}"], td)
+        self.assertEqual(got, [str(d)])
 
 
 if __name__ == "__main__":
