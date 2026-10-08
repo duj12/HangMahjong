@@ -1747,3 +1747,93 @@ class DiscardWatchdogTest(unittest.IsolatedAsyncioTestCase):
         p._settle_discard()                      # 但"欠一次出牌"已经结清
         await asyncio.sleep(2.2)
         self.assertEqual(p.client.posted, [], "非我方回合自出 → 白吃 409")
+
+
+class QuietDeferTest(unittest.TestCase):
+    """R5（`HZ_INGEST_QUIET_DEFER`）：吃窗相位的"静默合并"判据。
+
+    只测**判据本身**（`_quiet_deferrable` / `_quiet_remaining` / `_win_polls` 的起点），
+    不动真实摄入循环 —— 那个函数的时序由 `[quiet] 省掉 N 次拉取` 在跑批里取证。
+    """
+
+    def _mk(self, *, chi=False):
+        """开一个窗口（`recv` = 现在）。`chi=True` 时把本地相位推到吃窗。"""
+        p = mk_player(["1w", "2w", "3w"])
+        p._open_window(discarder=1, tile="5w", recv=time.monotonic())
+        if chi:
+            p._win_deadline = time.monotonic() - 1e-6   # 让"碰窗走满"成立
+            self.assertEqual(p._win_phase_now(), "response_chi")
+        return p
+
+    def test_open_window_counts_the_discard_fetch_as_one(self):
+        """带回弃牌的那一次拉取就是第 1 次 —— 否则下面的 `>=2` 判据会整体错位一格。"""
+        p = self._mk()
+        self.assertEqual(p._win_polls, 1)
+        self.assertEqual(p._win_phase, "response_peng")
+
+    def test_not_deferrable_in_peng_phase(self):
+        """碰窗相位那条 `timeout{window:\"peng\"}` 是"权威"吃窗信号，必须实时拿。"""
+        p = self._mk()
+        p._win_polls = 9                  # 就算拉过很多次，相位不对也不许 defer
+        self.assertEqual(p._win_phase_now(), "response_peng")
+        self.assertFalse(p._quiet_deferrable())
+
+    def test_not_deferrable_before_two_polls(self):
+        """第 2 次拉取（碰窗关）还没发生 ⇒ 现在的唤醒不是吃窗关，不能省。"""
+        p = self._mk(chi=True)
+        p._win_polls = 1
+        self.assertFalse(p._quiet_deferrable())
+
+    def test_deferrable_in_chi_phase_after_two_polls(self):
+        p = self._mk(chi=True)
+        p._win_polls = 2
+        self.assertTrue(p._quiet_deferrable())
+
+    def test_never_deferrable_when_we_want_to_chi(self):
+        """`_want_chi` 非空 ⇒ 必须实时看事件，睡了就可能错过自己的吃。"""
+        p = self._mk(chi=True)
+        p._win_polls = 2
+        p._want_chi = {"tile": "5w", "key": 0, "consumes": 0}
+        self.assertFalse(p._quiet_deferrable())
+
+    def test_never_deferrable_when_claim_in_flight(self):
+        """`_window_busy` = 正在提交吃窗判定 ⇒ 同理不许睡。"""
+        p = self._mk(chi=True)
+        p._win_polls = 2
+        p._window_busy = True
+        self.assertFalse(p._quiet_deferrable())
+
+    def test_never_deferrable_when_resyncing_or_between_rounds(self):
+        for attr in ("_needs_resync", "_await_new_round"):
+            p = self._mk(chi=True)
+            p._win_polls = 2
+            setattr(p, attr, True)
+            self.assertFalse(p._quiet_deferrable(), attr)
+
+    def test_deferrable_again_only_until_chi_closes(self):
+        """吃窗一过相位变 \"\" ⇒ 立即不再 defer，下一轮循环就会去拉（不会死睡）。"""
+        p = self._mk(chi=True)
+        p._win_polls = 2
+        self.assertTrue(p._quiet_deferrable())
+        p._win_deadline = time.monotonic() - 1e-6       # 吃窗也走满
+        self.assertFalse(p._quiet_deferrable())
+
+    def test_remaining_is_bounded_and_includes_margin(self):
+        p = self._mk(chi=True)
+        p._win_deadline = time.monotonic() + 0.5
+        r = p._quiet_remaining()
+        self.assertGreater(r, 0.5)                      # 截止点 + margin
+        self.assertLessEqual(r, 1.5)                    # 封顶：锚异常时不许死睡
+        p._win_deadline = time.monotonic() + 999.0
+        self.assertEqual(p._quiet_remaining(), 1.5)
+
+    def test_sequence_discard_then_peng_close_then_skip(self):
+        """整条序列：①弃牌拉取 ②碰窗关拉取 ③吃窗关 = 可省的那一次。"""
+        p = self._mk()                                  # ①
+        self.assertEqual(p._win_polls, 1)
+        p._win_deadline = time.monotonic() - 1e-6
+        p._win_phase_now()                              # 碰窗走满 → 吃窗相位
+        self.assertFalse(p._quiet_deferrable(), "第 2 次（碰窗关）不该被省")
+        p._win_polls += 1                               # ② 碰窗关拉取完成
+        self.assertTrue(p._quiet_deferrable(), "第 3 次（吃窗关）该被省")
+        self.assertEqual(p._n_quiet_skip, 0)            # 计数由摄入循环写，判据本身不写

@@ -228,6 +228,35 @@ _CHI_RETRY_GAP = float(os.environ.get("HZ_CHI_RETRY_GAP", "0.25"))
 #    （剩下的 1.1/1.2/1.3 已经拿走大部分收益）。
 #   只对"刚从静止被唤醒"的那次拉取生效：已经落后（cursor < wake_seq）时**立刻拉**，绝不加延迟。
 _INGEST_COALESCE_MS = float(os.environ.get("HZ_INGEST_COALESCE_MS", "0"))
+# ★★ 2026-10-08 R5：**吃窗相位的"静默合并"**（`HZ_INGEST_QUIET_DEFER`，默认 0 = 今日行为）。
+#
+# **为什么会有这个开关**（真服自由对战五臂实测，详见 docs/PROGRESS.md「五臂收敛结论」）：
+# 五臂（超发开/关、长轮询×2、墙守卫）都只是在**搬同一份需求**去挤同一个 15/s 的桶 ——
+# 实测一次 GET 只带回 **2.00** 条事件、GET/s = **9.19**、ρ = **0.61**，没有一臂改变总量。
+# 而需求侧的大头极其集中：**`timeout` 事件占全部摄入的 58.8%**（27178/46241），
+# **每张弃牌伴随 3.4 条**，且全部 `win=0`（不开任何窗口）；真正开窗的只有 16.7%。
+#
+# **这 3 次拉取分别是**（服务端窗口是硬的，见 `_CHI_MARGIN` 上方那段）：
+#   ① `T+0` 弃牌本身 —— **必须实时**（我们要决定碰/吃）；
+#   ② `T+1` `timeout{window:"peng"}` —— **必须实时**：它是"权威"吃窗信号（`来源=权威`）；
+#   ③ `T+2` `timeout{window:"chi"}` —— **可以省**：它在代码里的**唯一效应**是
+#      `_close_window(); _want_chi = None`，而 `_win_phase_now()` 的本地相位给出同一结论。
+#
+# ⇒ 开关打开时：**只在吃窗相位、且本窗口已经拉过 ≥2 次**时，把这第 ③ 次唤醒**只记水位不拉**，
+#   攒到吃窗关（`_win_deadline`）之后与下一条事件**合并成一次 GET**。
+#   **合并点落在 `T+2`，正是下一个可动作事件（下一家的摸牌/弃牌）的最早时刻 ⇒ 不损失任何时序**：
+#   那些事件要再过一个摄入延迟才到我们手上，而我们在 `T+2+margin` 就已经恢复拉取。
+#
+# **省的是 1/3 的 GET**（每张弃牌 3 拉 → 2 拉）⇒ 目标 ρ 0.61 → ~0.41。
+# ⚠️ **要老实说清它能买什么**：默认臂（R0）的桶排队 p99 已经是 **215ms**，是被
+#   `HOT_WAIT=0.15` 硬封顶的，**不是被 ρ 顶的** —— 所以**别指望桶 p99 会明显下降**；
+#   它买的是**429 与 `rps1s` 贴墙**（R0 实测 rps1s>15 占 18.9%）。
+# ⚠️ **不许**把这个开关做成"弃牌那一拉也推迟"或"碰窗关那一拉也推迟"：
+#   前者推迟 = 碰/吃决策直接晚一个窗；后者推迟 = 丢掉"权威"吃窗信号（R22 定案的主力路径）。
+_INGEST_QUIET_DEFER = os.environ.get("HZ_INGEST_QUIET_DEFER", "0") != "0"
+# 恢复拉取的**安全余量**：吃窗截止后还要等这么久才去拉，确保服务端那条吃窗关已经落地
+# （我们只在本地锚上算 T+2，锚本身有残差）。太小 = 白拉一次（合并失败），太大 = 白白多等。
+_QUIET_MARGIN = float(os.environ.get("HZ_QUIET_MARGIN", "0.10"))
 # 副露提交预算闸（Phase 2.2）。**默认 0 = 只计数、不跳过**（见 `_claim_budget_ok` docstring）。
 #
 # 为什么默认不拦：R1 实测 peng 提交 p90=5002ms / p50=32ms（尾巴极长），
@@ -408,6 +437,11 @@ class GamePlayer:
         self._win_tile: str | None = None  # 窗口对应的弃牌
         self._win_discarder = -1          # 该弃牌者座
         self._win_deadline = 0.0          # 当前相位截止（time.monotonic）
+        # ★ 2026-10-08 R5：本窗口内**已发生过的唤醒拉取次数**（`_INGEST_QUIET_DEFER` 的判据）。
+        #   期望序列 = ①弃牌本身、②`timeout{window:"peng"}`；第 ③ 次（吃窗关）可省。
+        #   在 `_open_window` 归零，每次 `_poll_short` 成功返回时 +1。
+        self._win_polls = 0
+        self._n_quiet_skip = 0            # 取证：静默合并实际省掉的拉取次数
         self._chi_task: asyncio.Task | None = None   # 吃窗本地定时器（碰窗走满后判吃）
         # ★ 2026-10-07 深夜：吃窗这一枪到底是谁开的 —— "兜底"（本地估计定时器）还是
         #   "权威"（服务端 timeout{window:"peng"} 事件）。纯取证字段，不参与任何判定。
@@ -598,6 +632,9 @@ class GamePlayer:
         if _CLAIM_ANCHOR and lag_ms:
             anchor -= self._claim_lag_ms(lag_ms) / 1000.0
         self._win_anchor = anchor
+        # R5：本窗口内的拉取次数从 **1** 起算 —— 带回这张弃牌的**那一次**拉取就是第 1 次。
+        # 之后 `_poll_short` 成功返回时再 +1（见 `_INGEST_QUIET_DEFER` 的序列注释）。
+        self._win_polls = 1
         if not tile or tile == _BAI_CODE:
             self._win_phase = ""          # 财神不能被吃/碰/杠
             self._win_deadline = 0.0
@@ -605,6 +642,29 @@ class GamePlayer:
         peng, _ = self._win_secs()
         self._win_phase = "response_peng"
         self._win_deadline = anchor + peng
+
+    def _quiet_deferrable(self) -> bool:
+        """R5：这次唤醒是否**只可能**承载 `timeout{window:"chi"}` ⇒ 可以不拉（见 `_INGEST_QUIET_DEFER`）。
+
+        四个条件全都必要，少一个都不能省：
+        · **在吃窗相位** —— 碰窗相位那条 `timeout{window:"peng"}` 是"权威"吃窗信号，必须实时拿；
+        · **本窗口已经拉过 ≥2 次** —— 第 1 次是弃牌本身、第 2 次是碰窗关；只有第 3 次才是吃窗关；
+        · **我们自己不吃这张牌**（`_want_chi is None`）—— 想吃就必须实时看事件，不能睡；
+        · **不在提交/重同步/等新局的途中** —— 那几种状态里任何一条事件都可能改变下一步。
+        """
+        if self._want_chi is not None or self._window_busy:
+            return False
+        if self._needs_resync or self._await_new_round:
+            return False
+        if self._win_polls < 2:
+            return False
+        # ⚠️ `_win_phase_now()` 有副作用（按本地时钟推进相位）—— 这里**要的就是**它推进：
+        #    吃窗一过相位就变 ""，下一轮循环自然不再 defer、立刻去拉。
+        return self._win_phase_now() == "response_chi"
+
+    def _quiet_remaining(self) -> float:
+        """睡到吃窗关（`_win_deadline`）之后 `_QUIET_MARGIN`，**封顶 1.5s** 防止锚异常时死睡。"""
+        return min(max(0.0, self._win_deadline - time.monotonic()) + _QUIET_MARGIN, 1.5)
 
     def _win_phase_now(self) -> str:
         """按本地时钟推进窗口相位并返回当前相位（碰窗走满 → 吃窗 → 关）。
@@ -1034,6 +1094,16 @@ class GamePlayer:
                         #   **只在这种"本来就在等"的情况下合并**：已经落后（cursor<wake_seq）
                         #   说明手上有积压，立刻拉，绝不额外加延迟。
                         await asyncio.sleep(_INGEST_COALESCE_MS / 1000.0)
+                    if _INGEST_QUIET_DEFER and self._quiet_deferrable():
+                        # ★ 2026-10-08 R5：吃窗相位的"静默合并"（见 `_INGEST_QUIET_DEFER`）。
+                        #   本次唤醒只可能承载 `timeout{window:"chi"}`（吃窗关），而那条在代码里的
+                        #   **唯一效应**是 `_close_window()` —— 本地 `_win_phase_now()` 有同一结论。
+                        #   睡到吃窗关之后（`_win_deadline + _QUIET_MARGIN`）再拉，与下一条事件
+                        #   合并成一次 GET。**不损失时序**：合并点 T+2 正是下一家的最早可动作时刻，
+                        #   那些事件还要再过一整个摄入延迟才到我们手上。
+                        self._n_quiet_skip += 1
+                        await asyncio.sleep(self._quiet_remaining())
+                        continue
                     res = await self._poll_short(self.cursor)
                     if res is None:
                         # 短拉 429/超时：**指数退避** 0.2→0.4→0.8 封顶 1s。
@@ -1043,6 +1113,9 @@ class GamePlayer:
                         await asyncio.sleep(self._short_back)
                         continue
                     self._short_back = 0.0
+                    if self._win_phase:
+                        # R5：本窗口内的第 N 次拉取（`_open_window` 已把弃牌那一拉记成 1）。
+                        self._win_polls += 1
                 else:
                     # ★ 流水线重武装（2026-09-12，M10 碰窗专项）：
                     #   下一轮长轮询**在处理本批事件之前**就已经挂上了（见下方"先挂后处理"），
@@ -1174,6 +1247,11 @@ class GamePlayer:
                              self.cfg.role, self.gid, self._discard_probe_no_ts)
                 self._flush_claim_budget()      # 干跑计数的尾巴（<200 的那一截）
                 self._flush_claim_skip()        # 「策略不要」计数的尾巴
+                if _INGEST_QUIET_DEFER:
+                    # R5 取证：省掉的拉取次数。**必须打**，否则"需求降了"只能靠 `[req]` 的
+                    # 总数倒推，分不清是合并起了作用还是这一轮本来就闲。
+                    log.info("[quiet] %s %s 吃窗静默合并：省掉 %d 次拉取",
+                             self.cfg.role, self.gid, self._n_quiet_skip)
                 self.client.clock.check()
             except Exception:  # noqa: BLE001 探针收工绝不能影响收摊
                 log.debug("[%s] %s 探针收工异常", self.cfg.role, self.gid, exc_info=True)
