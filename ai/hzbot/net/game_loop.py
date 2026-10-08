@@ -296,6 +296,16 @@ HZ_CLAIM_BUDGET = os.environ.get("HZ_CLAIM_BUDGET", "0") != "0"
 #   · 兜底空拉：维持今日行为（1.5s + 指数退避）。
 #
 # 默认 0 = 今日行为（照 R5 纪律：先跑臂，赢了再改默认）。
+#
+# ★★ **2026-10-08 跑臂结论：净负，别开**（10 桌 × 1 轮 × 两臂，同冻结包 `4777626`）★★
+#   · 范围先量过：已知有新闻只占摄入拉取 **18.6%**（7615 次里 1416 次）。
+#   · **开关只做到一半**：2.5s 超时确实把 `ReadTimeout` 砍了 **−25%**（361→270）、
+#     `known_fetch` 窗最大值 −30%（2961→2082ms）；
+#   · **但固定 50ms 退避把重试放大顶上去**：1.310→**1.388** ⇒ 429 **3852→4945**、
+#     `rps1s`>15 占比 25.5%→**44.6%**、`RATE_LIMITED` **+34%**、合计失败 882→949、
+#     疑似代打 16→21。**「更猛地重试」压不住 429，又一次应验 R0–R6 那条。**
+#   · 即便只保留"放宽超时、退避不动"这半个，最好情形也只是 ~0.8% 的已知拉取被救回
+#     ⇒ **杠杆太小，不值得再开轮次**。文档见 `docs/PROGRESS.md` §R8。
 _INGEST_KNOWN_NEWS = os.environ.get("HZ_INGEST_KNOWN_NEWS", "0") != "0"
 _KNOWN_NEWS_TIMEOUT = float(os.environ.get("HZ_KNOWN_NEWS_TIMEOUT", "2.5"))
 _KNOWN_NEWS_BACKOFF = float(os.environ.get("HZ_KNOWN_NEWS_BACKOFF", "0.05"))
