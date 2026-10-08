@@ -271,3 +271,32 @@ class ClaimWindowMetricsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetryAmplificationTest(unittest.TestCase):
+    """R6：**物理发送 / 逻辑请求** = 重试放大倍数，必须**按轮**取。
+
+    `GET`/`POST`/`send` 都是进程内累计值，而 run.log 把多轮拼在一起 —— 拿全局最后一行
+    会把上一轮的账算进来，比值被稀释。所以取的是每个 `第 N 轮结束` **之前**那一行。
+    """
+
+    @staticmethod
+    def _req(t, g, p, s):
+        return ("%s INFO  [req] rps1s=5 rps5s=4.0 GET=%d seq0=0 POST=%d 429=0 "
+                "hot_over=0 act_over=0 wall_gated=0 send=%d burst=1/4\n" % (t, g, p, s))
+
+    def test_ratio_is_taken_per_round_not_globally(self):
+        rep = _run([
+            self._req("10:00:10", 100, 20, 150),                    # 轮 1 中途：累计值
+            "10:01:00 第 1 轮结束 exit=0 耗时=900s 本轮净分=0\n",
+            self._req("10:02:10", 40, 8, 42),                       # 轮 2 中途（计数已重置）
+            "10:03:00 第 2 轮结束 exit=0 耗时=900s 本轮净分=0\n",
+        ])
+        # 轮 1：150/120 = 1.250（重试风暴）；轮 2：42/48 = 0.875（已收敛）
+        self.assertIn("**重试放大倍数（第 1 轮）** | **1.250**", rep)
+        self.assertIn("**重试放大倍数（第 2 轮）** | **0.875**", rep)
+
+    def test_midrun_snapshot_does_not_lose_the_metric(self):
+        """跑批中途取体检（还没有 `轮结束` 标记）时，最后一行必须被收下，别静默消失。"""
+        rep = _run([self._req("10:00:10", 50, 10, 90)])
+        self.assertIn("**重试放大倍数（第 1 轮）** | **1.500**", rep)

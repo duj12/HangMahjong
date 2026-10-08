@@ -90,6 +90,11 @@ WINDOW = re.compile(
     r"p50=(-?\d+) p90=(-?\d+) p99=(-?\d+) max=(-?\d+)\s+"
     r"over=(\d+)/(\d+)\s+budget=(\S+)ms")
 RPS1S = re.compile(r"\[req\] rps1s=(\d+)")
+# R6：物理发送（含重试）vs 逻辑请求。`GET`/`POST` 是**逻辑**计数（`_tick_request` 在重试循环
+# **外**，见 http.py:503），`send` 是**物理**发送（重试循环**内**，http.py:509）⇒
+# `send/(GET+POST)` 就是重试放大倍数。**必须取「每轮最后一行」**：两者都是进程内累计值，
+# 而 run.log 把多轮拼在一起 —— 拿全局最后一行会把上一轮的账算进来。
+REQ_SEND = re.compile(r"\[req\].*?GET=(\d+).*?POST=(\d+).*?\bsend=(\d+)")
 BUCKET = re.compile(r"\[http-probe\] GET_bucket n=(\d+) p50=(-?\d+) p90=(-?\d+) p99=(-?\d+)")
 # `[claim-budget-dry]` / `[claim-skip]` 都打 `… 本次 +K（累计 M）…` —— **只取增量 K**。
 # ⚠️ 绝不能去解析「累计 M」：那是**每桌各自**的计数器，跨桌相加会翻好几倍（测试锁住这点）。
@@ -128,6 +133,8 @@ class WindowMetrics:
         self.loop_warn = 0         # 摄入闭环 >1.2s
         self.n429 = collections.Counter()      # GET / POST
         self.rps1s = collections.Counter()     # 每秒请求数分布（撞 16/s 墙的证据）
+        self.round_req = []                    # 每轮 (逻辑GET, 逻辑POST, 物理send)
+        self._last_req = None
         self.bucket: list = []     # 每次 GET_bucket 分位行的 (n, p50, p90, p99)
         self.daida_total = 0
         self.daida_open = 0        # ★ 开局那行**必定**与"疑似服务端代打"同时打 ⇒ 中局 = 总 − 开局
@@ -195,6 +202,13 @@ class WindowMetrics:
         rp = RPS1S.search(line)
         if rp:
             self.rps1s[int(rp.group(1))] += 1
+        rs = REQ_SEND.search(line)
+        if rs:
+            # 只**暂存**，等轮边界才收 —— 见 REQ_SEND 的注释（累计值不能跨轮）。
+            self._last_req = tuple(int(rs.group(i)) for i in (1, 2, 3))
+        if "轮结束" in line and self._last_req:
+            self.round_req.append(self._last_req)
+            self._last_req = None
         bk = BUCKET.search(line)
         if bk:
             self.bucket.append(tuple(int(bk.group(i)) for i in (1, 2, 3, 4)))
@@ -359,6 +373,10 @@ class WindowMetrics:
                  "「开窗=是」的两类（自家摸牌 / 他家弃牌）才是吃窗口的元凶，其余事件只是背景噪声。\n")
 
     def _render_counters(self, L) -> None:
+        # 没有 `轮结束` 标记（跑批中途取体检）⇒ 把最后一行**收下**，别让指标静默消失。
+        if self._last_req:
+            self.round_req.append(self._last_req)
+            self._last_req = None
         self._head(L, "窗口与摄入：结果计数")
         L.append("| 指标 | 值 | 含义 |")
         L.append("|---|---|---|")
@@ -386,6 +404,17 @@ class WindowMetrics:
             L.append("|---|---|")
             L.append("| 429 总数 | %d（GET %d / POST %d） |"
                      % (sum(self.n429.values()), self.n429.get("GET", 0), self.n429.get("POST", 0)))
+            if self.round_req:
+                for i, (g, p, s) in enumerate(self.round_req, 1):
+                    ratio = s / float(g + p) if (g + p) else 0.0
+                    L.append("| **重试放大倍数（第 %d 轮）** | **%.3f**"
+                             "（物理发送 %d / 逻辑请求 %d = GET %d + POST %d） |"
+                             % (i, ratio, s, g + p, g, p))
+                L.append("")
+                L.append("> 口径：`send` 计**物理发送**（含重试），`GET`/`POST` 只计**逻辑请求**"
+                         "（`_tick_request` 在重试循环**外**）⇒ 比值就是重试放大倍数。"
+                         "真服 R0 基线 **10324/8784 = 1.18**（多出来的 22.8% 发送全是重试）；"
+                         "R6 的判据是把它压到 **<1.05**。\n")
             if self.rps1s:
                 over = sum(c for r, c in self.rps1s.items() if r > 15)
                 L.append("| `rps1s` 采样 | %s |" % ", ".join(
