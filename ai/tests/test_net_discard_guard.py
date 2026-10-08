@@ -1,0 +1,141 @@
+"""R10 的两条不变量：出牌兜底与重同步**不许自伤**（2026-10-09）。
+
+背景（R9 三轮实测，`logs/free_prod_1008_r9_longpoll_pure`）：中局摸切里
+**88% 前面 4 秒内有一次动作 409、84% 有一次 `seq=0` 全量快照**；最大的一类 409 是
+`cannot discard in phase 2`，机制 = **兜底定时器在首枪还在网络上飞的时候把同一张又打一遍**
+（`_discard_owed` 原先只在**提交成功**时才清）。
+
+这两条一破，R9 那个 0.53% 的摸切率就会退回去，而且退回去的方式很隐蔽（表现为
+`cannot discard in phase N` 的 409 变多，而不是直接报错）。所以在这里钉死：
+  ① `_submit` 出去的是出牌 ⇒ **POST 发出前**就必须把兜底表撤掉（POST 期间不许再开火）；
+  ② 只有"确定没落地"的失败（网络中断 / 429 退避耗尽）才补挂兜底；
+     409 不补 —— 那说明服务端已受理或相位已过，补枪只会再吃一发同样的 409；
+  ③ 重同步用**当前 cursor** 拉快照，不把游标归零（协议 v10：seq 落后当前局会立即返回
+     全量快照，语义等价但不卷走本局已消费的事件）。
+"""
+from __future__ import annotations
+
+import asyncio
+import unittest
+from types import SimpleNamespace
+
+from hzbot.net.game_loop import GamePlayer
+from hzbot.net.http import ApiError
+from hzbot.strategy.hz import HzPolicy
+
+
+def _mk(client) -> GamePlayer:
+    cfg = SimpleNamespace(role="测", rules={"config": {"M": 2}})
+    p = GamePlayer(client, "g1", HzPolicy(), cfg)
+    p.seat = 0
+    p.round_no = 1
+    p.hand = ["1w"] * 14          # `_submit` 不读手牌，只要非空
+    return p
+
+
+class _SlowPostClient:
+    """post 会**卡住**直到测试放行 —— 用来观察"POST 在飞期间"本地状态。"""
+
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.posts: list = []
+
+    async def post(self, path, body, **kw):
+        self.entered.set()
+        await self.release.wait()
+        self.posts.append(body)
+        return {}
+
+    async def get(self, path, **kw):
+        raise AssertionError("本用例不该拉快照")
+
+
+class FallbackCannotDoubleFireTest(unittest.IsolatedAsyncioTestCase):
+    async def test_submit_retires_fallback_before_the_post_returns(self):
+        """核心：POST 还在飞的时候，`_discard_owed` 必须**已经是 False**。
+
+        旧行为是"POST 成功返回后才撤"，于是服务端响应尾巴（p99 可到 2s+）够兜底定时器
+        醒一次，同一张牌被打两遍 —— 那一枪必吃 `cannot discard in phase 2`。
+        """
+        cli = _SlowPostClient()
+        p = _mk(cli)
+        p._discard_owed = True                      # 模拟"还欠一次出牌"
+        task = asyncio.create_task(p._submit({"action": "discard", "tile": "1w"}))
+        await asyncio.wait_for(cli.entered.wait(), timeout=1.0)   # POST 已发出、尚未返回
+        self.assertFalse(p._discard_owed,
+                         "POST 在飞时兜底表必须已撤，否则会重复开火吃 cannot discard in phase")
+        cli.release.set()
+        self.assertTrue(await task)
+        self.assertFalse(p._discard_owed)
+
+
+class _FailClient:
+    def __init__(self, status):
+        self.status = status
+        self.posts: list = []
+
+    async def post(self, path, body, **kw):
+        self.posts.append(body)
+        raise ApiError(self.status, {"error": "E"})
+
+    async def get(self, path, **kw):
+        raise AssertionError("不该拉快照")
+
+
+class FailedDiscardRearmTest(unittest.IsolatedAsyncioTestCase):
+    async def _run_failure(self, status) -> GamePlayer:
+        p = _mk(_FailClient(status))
+        p._discard_owed = True
+        ok = await p._submit({"action": "discard", "tile": "1w"})
+        self.assertFalse(ok)
+        return p
+
+    async def test_network_failure_rearms_the_fallback(self):
+        """网络中断 = 这一枪**确定没落地** ⇒ 必须补挂兜底，否则这一手没人管、服务端摸切。"""
+        p = await self._run_failure(0)
+        self.assertTrue(p._discard_owed, "网络失败后没补兜底 —— 服务端会替我们摸切")
+
+    async def test_429_exhaustion_rearms_the_fallback(self):
+        p = await self._run_failure(429)
+        self.assertTrue(p._discard_owed)
+
+    async def test_409_does_not_rearm(self):
+        """409 = 服务端已受理 / 相位已过 ⇒ 补枪只会再吃一发同样的 409（自伤链的起点）。"""
+        p = await self._run_failure(409)
+        self.assertFalse(p._discard_owed, "409 后又把兜底挂回去了 —— 会重复开火")
+
+
+class _SnapClient:
+    def __init__(self, fail_first=False):
+        self.paths: list = []
+        self.fail_first = fail_first
+
+    async def get(self, path, **kw):
+        self.paths.append(path)
+        if self.fail_first and len(self.paths) == 1:
+            raise ApiError(0, {"error": "NETWORK"})
+        if "seq=0" in path:
+            return {"seq": 9, "snapshot": {"phase": "deal", "round_no": 1}}
+        return {"seq": 120, "snapshot": {"phase": "response_peng", "round_no": 1}}
+
+
+class ResyncByCursorTest(unittest.IsolatedAsyncioTestCase):
+    async def test_uses_current_cursor_not_zero(self):
+        cli = _SnapClient()
+        p = _mk(cli)
+        p.cursor = 117
+        b = await p._resync_board()
+        self.assertEqual(cli.paths, ["/api/games/g1/state?seq=117"])
+        self.assertEqual(b.phase, "response_peng")
+        self.assertEqual(p.cursor, 120, "重同步后游标应跟到快照水位")
+
+    async def test_falls_back_to_full_snapshot_on_failure(self):
+        """cursor 那次拉失败（网络）要能退回 seq=0 —— 不能把异常抛进主循环。"""
+        cli = _SnapClient(fail_first=True)
+        p = _mk(cli)
+        p.cursor = 117
+        b = await p._resync_board()
+        self.assertEqual(len(cli.paths), 2)
+        self.assertIn("seq=0", cli.paths[1])
+        self.assertEqual(b.phase, "deal")
