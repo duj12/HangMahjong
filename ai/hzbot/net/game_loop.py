@@ -1030,11 +1030,18 @@ class GamePlayer:
         ★ 2026-10-08：走 `priority="hang"` —— **挂起的长轮询不吃 `_conc`**（那条闸是给
         "在飞干活"的请求用的，10 张桌各挂一条会把它占满），改用 `HANG_CONC` 这条独立额度；
         取令牌也走严格档（挂起时等令牌零成本，超发只会换来 429）。
+
+        ★★ `max_429_retries=0`：**长轮询吃到 429 一次都不重试**。理由：`/state?seq=N` 的语义是
+        "给我 N 之后的**所有**事件" ⇒ 这次被拒**不丢数据**，下一次 poll 会把内容全带回来。
+        而重试的代价极大：`request()` 在重试前要睡 `NORM_429_BACKOFF_CAP`（0.6s），
+        这一桌在那 0.6s 里**完全没有 poll l 在飞**（R9 第 1 轮实测 916 次 429 × 0.6s
+        ≈ 每桌 14% 的时间是瞎的），而吃碰窗只有 1s。
+        不重试时重挂是**立即**的，节奏由严格桶（`TOTAL_RPS`）自然控制，不会空转。
         """
         t0 = time.monotonic()
         try:
             return await self.client.get(f"/api/games/{self.gid}/state?seq={seq}",
-                                         timeout=45.0, priority="hang")
+                                         timeout=45.0, priority="hang", max_429_retries=0)
         finally:
             self._probe_add("poll_rt", (time.monotonic() - t0) * 1000.0)
 
@@ -1347,7 +1354,10 @@ class GamePlayer:
                                 log.warning("[%s] %s 预取长轮询 %s，0.2s 后重挂",
                                             self.cfg.role, self.gid,
                                             "网络中断" if e.status == 0 else "429 退避耗尽")
-                                await asyncio.sleep(0.2)
+                                # ★ R10：429 **不睡**（`_poll` 已 `max_429_retries=0`）——
+                                #   下一次 poll 会把内容全带回来，节奏交给严格桶；睡 0.2s
+                                #   只是白瞎 0.2s。网络中断才让路。
+                                await asyncio.sleep(0.2 if e.status == 0 else 0.0)
                                 continue
                             raise
                     else:
@@ -1362,7 +1372,7 @@ class GamePlayer:
                                 # 429 退避承担，这里再 sleep 1.5s 等于把这桌多瞎 1.5 秒。
                                 log.warning("[%s] %s 轮询 %s，0.2s 后重挂", self.cfg.role, self.gid,
                                             "网络中断" if e.status == 0 else "429 退避耗尽")
-                                await asyncio.sleep(0.2)
+                                await asyncio.sleep(0.2 if e.status == 0 else 0.0)
                                 continue
                             raise
                 t_ret = time.monotonic()
