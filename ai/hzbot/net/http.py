@@ -649,7 +649,21 @@ class Client:
                 if prio == "action" or (WALL_GUARD_GET and prio in ("hot", "normal")):
                     self._429_t.append(time.monotonic())
                 retry_after = float(r.headers.get("retry-after", 1))
-                if prio in ("action", "hot"):
+                if prio == "hang":
+                    # ★★ 2026-10-09 R11b：**挂起的长轮询吃到 429 一觉都不睡**。
+                    #   原来它落进下面的 `else` ⇒ 睡 `NORM_429_BACKOFF_CAP`（**0.6s**）才收手，
+                    #   即使调用方传了 `max_429_retries=0`（"不重试"）也照样睡。那 0.6s 里
+                    #   这桌**完全没有 poll 在飞**，别人打的牌收不到。现场（R11 第 1 轮）：
+                    #     02:04:32 GET b2_t0/state?seq=143 → 429，backoff 0.60s
+                    #     02:04:33 重挂、拿到那张弃牌 → bot 自己算出「窗剩 −740ms」→ peng 被拒
+                    #   ⇒ **一次 429 就让掉一个 1s 碰窗**。同轮 25 次副露失败里 12 次是
+                    #   "提交只有 9~24ms 仍被拒"，形状与这条完全一致。
+                    #   不睡也不会空转：重挂要过**严格桶**（`TOTAL_RPS=16` ⇒ ~67ms 一个令牌），
+                    #   且 `/state?seq=N` 被拒**一字节不丢**（下次 poll 全带回来）。
+                    backoff = 0.0
+                    log.warning("429 RATE_LIMITED on %s %s (hang：不重试、不睡，交给桶节奏)",
+                                method, path)
+                elif prio in ("action", "hot"):
                     # 动作（碰/吃/杠/出牌）与有窗帧：窗只有 1~3s，服务端建议的 1s 退避等于判死刑。
                     # 改短退避 + 用满重试次数，把"被挡一下"变成"还能赶上"。
                     if prio == "hot" and RETRY_JITTER:
