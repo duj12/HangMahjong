@@ -380,3 +380,18 @@ class Rate429AttributionTest(unittest.TestCase):
         ])
         self.assertIn("| 429 总数 | 1（GET 1 / POST 0） |", rep)
         self.assertIn("| GET | `-` | `state[增量短拉]` | 1 | 100.0% |", rep)
+
+    def test_hang_429_is_counted(self):
+        """★ 2026-10-09 修的一条**漏计**：长轮询档的 429 行括号里是 `hang：…`，
+        **没有 `attempt` 字样** ⇒ 旧正则（要求 `attempt`）把它们**全部漏掉**：
+        R11b 那份报告写「429 总数 9」，而同一条日志的 `[req]` 权威计数是 **688**（差 76 倍）。
+        这个数正是本目标的判据之一（429/s），**漏计会让判据变好看**，必须钉死。
+        """
+        rep = _run([
+            "11:00:00 WARNING 429 RATE_LIMITED on GET "
+            "/api/games/a_deadbeef0000_r1_b1_t0/state?seq=35 (hang：不重试、不睡，交给桶节奏)\n",
+            "11:00:01 WARNING 429 RATE_LIMITED on GET "
+            "/api/games/a_deadbeef0000_r1_b1_t0/state?seq=36 (hang：不重试，退 62ms 再挂)\n",
+        ])
+        self.assertIn("| 429 总数 | 2（GET 2 / POST 0） |", rep)
+        self.assertIn("| GET | `hang` | `state[增量短拉]` | 2 | 100.0% |", rep)

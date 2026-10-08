@@ -68,7 +68,15 @@ GID_BODY = r"[at]_[0-9a-f]{12}(?:_r\d+)?_b\d+_t\d+"
 # 为什么非拆不可：`429 总数` 只是个吓人的大数，砍不动；拆出来才知道该砍谁。
 # 比赛场实测（52 分钟，6964 个）：增量 `/state` **6945**、全量快照 **19**、guide **2**、POST 0
 # ⇒ 需求侧就是「10 桌 × 事件率 ≈ 13.4/s 硬挤 16/s 墙」，与全量快照无关。
-R429 = re.compile(r"429 RATE_LIMITED on (\w+) (\S+) \((?:(\w+) )?attempt")
+#
+# ★ 2026-10-09 修一处**漏计**：原来只有一条正则
+#   `429 RATE_LIMITED on (\w+) (\S+) \((?:(\w+) )?attempt`，它要求行里带 `attempt`。
+#   而长轮询档的 429 行是 `… (hang：不重试，退 62ms 再挂)`（**没有 attempt 字样**）
+#   ⇒ **挂起长轮询的 429 一个都没被数进去**：R11b 那份报告写「429 总数 9」，
+#   而同一条日志的 `[req]` 权威计数是 **688**（差 76 倍）。这个数正是本目标的判据之一，
+#   所以拆成两条：**计数用宽正则**、**归因（方法/优先级/路径）用带括号的窄正则**。
+R429 = re.compile(r"429 RATE_LIMITED on (\w+) (\S+)")
+R429_ATTR = re.compile(r"429 RATE_LIMITED on (\w+) (\S+) \(([^)]*)\)")
 
 
 def _path_class(p: str) -> str:
@@ -259,10 +267,19 @@ class WindowMetrics:
             # R7c（2026-10-08）：429 行自带 **路径 + 优先级** ⇒ 不必改被测代码就知道
             # **是谁在打墙**。比赛场实测 6964 个 429 里 **6945 是增量 `/state` 短拉**，
             # 全量快照只占 19 —— 与「全量快照把 429 打爆」的旧说法相反。
+            # ⚠️ 归因另用窄正则：括号里的内容随档位不同（`hot attempt 1/3` / `hang：…`），
+            #    拿不到就记 `-`，**绝不让计数依赖它**（本轮正是被这一点漏掉 76 倍）。
+            a4 = R429_ATTR.search(line)
+            _paren = a4.group(3) if a4 else ""
+            if _paren.startswith("hang"):
+                _prio = "hang"
+            else:
+                _m = re.match(r"(\w+) attempt", _paren)
+                _prio = _m.group(1) if _m else "-"
             cls = _path_class(r4.group(2))
             if cls == "state":
                 cls = "state[seq=0 全量快照]" if "seq=0" in r4.group(2) else "state[增量短拉]"
-            self.n429_by[(r4.group(1), r4.group(3) or "-", cls)] += 1
+            self.n429_by[(r4.group(1), _prio, cls)] += 1
         rp = RPS1S.search(line)
         if rp:
             self.rps1s[int(rp.group(1))] += 1
