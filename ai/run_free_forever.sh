@@ -99,7 +99,7 @@ else
       SNAP_COMMIT="$(git -C "$ROOT" rev-parse --short HEAD)"
       CODE_DIR="$ROOT/dist/frozen_${SNAP_COMMIT}_$(date '+%m%d_%H%M')"
       if ! "$ROOT/package.sh" --extract "$CODE_DIR" >/dev/null; then
-        echo "⚠️  快照失败 → 退回工作区代码（$AI_DIR）" >&2
+        echo "⚠️  快照失败 → 退回工作区代码（${AI_DIR}）" >&2
         CODE_DIR="$AI_DIR"
         SNAP_COMMIT="${SNAP_COMMIT}-snapfail"
       fi

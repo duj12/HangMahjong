@@ -32,7 +32,7 @@ if [ -n "$TOKEN" ]; then ok "令牌文件存在（长度 ${#TOKEN}）"; else ng 
 # 2) 平台可达 + 令牌绑定赛事
 me=$(curl -sk -m 12 -H "Authorization: Bearer $TOKEN" "$SERVER/api/me" || true)
 if [ -z "$me" ]; then
-  ng "平台不可达（$SERVER）—— 检查网络是否在内网/平台是否在跑"
+  ng "平台不可达（${SERVER}）—— 检查网络是否在内网/平台是否在跑"
 else
   tid=$(printf '%s' "$me" | "$PY" -c "import json,sys;print(json.load(sys.stdin).get('tournament_id') or '')" 2>/dev/null || echo '?')
   ac=$(printf '%s' "$me" | "$PY" -c "import json,sys;print(json.load(sys.stdin).get('active_count') or 0)" 2>/dev/null || echo 0)
@@ -79,12 +79,14 @@ else
   ok "无 ../STOP 残留标记"
 fi
 
-# 6) 排程
-if crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -q run_comp.sh; then
-  ok "crontab 已挂：$(crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' \
-       | grep run_comp.sh | head -1 | tr -s ' ')"
+# 6) 排程。⚠️ 2026-10-08 起正赛入口改为 `precomp_enter.sh`（它自己会软停自由对战、等令牌
+#    就位再起 run_comp.sh），所以两种入口都算"已挂"，否则比赛当天会误报"没挂 cron"。
+SCHED="$(crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' \
+         | grep -E 'run_comp\.sh|precomp_enter\.sh' | head -1 | tr -s ' ')"
+if [ -n "$SCHED" ]; then
+  ok "crontab 已挂：${SCHED}"
 else
-  wa "crontab 里没有 run_comp.sh（打算手起就别关终端；打算自动进场请挂 cron）"
+  wa "crontab 里没有 run_comp.sh / precomp_enter.sh（打算手起就别关终端；打算自动进场请挂 cron）"
 fi
 
 echo

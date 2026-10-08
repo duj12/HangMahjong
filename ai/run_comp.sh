@@ -17,9 +17,22 @@ LOG="logs/comp_run.log"
 PY=/opt/miniconda3/envs/hzbot/bin/python
 
 if [ ! -f "$TOKEN_PATH" ]; then
-  echo "$(date '+%F %T') 找不到令牌文件 $TOKEN_PATH（请把正式赛令牌放进 ai/comp_token.txt）" | tee -a "$LOG"
+  echo "$(date '+%F %T') 找不到令牌文件 ${TOKEN_PATH}（请把正式赛令牌放进 ai/comp_token.txt）" | tee -a "$LOG"
   exit 1
 fi
+
+# 令牌**内容**先过一道闸（2026-10-08）：空文件/占位说明会让 bot 401 后被守护每 8s 重起，
+# 开赛时安静地空转一整轮 —— 一律**只报错退出**，不进入重启循环，让 cron 日志一眼看出病因。
+_TOK="$(tr -d ' \t\n\r' < "$TOKEN_PATH" 2>/dev/null || true)"
+if [ -z "$_TOK" ]; then
+  echo "$(date '+%F %T') 令牌文件 $TOKEN_PATH 是空的 —— 把平台领到的正式令牌粘进去再启动（本次不重启）" | tee -a "$LOG"
+  exit 1
+fi
+if printf '%s' "$_TOK" | LC_ALL=C grep -q '[^!-~]'; then
+  echo "$(date '+%F %T') 令牌文件 $TOKEN_PATH 含非 ASCII 字符 —— 只粘令牌本身（本次不重启）" | tee -a "$LOG"
+  exit 1
+fi
+unset _TOK
 
 # 策略名先校验：写错就立刻退出——否则 bot 每次 SystemExit(非 0) 都会被下面的守护重启，
 # 开赛时安静地空转一整轮。
@@ -28,7 +41,7 @@ import sys
 import hzbot.main as m
 sys.exit(0 if '$POLICY' in list(m.POLICIES) + ['smart4', 'smart4p'] else 1)
 " 2>>"$LOG"; then
-  echo "$(date '+%F %T') 未知策略 COMP_POLICY=$POLICY（可用：见 hzbot/main.py POLICIES）" | tee -a "$LOG"
+  echo "$(date '+%F %T') 未知策略 COMP_POLICY=${POLICY}（可用：见 hzbot/main.py POLICIES）" | tee -a "$LOG"
   exit 1
 fi
 

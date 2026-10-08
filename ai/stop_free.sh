@@ -16,7 +16,7 @@ D="${1:-}"
 if [ -z "$D" ]; then
   D=$(ls -dt logs/free_* 2>/dev/null | head -1)
   [ -z "$D" ] && { echo "logs/ 下没有 free_* 目录，请手动指定：./stop_free.sh logs/xxx" >&2; exit 1; }
-  echo "（未指定目录，自动选中最近改动的：$D）"
+  echo "（未指定目录，自动选中最近改动的：${D}）"
 fi
 [ -d "$D" ] || { echo "目录不存在：$D" >&2; exit 1; }
 

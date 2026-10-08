@@ -43,7 +43,7 @@ TOKEN_FILE="$(cd "$(dirname "$TOKEN_FILE")" && pwd)/$(basename "$TOKEN_FILE")"
 [ -f "$TOKEN_FILE" ] || { echo "找不到令牌文件 $TOKEN_FILE" >&2; exit 1; }
 
 if [ -f "$STOP" ]; then
-  echo "日志目录里已有 STOP（$STOP）—— 换个目录，或先删掉它再跑。" >&2
+  echo "日志目录里已有 STOP（${STOP}）—— 换个目录，或先删掉它再跑。" >&2
   exit 1
 fi
 
