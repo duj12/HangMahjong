@@ -66,6 +66,13 @@ HOT_OVER = os.environ.get("HZ_HOT_OVER", "1") != "0"
 # 墙守卫：最近 5s 内 429 超过这个数 ⇒ 关掉 hot 超发，冷却若干秒后自动恢复。
 # 这是"想顶满又不撞墙"的答案——撞墙的信号由服务端自己给，不用我们猜。
 WALL_429_GUARD = int(os.environ.get("HZ_WALL_429_GUARD", "3"))
+# 墙守卫**是否也数 GET 的 429**（默认 0 = 判据不变：只数动作）。
+# ★ 2026-10-08 真服自由对战：一轮里 POST 429 = **0**，429 100% 是 GET（三次实测：
+#   1461/1461、5334/5334、7394/7394 全是 GET）⇒ 守卫**全程 `wall_gated=0`，从没触发过**。
+#   这是真服与测试房的结构性差别（测试房四个座位都是我们自己，动作 429 才会出现）。
+#   开成 1 时务必同步调大 `WALL_429_GUARD`：真服 GET 429 约 10 次/5s，仍按 3 会让守卫常开
+#   ⇒ 等于关掉超发 ⇒ `GET_bucket` p99 回到 2.3s（见 R1 实测）。
+WALL_GUARD_GET = os.environ.get("HZ_WALL_GUARD_GET", "0") != "0"
 WALL_COOLDOWN = float(os.environ.get("HZ_WALL_COOLDOWN", "5.0"))
 # 非动作请求吃到 429 后的退避上限（秒）。旧值 1.5s/1.0s：桶以 ~12/s 回填 ⇒ 0.2~0.5s
 # 就够重试，而 1.0s 对一个 1s 的碰窗**等于判死刑**。
@@ -222,6 +229,7 @@ class Client:
         self._bg_tokens = TOTAL_BURST
         self._bg_last = 0.0
         self._n_hot_over = 0        # hot 有界超发次数（拿不到令牌也发了）
+        self._n_act_over = 0        # action 有界超发次数（与 hot 分开，见 `_acquire`）
         self._n_wall_gated = 0      # 因撞墙守卫而**放弃**超发的次数
         self._429_t: list[float] = []   # 最近**动作** 429 的时刻（墙守卫用；GET 的不进）
         self._wall_until = 0.0          # 墙守卫冷却到期时刻
@@ -281,6 +289,14 @@ class Client:
         真正说明服务端在硬掐我们的是**动作 POST 被拒** —— 那意味着碰/吃/出牌发不出去。
         四臂实测这一项**恒为 0**，所以守卫平时不介入（= R2b 的行为）；一旦服务端开始挡动作
         就立刻刹车。冷却 `WALL_COOLDOWN` 后自动恢复 —— 主桶以 `TOTAL_RPS` 回填。
+
+        ★★ 2026-10-08 真服自由对战**推翻了上面这条推理的前提**：在真服，"动作 429 恒为 0"
+        不是"守卫很少需要"，而是"**守卫是死的**"—— 一轮里 429 全部来自 GET
+        （三次实测 1461/1461、5334/5334、7394/7394 都是 GET），于是 `wall_gated` **全程 0**、
+        超发从不被收回，`hot_over` 单轮爬到 2996~9218。测试房之所以看不见这一层，
+        是因为那里四个座位都是我们自己、动作 429 才会出现。
+        ⇒ 真服要它生效得开 `WALL_GUARD_GET=1`，并同步调大 `WALL_429_GUARD`
+        （真服 GET 429 约 10 次/5s，仍按 3 会把守卫变成常开 = 关掉超发）。
         """
         now = time.monotonic()
         if now < getattr(self, "_wall_until", 0.0):
@@ -338,7 +354,13 @@ class Client:
         over = (not wall) and not off_by_switch
         got = await self._acquire_one("hot", TOTAL_RPS, HOT_WAIT, over)
         if got == "over":
-            self._n_hot_over += 1
+            # ★ 两个来源**分开计数**（2026-10-08 加）：合在一起时"`hot_over` 还在涨"
+            #   分不清是 hot 还是 action 在超发——R1 那一轮的整轮判据只能是
+            #   "`hot_over` ≤ POST 总数 ⇒ hot 超发为 0"。分开后直接可读。
+            if prio == "action":
+                self._n_act_over += 1
+            else:
+                self._n_hot_over += 1
         elif wall:
             # 在墙守卫冷却期内**没有**拿到超发权（老老实实等令牌）—— 这个数就是守卫的实际拦截量。
             self._n_wall_gated += 1
@@ -413,10 +435,11 @@ class Client:
             if len(gids) >= 3:
                 spread = " gid_min=%d gid_med=%d" % (gids[0], gids[len(gids) // 2])
             log.info("[req] rps1s=%d rps5s=%.1f GET=%d seq0=%d POST=%d 429=%d hot_over=%d "
-                     "wall_gated=%d%s",
+                     "act_over=%d wall_gated=%d%s",
                      n1, len(t) / 5.0, self._n_get,
                      self._n_seq0, self._n_post, self._n_429,
-                     getattr(self, "_n_hot_over", 0), getattr(self, "_n_wall_gated", 0), spread)
+                     getattr(self, "_n_hot_over", 0), getattr(self, "_n_act_over", 0),
+                     getattr(self, "_n_wall_gated", 0), spread)
             self._stat_at = now
 
     def _note_link_fail(self, kind: str, path: str) -> None:
@@ -503,7 +526,14 @@ class Client:
                 self._n_429 += 1
                 # ★ 只有**动作**的 429 进墙守卫（`_wall_blocked` 的解释：GET 的 429 是主动
                 #   超发的常态，被重试接住；动作被拒才是服务端在真掐我们）。
-                if prio == "action":
+                # ★★ 2026-10-08 真服自由对战推翻了这条判据的前提：真服一轮里 **POST 429 = 0**，
+                #   429 **100% 是 GET**（1461/1461、5334/5334、7394/7394 三次全是 GET）
+                #   ⇒ 守卫**全程 `wall_gated=0`，一次都没触发** —— 那个闸门在真服是死的。
+                #   所以加 `HZ_WALL_GUARD_GET=1` 把 GET 也数进来（默认 0 = 判据不变）。
+                #   ⚠️ 数进来之后 `WALL_429_GUARD` 的阈值必须同步调大：真服 GET 429 是
+                #   ~10/5s 量级，还按 3 就变成"守卫常开" = 关掉超发（退回 R1 的 2.3s 排队）。
+                #   判据见 `_wall_blocked` 的 docstring。
+                if prio == "action" or (WALL_GUARD_GET and prio in ("hot", "normal")):
                     self._429_t.append(time.monotonic())
                 retry_after = float(r.headers.get("retry-after", 1))
                 if prio in ("action", "hot"):

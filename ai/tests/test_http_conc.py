@@ -55,7 +55,7 @@ def _mk_client(conc: int, delay=0.05):
     # 分层桶（Phase 1.2）同样给足：这些用例量的是**并发闸/退避**，不是限流。
     c._hot_tokens = c._bg_tokens = 10 ** 6
     c._hot_last = c._bg_last = time.monotonic()
-    c._n_hot_over = c._n_wall_gated = 0
+    c._n_hot_over = c._n_act_over = c._n_wall_gated = 0
     c._429_t = []
     c._wall_until = 0.0
     c._n_by_gid = {}
@@ -143,7 +143,8 @@ class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
             c._hot_last = time.monotonic()
             with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
                 await asyncio.wait_for(c._acquire(prio == "action", prio), timeout=1.0)
-            self.assertEqual(c._n_hot_over, 1, f"`{prio}` 没走超发路径")
+            n_over = c._n_act_over if prio == "action" else c._n_hot_over
+            self.assertEqual(n_over, 1, f"`{prio}` 没走超发路径")
 
     async def test_normal_tier_still_queues(self):
         """`normal` 是严格档：桶抽干后必须**等**，不许超发（留给"丢了也没关系"的调用点）。"""
@@ -171,7 +172,7 @@ class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
         c._hot_last = time.monotonic()
         with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05):
             await c._acquire(True, "action")
-        self.assertEqual(c._n_hot_over, 1)
+        self.assertEqual(c._n_act_over, 1)
         self.assertGreaterEqual(c._hot_tokens, 0.0, "默认配置下不该留下负债（R2 的 p99 2622ms）")
 
     async def test_strict_on_records_debt(self):
@@ -182,7 +183,7 @@ class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(H, "TOTAL_RPS", 0.01), mock.patch.object(H, "HOT_WAIT", 0.05), \
                 mock.patch.object(H, "STRICT_TOKENS", True):
             await c._acquire(True, "action")
-        self.assertEqual(c._n_hot_over, 1)
+        self.assertEqual(c._n_act_over, 1)
         self.assertLessEqual(c._hot_tokens, 0.0, "开了记账却白送请求")
 
     async def test_get_defaults_to_over_issue_tier(self):
@@ -257,6 +258,23 @@ class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c._429_t, [], "GET 的 429 不许进墙守卫")
         self.assertFalse(c._wall_blocked(), "GET 429 触发了守卫 —— 判据又错了")
 
+    async def test_wall_guard_can_count_get_429s(self):
+        """`HZ_WALL_GUARD_GET=1` ⇒ GET 的 429 也进守卫（默认关，见 `WALL_GUARD_GET`）。
+
+        2026-10-08 真服自由对战：一轮里 POST 429 = **0**，429 **100% 是 GET**
+        （三次实测 1461/1461、5334/5334、7394/7394 全是 GET）⇒ 默认判据下守卫
+        **全程 `wall_gated=0`、一次都没触发** —— 那个闸门在真服是**死的**。
+        """
+        c = _mk_client(conc=2)
+        c.max_429_retries = 0
+        c._client = _Stub429(6)
+        with mock.patch.object(H, "WALL_GUARD_GET", True):
+            await asyncio.gather(*[
+                c.request("GET", "/api/games/g/state?seq=1", timeout=45) for _ in range(6)
+            ], return_exceptions=True)
+        self.assertEqual(c._n_429, 6, "这 6 次 GET 都该吃到 429")
+        self.assertEqual(len(c._429_t), 6, "开了开关，GET 429 还是没进守卫")
+
     async def test_wall_guard_counts_action_429s(self):
         """动作 429 必须照数（那才是"服务端在挡我们的碰/吃/出牌"这个真信号）。"""
         c = _mk_client(conc=2)
@@ -324,7 +342,7 @@ class TokenBucketTest(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(H, "HOT_WAIT", 0.05), \
                 mock.patch.object(H, "HOT_OVER", False):
             await asyncio.wait_for(c2._acquire(True, "action"), timeout=1.0)
-        self.assertEqual(c2._n_hot_over, 1, "`action` 被连带关掉了超发 —— 会丢碰窗")
+        self.assertEqual(c2._n_act_over, 1, "`action` 被连带关掉了超发 —— 会丢碰窗")
 
     async def test_hot_over_switch_off_in_single_bucket(self):
         """`HZ_PRIO_SPLIT=0` 时开关同样生效（不许只在分桶路径上有效）。"""
