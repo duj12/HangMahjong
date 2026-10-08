@@ -5,7 +5,7 @@ tokens_*.json
 __pycache__/
 *.pyc
 .venv/
-comp_token.txt
+comp_token.txt*
 
 # 测试令牌（本地自测用，不入库）
 tokens_test.json
