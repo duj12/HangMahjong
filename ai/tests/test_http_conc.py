@@ -709,26 +709,32 @@ class HangSlotTest(unittest.IsolatedAsyncioTestCase):
         c._hang.release()
         await task
 
-    async def test_hang_waits_for_a_real_token_instead_of_over_issuing(self):
-        """桶空时：`hot` 有界超发（首发等 150ms 就走），`hang` **老实等真令牌**。
+    async def test_hang_over_issues_by_default_but_can_be_made_strict(self):
+        """★ 2026-10-09 R13 翻转的契约：**`hang` 默认有界超发**，`HZ_HANG_STRICT=1` 才严格等令牌。
 
-        理由：长轮询本来就在等事件，等令牌这段**零成本**；超发只会把请求打进墙换成 429，
-        而每次 429 重试又要再取一次令牌 ⇒ 把「桶取用率」推高（R2/R3：15.96 / 19.35）。
+        为什么翻：25 轮配对分析（同轮同环境）—— 碰"前 2s 有 429"失败 **16.4%**、无 429 **6.3%**；
+        吃 **11.8%** vs **1.9%**。严格档让长轮询在桶里排到 `GET_bucket` p90 ≈ **800ms**、
+        `poll_gap` p99max **1.7~4.8s** —— 那段时间**这桌没有 poll 在飞**，服务端想投递也投不了。
+        超发的代价只是 429（被拒一字节不丢，退一个令牌间隔重挂）。
         """
         c = _mk_client(conc=4)
         with mock.patch.object(H, "TOTAL_RPS", 0.5), \
              mock.patch.object(H, "HOT_WAIT", 0.05):
+            # ① 默认（HANG_STRICT=False）：桶空也只在 HOT_WAIT 内等，然后就发
             c._hot_tokens = 0.0
             c._hot_last = time.monotonic()
             t0 = time.monotonic()
-            await c.request("GET", "/api/games/g/state?seq=1", timeout=1.5, priority="hot")
-            self.assertLess(time.monotonic() - t0, 0.3, "hot 首发那一次仍应有界超发")
+            await c.request("GET", "/api/games/g/state?seq=1", timeout=45.0, priority="hang")
+            self.assertLess(time.monotonic() - t0, 0.3,
+                            "默认档长轮询必须**有界超发**（否则这桌会在桶里排队、期间没有 poll 在飞）")
+            # ② HZ_HANG_STRICT=1：退回"老实等真令牌"（给对照臂留门）
             c._hot_tokens = 0.0
             c._hot_last = time.monotonic()
-            task = asyncio.create_task(
-                c.request("GET", "/api/games/g/state?seq=2", timeout=45.0, priority="hang"))
-            await asyncio.sleep(0.3)
-            self.assertFalse(task.done(), "长轮询超发了：桶空时它必须等真令牌")
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await task
+            with mock.patch.object(H, "HANG_STRICT", True):
+                task = asyncio.create_task(
+                    c.request("GET", "/api/games/g/state?seq=2", timeout=45.0, priority="hang"))
+                await asyncio.sleep(0.3)
+                self.assertFalse(task.done(), "严格档下桶空时必须等真令牌")
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task

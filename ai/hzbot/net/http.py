@@ -125,6 +125,9 @@ MAX_CONC = int(os.environ.get("HZ_MAX_CONC", "10"))   # 门户 §2.3：并发挂
 #   （R2/R3 那两轮长轮询臂的错误归因就在这：指标变差被记到"长轮询"头上，其实是并发槽被自己占满）。
 #   挂起期间不占 CPU、不发字节（服务端不推就不动）⇒ 给它一条独立的宽闸。
 HANG_CONC = int(os.environ.get("HZ_HANG_CONC", "24"))
+# 挂起档是否走"严格等令牌"。**默认 0 = 有界超发**（2026-10-09 R13 按 25 轮实测改的默认；
+# 见 `_acquire` 里 hang 分支的推导：严格档会让这桌在桶里排到 ~800ms，那段时间没有 poll 在飞）。
+HANG_STRICT = os.environ.get("HZ_HANG_STRICT", "0") != "0"
 # 动作 POST 为并发槽位最多等多久（秒）。见 request() 里的说明：绝不为槽位久等。
 ACT_CONC_WAIT = float(os.environ.get("HZ_ACT_CONC_WAIT", "0.15"))
 # 动作 POST 吃到 429 后的退避（秒）。服务端给的建议退避是 1s，但碰/吃窗口只有 1s
@@ -444,12 +447,29 @@ class Client:
             await self._acquire_one("bg", BG_RPS, None, False)
             return await self._acquire_one("hot", TOTAL_RPS, None, False)
         if prio == "hang":
-            # ★ 2026-10-08：**挂起的长轮询走严格档**（不超发）。两条理由：
-            #   ① 它本来就在等事件，等令牌这段时间**零成本**（不像短拉那样是在吃掉一个 1s 窗口）；
-            #   ② 超发只会把请求打进服务端墙换成 429，而每次 429 重试又要再取一次令牌
-            #      ⇒ 把「桶取用率」推高（R2/R3 实测 15.96 / 19.35，SSE 臂才 10.47）。
-            #   ⇒ 需求量就是需求量，交给 `TOTAL_RPS` 平滑，别用超发去抢。
-            return await self._acquire_one("hot", TOTAL_RPS, None, False)
+            # ★★ 2026-10-09 R13：**默认改回"有界超发"**（`HZ_HANG_STRICT=1` 可退回严格档）。
+            #
+            # 旧注释说"等令牌零成本"——**25 轮实测证明那句话是错的**：
+            #   · `GET_bucket` p90 ≈ **800ms**、`poll_gap` p99max **1.7~4.8s** ⇒
+            #     严格档下这桌有相当一段时间**没有 poll 在飞**（在等令牌）；
+            #   · 而服务端只在"有请求挂着"时才能投递 ⇒ 这段等待**直接变成投递延迟**；
+            #   · 25 轮配对分析（同轮同环境，排除时段混淆）：
+            #       碰 前 2s 有 429 → 失败 **16.4%**，无 429 → **6.3%**；
+            #       吃 前 2s 有 429 → 失败 **11.8%**，无 429 → **1.9%**；
+            #     失败样本的 `提交` p90：碰 1188ms / 吃 1433ms（成功的只有 39 / 189ms）。
+            #   ⇒ 「桶排队 → 没有 poll 在飞 → 投递变晚 → 丢窗」这条链是**我们自己的**。
+            #
+            # R2/R3 当年证伪的是"超发 + 429 睡 0.6s"这个组合 —— 那个 0.6s 才是主因
+            # （R11b 才去掉）。**"超发 + 不睡/短退避"从来没被测过**，所以现在补上：
+            #   `HOT_WAIT`（0.15s）给等待封顶，超发换来的 429 用**一个令牌间隔**退避重挂
+            #   （被拒一字节不丢，见 `_poll` 的 `max_429_retries=0` 与 request() 的 hang 分支）。
+            if HANG_STRICT:
+                return await self._acquire_one("hot", TOTAL_RPS, None, False)
+            wall = self._wall_blocked()
+            got = await self._acquire_one("hot", TOTAL_RPS, HOT_WAIT, not wall)
+            if got == "over":
+                self._n_hot_over += 1
+            return None
         if prio == "normal":
             return await self._acquire_one("hot", TOTAL_RPS, None, False)
         # action / hot：有界超发（撞墙守卫会临时禁掉超发权，转成严格等待）
