@@ -228,6 +228,10 @@ _CHI_RETRY_MAX = int(os.environ.get("HZ_CHI_RETRY", "2"))
 # 但补枪本来就是在"窗内最后一段"抢，等太久等于不补，故取 0.25s：宁可多打一枪，
 # 也不要在等服务端回执的这段时间里让窗口走完。
 _CHI_RETRY_GAP = float(os.environ.get("HZ_CHI_RETRY_GAP", "0.25"))
+# ★ 2026-10-09 R15：同一张牌**成功吃到之后**，多久之内不再为它重新开窗（秒）。
+#   用来挡"同一张弃牌被投递两次"造成的重复开窗（现场见 `_try_claim` 的 chi 分支注释）。
+#   取 1.5s：远大于重复投递的间隔（实测 ~50ms），又小于"下一次真的有人打同一张牌"的尺度。
+_CHI_DUP_GUARD = float(os.environ.get("HZ_CHI_DUP_GUARD", "1.5"))
 # 合并短拉的等待窗（毫秒，Phase 1.4）。**默认 0 = 现状**，一个字节的行为都不改。
 #
 # 为什么需要它：R1（M=10）实测 GET 8135 次 / 事件 16396 条 ⇒ **每次拉取只带回 2.0 个事件**，
@@ -2213,6 +2217,22 @@ class GamePlayer:
                               for m in self.melds) or "-")
             self._claimed.add(key)
             # 本地等吃窗（碰窗固定走满后自动开）再提交——相位由窗口状态机推导，不拉快照。
+            # ★ 2026-10-09 R15：**同一张弃牌被投递两次时要挡住第二次开窗**。
+            #   现场（`logs/ab_r14/B_1`）：
+            #     13:53:08 chi 8t 窗沿=1.08 试次=0 ok=**True**    ← 已经吃到了
+            #     13:53:08 chi 8t 窗沿=1.09 试次=0 ok=False       ← 同窗又开一次（新 _want_chi）
+            #     13:53:08 chi 8t 试次=1 / 试次=2 ok=False        ← 补枪又两发
+            #   ⇒ 一个吃窗打 4 枪、3 枪必败，**把枪口径失败率灌水 3~4 倍**
+            #   （A/B 两臂枪口径都 ~70%，而净丢口径 A 61.4% / B 35.4% —— 差的就是这堆废枪）。
+            #   `_claimed` 的键是 `(round_no, seq)`，dup 事件 seq 不同 ⇒ 挡不住；这里用
+            #   **（局号, 牌）** 再加一道：刚成功吃过同一张，就别再为同一张重新开窗。
+            _done = getattr(self, "_chi_done", None)
+            if _done is not None:
+                _dkey, _dt = _done
+                if _dkey == (self.round_no, tile) and (time.monotonic() - _dt) < _CHI_DUP_GUARD:
+                    log.info("[%s] %s %s 刚成功吃过同一张（%.2fs 内）→ 跳过重复开窗（疑似 dup 事件）",
+                             self.cfg.role, self.gid, tile, time.monotonic() - _dt)
+                    return
             self._want_chi = {"tile": tile, "key": key, "consumes": consumes}
             self._chi_tries = 0            # 新的吃窗机会 → 补枪额度归零
             self._arm_chi_timer()
@@ -2421,6 +2441,8 @@ class GamePlayer:
             if _ok:
                 self._want_chi = None
                 self._close_window()             # 已响应 → 关窗，防重复提交
+                # ★ R15：记下"这张牌刚吃到"，给 `_try_claim` 挡重复开窗（见那里的注释）。
+                self._chi_done = ((self.round_no, want["tile"]), time.monotonic())
                 log.info("[%s] %s claim %s", self.cfg.role, self.gid, payload)
                 # 提交成功即记账并立刻出牌：不等回声（回声常滞后 1~2s，吃掉 3s 出牌窗）
                 self._book_meld_optimistic(payload)

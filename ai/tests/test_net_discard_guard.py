@@ -16,12 +16,23 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from types import SimpleNamespace
 
 from hzbot.net.game_loop import GamePlayer
 from hzbot.net.http import ApiError
 from hzbot.strategy.hz import HzPolicy
+
+
+class _NullClient:
+    """只满足构造：这两条用例只验"开不开窗"，不会真的提交。"""
+
+    async def post(self, path, body, **kw):
+        return {}
+
+    async def get(self, path, **kw):
+        raise AssertionError("不该拉快照")
 
 
 def _mk(client) -> GamePlayer:
@@ -139,3 +150,39 @@ class ResyncByCursorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(cli.paths), 2)
         self.assertIn("seq=0", cli.paths[1])
         self.assertEqual(b.phase, "deal")
+class ChiDuplicateGuardTest(unittest.IsolatedAsyncioTestCase):
+    """R15（2026-10-09）：**同一张牌刚吃到，不许为它重新开窗**。
+
+    现场（`logs/ab_r14/B_1`）：一个吃窗打了 4 枪 —— 第一枪 ok=True，随后同一秒内又出现
+    `试次=0` 的新枪（`_want_chi` 被重新设了一次）+ 两发补枪，3 枪必败。
+    根因 = **同一张弃牌被投递两次**（seq 不同 ⇒ `_claimed` 的 `(round, seq)` 键挡不住）。
+    它把**枪口径失败率灌水 3~4 倍**（A/B 两臂枪口径都 ~70%，净丢口径却是 61.4% vs 35.4%）。
+    """
+
+    async def test_no_reopen_after_success_on_same_tile(self):
+        from unittest import mock
+        p = _mk(_NullClient())
+        p.hand = ["7t", "8t", "1w", "1w", "2w", "3w", "4w", "5w", "6w",
+                  "7w", "8w", "9w", "东"]
+        # 刚成功吃过 8t
+        p._chi_done = ((p.round_no, "8t"), time.monotonic())
+        with mock.patch.object(p.policy, "decide_claim",
+                               return_value={"action": "chi", "tile": "8t",
+                                             "consumes": ["7t", "6t"]}):
+            await p._try_claim({"seq": 99, "type": "tile_discarded",
+                                "seat": 3, "tile": "8t"})
+        self.assertIsNone(p._want_chi, "重复开窗没被挡住 —— 会再打一枪必败的废枪")
+
+    async def test_reopen_allowed_for_a_different_tile(self):
+        """不同牌不该被误伤（守卫按 (局号, 牌) 精确匹配）。"""
+        from unittest import mock
+        p = _mk(_NullClient())
+        p.hand = ["6w", "7w", "1w", "1w", "2w", "3w", "4w", "5w", "6b",
+                  "7b", "8b", "9b", "东"]
+        p._chi_done = ((p.round_no, "8t"), time.monotonic())
+        with mock.patch.object(p.policy, "decide_claim",
+                               return_value={"action": "chi", "tile": "8w",
+                                             "consumes": ["6w", "7w"]}):
+            await p._try_claim({"seq": 100, "type": "tile_discarded",
+                                "seat": 3, "tile": "8w"})
+        self.assertIsNotNone(p._want_chi, "换了牌还挡 —— 守卫误伤")
