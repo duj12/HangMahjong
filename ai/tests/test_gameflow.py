@@ -798,6 +798,7 @@ class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
         p.catch_discarder = 2  # 别人打过财神，抓打圈内
         ev = {"seq": 6, "type": "tile_drawn", "seat": 0, "tile": "5t"}
         await p._apply_events([ev])
+        await _settle_decide(p)         # R14：批次尾决策已后台化
         acts = [a for a in p.client.posted if a["action"] == "discard"]
         self.assertTrue(acts)
         self.assertEqual(acts[-1]["tile"], "5t")
@@ -808,6 +809,7 @@ class MeldFlowTest(unittest.IsolatedAsyncioTestCase):
         ack = {"seq": 7, "type": "peng", "seat": 0, "tile": "1w",
                "data": {"tiles": ["1w", "1w", "1w"]}}
         await p._apply_events([ack])
+        await _settle_decide(p)         # R14：批次尾决策已后台化
         self.assertEqual(p.hand.count("1w"), 0)          # 两张 1w 被扣
         self.assertEqual(len(p.melds), 1)
         self.assertTrue(any(a["action"] == "discard" for a in p.client.posted))
@@ -1903,3 +1905,14 @@ class RetryWindowOnlyTest(unittest.IsolatedAsyncioTestCase):
         await p._poll_short(7)
         self.assertIsNone(p.client.kw[0].get("max_429_retries"),
                           "默认行为被改了 —— 开关必须能精确退回")
+async def _settle_decide(p):
+    """等"本批的行动义务"落地。
+
+    2026-10-09 R14 起，`_apply_events` **批次尾的决策改到后台跑**（`_spawn_decide`）——
+    理由是出牌 POST 的服务端尾巴（繁忙轮 p99max 1800~4250ms）会把**下一批事件**（可能含
+    别人的弃牌＝我们的碰/吃机会）堵在后面。所以断言"弃牌已提交"的用例必须先等这个任务。
+    `HZ_BATCH_BG_DECIDE=0` 可恢复旧的同步语义（对照臂）。
+    """
+    t = getattr(p, "_decide_task", None)
+    if t is not None:
+        await t

@@ -275,6 +275,12 @@ _QUIET_MARGIN = float(os.environ.get("HZ_QUIET_MARGIN", "0.10"))
 # 而代价是"本来能赶上的也被拦掉"，更糟的是**跳过的尝试会让超窗率凭空变好**（分母被抽掉）。
 # 所以 R2 先把 `[claim-budget-dry]` 的 `would_skip` 量出来，再决定要不要开。
 HZ_CLAIM_BUDGET = os.environ.get("HZ_CLAIM_BUDGET", "0") != "0"
+# ★ 2026-10-09 R14：**本批的行动义务（出牌/副露后补出牌）放到后台**，别在批次尾 `await`。
+#   默认 1（开）；`HZ_BATCH_BG_DECIDE=0` 恢复旧行为（批次尾同步等待）—— 供 A/B 对照。
+#   依据：25 轮逐轮相关 `apply 最大批处理` ↔ 副露失败率 **r=+0.704**；繁忙轮 `apply` p99max
+#   实测 **1800~4250ms**（出牌 POST 的服务端尾巴），而它挡在批次尾就会**堵住下一批事件的消费**
+#   —— 下一批里可能就有别人的弃牌（我们的碰/吃机会，1s 窗）。
+_BATCH_BG_DECIDE = os.environ.get("HZ_BATCH_BG_DECIDE", "1") != "0"
 
 # ★★ 2026-10-08 R8：**「已知有新闻」的短拉失败不该被当成「没事」**（`HZ_INGEST_KNOWN_NEWS`）。
 #
@@ -1893,11 +1899,18 @@ class GamePlayer:
         # 结算本批的行动义务
         if self._need_discard:
             self._need_discard = False
-            await self._decide(_Turn(self.hand, None, False, self.melds, seq=self._dec_seq))
+            if _BATCH_BG_DECIDE:
+                self._spawn_decide(_Turn(self.hand, None, False, self.melds, seq=self._dec_seq))
+            else:
+                await self._decide(_Turn(self.hand, None, False, self.melds, seq=self._dec_seq))
         elif self._pending_draw and self.last_drawn:
             self._pending_draw = False
-            await self._decide(_Turn(self.hand, self.last_drawn,
-                                     self.catch_discarder >= 0, self.melds, seq=self._dec_seq))
+            _t = _Turn(self.hand, self.last_drawn,
+                       self.catch_discarder >= 0, self.melds, seq=self._dec_seq)
+            if _BATCH_BG_DECIDE:
+                self._spawn_decide(_t)
+            else:
+                await self._decide(_t)
 
     def _reveal_meld(self, ev):
         """各家副露都会亮牌：更新已亮出计数（供“绝张/还有剩余”判断）。"""
@@ -2976,3 +2989,30 @@ class GamePlayer:
         if self._submit_fails >= _SUBMIT_FAIL_LIMIT:
             raise TableUnhealthy(
                 f"{self.gid} 连续 {self._submit_fails} 次提交失败 → 交监督层重连")
+    def _spawn_decide(self, turn: "_Turn") -> None:
+        """把"本批的行动义务"（出牌/副露后补出牌）**放到后台**跑，别堵住批次循环。
+
+        为什么（2026-10-09 R14）：出牌 POST 的往返在繁忙时段 p99 能到 **2~4s**
+        （服务端响应尾巴，`apply` p99max 实测 1800~4250ms），而它原先在 `_apply_events`
+        **批次尾 `await`** ⇒ **下一批事件的消费被堵在后面**，下一批里可能就有别人的弃牌
+        —— 那正是我们的碰/吃机会（1s 窗）。25 轮逐轮相关里 `apply 最大批处理` 与副露失败率
+        **r = +0.704**。
+
+        安全性：服务端在我们这张弃牌落地前**不会推进我方回合** ⇒ 不会出现"上一手还在飞、
+        新的我方回合又来了"的情形；回执与记账本来就靠**事件回声对账**
+        （`_await_self_discard` / `_book_meld_optimistic` / `_settle_discard`）。
+        万一真的重叠（理论上不会），退化成旧行为：**等前一个决策结束再起新的**，
+        宁可慢一拍也不并发发两手。
+        """
+        t = getattr(self, "_decide_task", None)
+        if t is not None and not t.done():
+            # 罕见路径：不并发决策。把新的一手接在旧的后面（保持旧语义）。
+            async def _chain(prev, nxt):
+                try:
+                    await prev
+                except Exception:      # noqa: BLE001 旧决策的异常不该吃掉新的这一手
+                    pass
+                await self._decide(nxt)
+            self._decide_task = asyncio.create_task(_chain(t, turn))
+            return
+        self._decide_task = asyncio.create_task(self._decide(turn))

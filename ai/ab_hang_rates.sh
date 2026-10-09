@@ -11,28 +11,35 @@
 #   ./ab_hang_rates.sh [日志根目录] [每臂轮数]
 #   TOKEN_FILE=comp_token.txt.bak.1008_1010 ./ab_hang_rates.sh logs/ab_hang 3
 #
-# 臂定义：
-#   A = `HZ_HANG_STRICT=1` —— 挂起长轮询**严格等令牌**（本轮改动前的默认行为）
-#   B = 默认 —— 挂起长轮询**有界超发**（`HOT_WAIT` 封顶 0.15s，429 退一个令牌间隔重挂）
+# 臂定义（可用环境变量覆盖，默认是 R13 那次用的那一对）：
+#   ARM_A_ENV / ARM_B_ENV  例如：
+#     ARM_A_ENV="HZ_MAX_CONN=32 HZ_MAX_KEEPALIVE=16 HZ_BATCH_BG_DECIDE=0" \
+#     ARM_B_ENV=""  ./ab_hang_rates.sh logs/ab_r14 3
+#   （用来隔离"连接池 32→96 + 批次尾决策后台化"这一对改动）
 # 判据：out 目录里每个臂各 N 轮的 `[claim-probe]` 合并失败率（用 tools/audit_run.py）。
 set -u
 cd "$(dirname "$0")" || exit 1
 ROOT="${1:-logs/ab_hang_$(date '+%m%d_%H%M')}"
 N="${2:-3}"
 TOKEN_FILE="${TOKEN_FILE:-comp_token.txt.bak.1008_1010}"
+ARM_A_ENV="${ARM_A_ENV:-HZ_HANG_STRICT=1}"
+ARM_B_ENV="${ARM_B_ENV:-}"
+ARM_A_NAME="${ARM_A_NAME:-严格档}"; ARM_B_NAME="${ARM_B_NAME:-有界超发}"
 mkdir -p "$ROOT"
 
 echo "==== 交错 A/B 开始 $(date '+%F %T')  每臂 $N 轮  日志根=$ROOT ====" | tee -a "$ROOT/driver.log"
+echo "  臂 A（$ARM_A_NAME）env: ${ARM_A_ENV:-（空=默认）}" | tee -a "$ROOT/driver.log"
+echo "  臂 B（$ARM_B_NAME）env: ${ARM_B_ENV:-（空=默认）}" | tee -a "$ROOT/driver.log"
 for i in $(seq 1 "$N"); do
   for arm in A B; do
     D="$ROOT/${arm}_${i}"
     if [ "$arm" = "A" ]; then
-      echo "---- $(date '+%T') 第 $i 对 · 臂 A（严格档）→ $D" | tee -a "$ROOT/driver.log"
-      MAX_ROUNDS=1 TOKEN_FILE="$TOKEN_FILE" HZ_HANG_STRICT=1 \
+      echo "---- $(date '+%T') 第 $i 对 · 臂 A（$ARM_A_NAME）→ $D" | tee -a "$ROOT/driver.log"
+      env MAX_ROUNDS=1 TOKEN_FILE="$TOKEN_FILE" $ARM_A_ENV \
         ./run_free_forever.sh "$D" >>"$ROOT/driver.log" 2>&1
     else
-      echo "---- $(date '+%T') 第 $i 对 · 臂 B（有界超发）→ $D" | tee -a "$ROOT/driver.log"
-      MAX_ROUNDS=1 TOKEN_FILE="$TOKEN_FILE" \
+      echo "---- $(date '+%T') 第 $i 对 · 臂 B（$ARM_B_NAME）→ $D" | tee -a "$ROOT/driver.log"
+      env MAX_ROUNDS=1 TOKEN_FILE="$TOKEN_FILE" $ARM_B_ENV \
         ./run_free_forever.sh "$D" >>"$ROOT/driver.log" 2>&1
     fi
   done

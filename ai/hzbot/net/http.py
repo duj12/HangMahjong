@@ -156,7 +156,19 @@ RETRY_CAP = float(os.environ.get("HZ_RETRY_CAP", "1.0"))       # 抖动退避的
 ACT_TIMEOUT = float(os.environ.get("HZ_ACT_TIMEOUT", "5.0"))
 # httpx 连接池上限。**必须显式配置**：默认值 100 在"泄漏的 SSE 流 + 池等待无超时"
 # 组合下会让**所有**请求永久阻塞（httpx 的 `Timeout(None)` 连 pool 获取超时一起关掉）。
-MAX_CONN = int(os.environ.get("HZ_MAX_CONN", "32"))
+# ★ 2026-10-09 R14：32 → **96**，keepalive 16 → 32。理由来自繁忙时段的失败现场：
+#   当轮 `提交`（= POST 全程，含 `_client.request` **内部的连接池等待**）在失败样本上
+#   是 **717 / 1109 / 1177 / 1196 / 1212 / 2491ms**，而我们的两道闸已经封了顶
+#   （`POST_bucket` p99 172ms、`POST_conc` p99 ~150ms）⇒ 那 0.4~2.5s 只能出在
+#   "等连接 + 服务端"。悬停的长轮询**整段占着连接**（10 桌 = 10 条常年不放），
+#   再叠上短拉/补拉/快照，32 条的上限在繁忙时段本来就吃紧；`keepalive=16` 还会
+#   让空闲连接反复被回收、**每次重连都要 TCP+TLS 握手**。宁可把池子开大。
+#
+#   为什么不需要担心服务端：并发挂起 ≤32 是**每用户**的额度，而这里说的是**本机
+#   连接池容量**——池子大只是让我们能同时持有更多连接，不代表会更猛地打服务端
+#   （请求速率仍由 `TOTAL_RPS` 令牌桶管着）。
+MAX_CONN = int(os.environ.get("HZ_MAX_CONN", "96"))
+MAX_KEEPALIVE = int(os.environ.get("HZ_MAX_KEEPALIVE", "32"))
 # 同时挂着的 SSE（/notify）流上限。正常 = 桌数 M（一轮会话 1 个 token 带 M 张桌）。
 # 留足余量（桌数 M=10 + 换局/重建期的重叠），但**不能不管**：泄漏的任务会一直开新流，
 # 实测单桌打出 12208 条 /notify。取 16：既有余量，又能在真泄漏时把风暴挡住。
@@ -291,7 +303,7 @@ class Client:
             verify=False,  # 自签证书
             timeout=self.default_timeout,
             limits=httpx.Limits(max_connections=MAX_CONN,
-                                max_keepalive_connections=min(MAX_CONN, 16)),
+                                max_keepalive_connections=min(MAX_CONN, MAX_KEEPALIVE)),
             headers={"Authorization": f"Bearer {token}"},
             follow_redirects=False,
         )
