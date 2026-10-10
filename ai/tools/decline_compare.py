@@ -132,7 +132,19 @@ class Stat:
         self.net_pt = collections.Counter()          # 桶 → 折算点数净账（庄闲倍率精确）
 
 
-def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
+def _game_ts(doc: dict) -> float:
+    """该局第一条事件的服务器时间戳（epoch 秒）。0 = 拿不到。"""
+    for blk in doc.get("blocks") or []:
+        for e in blk.get("events") or []:
+            ts = e.get("ts")
+            if ts:
+                return float(ts)
+    return 0.0
+
+
+def scan(limit: int, mine: str, theirs: str, since: float = 0.0,
+         rooms_file: str = "", mode: str = "shared", after: float = 0.0,
+         before: float = 0.0, skip_policy: bool = False):
     files = sorted(f for f in os.listdir(CACHE)
                    if f.startswith(("a_", "t_")) and f.endswith(".json")
                    and not f.endswith(".games.json"))
@@ -140,6 +152,11 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
         import time as _t
         _cut = _t.mktime(_t.strptime(since, "%Y-%m-%d")) if isinstance(since, str) else since
         files = [f for f in files if os.path.getmtime(os.path.join(CACHE, f)) >= _cut]
+    only_rooms = set()
+    if rooms_file:
+        only_rooms = {l.strip() for l in open(rooms_file) if l.strip()}
+        files = [f for f in files if f.split("_")[0] + "_" + f.split("_")[1] in only_rooms
+                 or f.rsplit("_", 1)[0] in only_rooms]
     n_done = 0
     mine_s, their_s = Stat(mine), Stat(theirs)
     dis = collections.Counter()                      # 分歧类型（在玄武的判胡点）
@@ -147,8 +164,10 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
     dis_mine = collections.Counter()                 # 当前代码 vs 我方当时的实际动作（自己判胡点）
     # 当前策略 vs 玄武在【同一手】上的对比：交叉表 + 用该局**实际结局**折算的损益
     xtab = collections.Counter()                     # (桶, 我们动作, 他动作)
-    val = collections.Counter()                      # (桶, "theirs"/"ours") → 折算分
+    pay_act = collections.Counter()                  # (桶, 他的动作, 我们的动作) → 他实际那支的折算分
+    pay_ours = collections.Counter()                 # 同上 → 若按我们的动作打、用同一局结局折算
     fan_gap = collections.Counter()                  # 本地算番 vs 服务端番（他照胡的手）
+    risk = collections.Counter()                     # (桶, "fan"/"pt") → 「他胡·我们会弃」的敞口
     from hzbot.strategy.smart import SmartV8Policy
     pol = SmartV8Policy()
     for fn in files:
@@ -161,15 +180,28 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
             continue
         if not isinstance(doc, dict) or not doc.get("blocks"):
             continue
-        names = [s.get("name") or s.get("user_id") for s in (doc.get("seats") or [])]
-        if mine not in names or theirs not in names:
+        if after and _game_ts(doc) < after:
             continue
+        if before:
+            _ts = _game_ts(doc)
+            if not _ts or _ts >= before:
+                continue
+        names = [s.get("name") or s.get("user_id") for s in (doc.get("seats") or [])]
+        if mode == "shared":
+            if mine not in names or theirs not in names:
+                continue
+            who_list = ("mine", "theirs")
+        else:
+            who_list = tuple(w for w, n in (("mine", mine), ("theirs", theirs)) if n in names)
+            if not who_list:
+                continue
         n_done += 1
         room = doc.get("room_id") or fn.split("_")[0]
         game = doc.get("game_id") or fn
         re_map = _round_endeds(doc)
-        seats = {"mine": names.index(mine), "theirs": names.index(theirs)}
-        for who in ("mine", "theirs"):
+        seats = {w: names.index(n) for w, n in (("mine", mine), ("theirs", theirs))
+                 if n in names}
+        for who in who_list:
             st, seat = (mine_s if who == "mine" else their_s), seats[who]
             for rn, meta, recs in _recs(doc, seat, room, game):
                 st.kyoku += 1
@@ -201,7 +233,7 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
                     st.points_bucket[b] += 1
                     act = _norm(_actual_act(rec))
                     _drop = _fan_of(rec, a)
-                    if who == "theirs":
+                    if who == "theirs" and not skip_policy:
                         # ---- 同一手：我们的策略会怎么打，用该局实际结局折算 ----
                         try:
                             va, _ = v3_decide(rec, pol)
@@ -214,9 +246,16 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
                             fan_gap["服务端"] += back
                             fan_gap["手数"] += 1
                         if act == "弃胡":
-                            val[(b, "theirs")] += (back - _drop) * mult
-                        if vn == "弃胡":
-                            val[(b, "ours")] += (back - _drop) * mult
+                            pay_act[(b, vn, act)] += (back - _drop) * mult
+                        else:                     # 他照胡 ⇒ 实际就是拿下 drop
+                            pay_act[(b, vn, act)] += _drop * mult
+                        # 我们的动作若也是弃胡 ⇒ 只能用他的实际结局（无信息）；
+                        # 若是照胡 ⇒ 直接拿 `drop` 且本局打住（这一格才是可定义的）。
+                        pay_ours[(b, vn, act)] += (
+                            _drop if vn == "胡" else (back - _drop)) * mult
+                        if act == "胡" and vn == "弃胡":
+                            risk[(b, "fan")] += _drop
+                            risk[(b, "pt")] += _drop * mult
                     # 当前代码在我们自己的判胡点上会怎么打（vs 当时的实际动作）
                     if who == "mine":
                         try:
@@ -273,14 +312,16 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
                             dis["他弃·我们胡"] += 1
                         else:
                             dis["双方弃(切张不同)"] += 1
-    return (mine_s, their_s, dis, dis_bucket, dis_mine, xtab, val, fan_gap, n_done)
+    return (mine_s, their_s, dis, dis_bucket, dis_mine, xtab, pay_act, pay_ours,
+            risk, fan_gap, n_done)
 
 
 def _pct(a, b):
     return f"{a}/{b} = {100.0*a/b:.1f}%" if b else f"{a}/0"
 
 
-def render(mine_s, their_s, dis, dis_bucket, dis_mine, xtab, val, fan_gap, n_tables) -> str:
+def render(mine_s, their_s, dis, dis_bucket, dis_mine, xtab, pay_act, pay_ours,
+           risk, fan_gap, n_tables) -> str:
     L = ["# 弃胡对比：我方 vs 玄武-2346（同一批牌局）\n",
          "\n同桌 %d 桌。\n" % n_tables,
          "\n## 实战画像\n",
@@ -367,10 +408,15 @@ def render(mine_s, their_s, dis, dis_bucket, dis_mine, xtab, val, fan_gap, n_tab
         L.append("| %s | %d | %d | %s |" % (
             b, dis_mine["点_" + b], dis_mine["弃_" + b],
             _pct(dis_mine["弃_" + b], dis_mine["点_" + b]).split("= ")[-1]))
-    # ---- 同一手：当前策略 vs 玄武，用该局实际结局折算 ----
-    L.append("\n## 同一手：当前策略会怎么打（在玄武的判胡点上），用**该局实际结局**折算\n")
-    L.append("\n分母 = 玄武自己的判胡点。损益口径 = Σ(该局实际到手番 − 照胡番) × 该局倍率"
-             "（庄 24 / 闲 10）；**照胡就打住** ⇒ 玄武取胡、我们取弃时各自只算自己那一支。\n")
+    # ---- 同一手：当前策略 vs 玄武 ----
+    # ⚠️ **不要**报「两边各按自己的决策折算，再相减」：在「他胡·我们会弃」那格上，
+    #    用他的实际结局当我们的反事实，`back − drop` 恒为 0（他赢的番 = 我们照胡的番），
+    #    于是"我们多弃的 9 手"被记成**零代价**，看起来像免费。今天 20 桌那份就是这么
+    #    得出"两边都是 +188、差 +0"的。只报两种**可定义**的账：
+    #    ① 他弃·我们照胡 ⇒ 我们直接拿 `drop`，他实际拿 `back`（都是真值）；
+    #    ② 他胡·我们会弃 ⇒ 反事实完全未知，只报**次数**与「照胡本来能拿的番」当风险敞口。
+    L.append("\n## 同一手：当前策略会怎么打（在玄武的判胡点上）\n")
+    L.append("\n交叉表（计数）；分母 = 玄武自己的判胡点。\n")
     L.append("\n| 桶 | 玄武的判胡点 | 他也弃·我们也弃 | 他弃·我们照胡 | 他胡·我们也照胡 | 他胡·我们会弃 |")
     L.append("|---|---|---|---|---|---|")
     tot_pts = {}
@@ -382,18 +428,29 @@ def render(mine_s, their_s, dis, dis_bucket, dis_mine, xtab, val, fan_gap, n_tab
         hd = xtab[(b, "弃胡", "胡")]
         tot_pts[b] = n
         L.append("| %s | %d | %d | %d | %d | %d |" % (b, n, dd, dh, hh, hd))
-    L.append("\n| 桶 | 判胡点数 | 玄武实际折算 ≥ 0 | 当前策略折算 | 差 |")
+    L.append("\n**分歧格上的账**（只有这两种口径是可定义的；单位 = 分，`番 × 庄24/闲10`）：\n")
+    L.append("\n| 桶 | 他弃·我们照胡（手） | 这些手他实际拿到 | 我们照胡会拿 | 差 |")
     L.append("|---|---|---|---|---|")
     for b in ("A_爆头态", "B_未爆头"):
         L.append("| %s | %d | %+d | %+d | %+d |" % (
-            b, tot_pts[b], val[(b, "theirs")], val[(b, "ours")],
-            val[(b, "ours")] - val[(b, "theirs")]))
+            b, xtab[(b, "胡", "弃胡")], pay_act[(b, "胡", "弃胡")],
+            pay_ours[(b, "胡", "弃胡")],
+            pay_ours[(b, "胡", "弃胡")] - pay_act[(b, "胡", "弃胡")]))
     L.append("| **合计** | %d | **%+d** | **%+d** | **%+d** |" % (
-        sum(tot_pts.values()),
-        val[("A_爆头态", "theirs")] + val[("B_未爆头", "theirs")],
-        val[("A_爆头态", "ours")] + val[("B_未爆头", "ours")],
-        val[("A_爆头态", "ours")] + val[("B_未爆头", "ours")]
-        - val[("A_爆头态", "theirs")] - val[("B_未爆头", "theirs")]))
+        xtab[("A_爆头态", "胡", "弃胡")] + xtab[("B_未爆头", "胡", "弃胡")],
+        pay_act[("A_爆头态", "胡", "弃胡")] + pay_act[("B_未爆头", "胡", "弃胡")],
+        pay_ours[("A_爆头态", "胡", "弃胡")] + pay_ours[("B_未爆头", "胡", "弃胡")],
+        pay_ours[("A_爆头态", "胡", "弃胡")] + pay_ours[("B_未爆头", "胡", "弃胡")]
+        - pay_act[("A_爆头态", "胡", "弃胡")] - pay_act[("B_未爆头", "胡", "弃胡")]))
+    L.append("\n| 桶 | 他胡·我们会弃（手） | 照胡本来能拿的番 | 风险敞口（分） |")
+    L.append("|---|---|---|---|")
+    for b in ("A_爆头态", "B_未爆头"):
+        L.append("| %s | %d | %d | %d |" % (
+            b, xtab[(b, "弃胡", "胡")], risk[(b, "fan")], risk[(b, "pt")]))
+    L.append("| **合计** | %d | %d | %d |" % (
+        xtab[("A_爆头态", "弃胡", "胡")] + xtab[("B_未爆头", "弃胡", "胡")],
+        risk[("A_爆头态", "fan")] + risk[("B_未爆头", "fan")],
+        risk[("A_爆头态", "pt")] + risk[("B_未爆头", "pt")]))
     if fan_gap["手数"]:
         L.append("\n> 自检：他照胡的 %d 手里，本地算番 %d vs 服务端 %d（一致率 %.2f）。\n" % (
             fan_gap["手数"], fan_gap["本地"], fan_gap["服务端"],
@@ -407,9 +464,17 @@ def main(argv=None) -> int:
     ap.add_argument("--theirs", default=THEIRS)
     ap.add_argument("--limit", type=int, default=0, help="只扫前 N 桌（0=全扫）")
     ap.add_argument("--since", default="", help="只看牌谱缓存 mtime ≥ 该日期（YYYY-MM-DD）")
+    ap.add_argument("--after", default="", help="只看**对局本身**开打时间 ≥ 该日期（用事件 ts）")
+    ap.add_argument("--before", default="", help="只看**对局本身**开打时间 < 该日期（用事件 ts）")
+    ap.add_argument("--rooms-file", default="", help="只扫这些房（一行一个，如 /tmp/rooms_r17.txt）")
+    ap.add_argument("--mode", choices=("shared", "all"), default="shared",
+                    help="shared=只要两人同桌；all=各自统计所有出场的桌（用于各自的战绩画像）")
     ap.add_argument("--md", default=None)
     a = ap.parse_args(argv)
-    res = scan(a.limit, a.mine, a.theirs, a.since)
+    import time as _t
+    _after = _t.mktime(_t.strptime(a.after, "%Y-%m-%d")) if a.after else 0.0
+    _before = _t.mktime(_t.strptime(a.before, "%Y-%m-%d")) if a.before else 0.0
+    res = scan(a.limit, a.mine, a.theirs, a.since, a.rooms_file, a.mode, _after, _before)
     text = render(*res)
     if a.md:
         open(a.md, "w").write(text)
