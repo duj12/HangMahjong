@@ -284,7 +284,13 @@ HZ_CLAIM_BUDGET = os.environ.get("HZ_CLAIM_BUDGET", "0") != "0"
 #   依据：25 轮逐轮相关 `apply 最大批处理` ↔ 副露失败率 **r=+0.704**；繁忙轮 `apply` p99max
 #   实测 **1800~4250ms**（出牌 POST 的服务端尾巴），而它挡在批次尾就会**堵住下一批事件的消费**
 #   —— 下一批里可能就有别人的弃牌（我们的碰/吃机会，1s 窗）。
-_BATCH_BG_DECIDE = os.environ.get("HZ_BATCH_BG_DECIDE", "1") != "0"
+# ⚠️ 2026-10-10 R16 **默认改回 0（同步）**：这半天的实测是
+#   ① ab_r14 的同窗 A/B 里它对**副露净丢**没有可测效果（35.5% vs 34.4%，B 只赢一对）；
+#   ② 更糟的是它**引入了一个真回归** —— 主循环不再被决策的 POST 挡住，回声可能先到，
+#      把 `_await_self_discard` 的置位时机问题暴露成**大批假"服务端代打"**
+#      （soak3 十五轮 954 次 / 11%，而同步版的 soak2 只有 0.47%），还连带了多余的全量重同步。
+#   置位时机已按 R16 修好（开火前置位），但**这个后台化本身无收益** ⇒ 默认关掉，保守回滚。
+_BATCH_BG_DECIDE = os.environ.get("HZ_BATCH_BG_DECIDE", "0") != "0"
 
 # ★★ 2026-10-08 R8：**「已知有新闻」的短拉失败不该被当成「没事」**（`HZ_INGEST_KNOWN_NEWS`）。
 #
@@ -2753,6 +2759,18 @@ class GamePlayer:
                 #   这类 409 之后的重同步窗口里（同一个时钟里既是因也是果）。
                 #   失败时由 `_rearm_after_failed_discard` 按剩余预算补挂（见它的 docstring）。
                 self._settle_discard()
+                # ★★ 2026-10-10 R16（真回归修复）：**"已提交弃牌"这个标志必须在开火前就置位**。
+                #   旧位置在 POST **返回之后**（见下方 `self._await_self_discard = True`）——
+                #   同步路径下没问题（主循环被 await 挡住，回声必然排在置位之后），
+                #   但 R14 把决策放进**后台任务**后主循环继续跑 ⇒ 回声可能先被处理 ⇒
+                #   `_apply_events` 里 `seat == self.seat and not self._await_self_discard`
+                #   **误判成"服务端代打"**（现场 `logs/free_prod_1009_soak3` 00:18:41：
+                #   POST 回 200 OK，却打了一行"疑似服务端代打 9t"，紧跟"回声摘不到牌 → 排重同步"，
+                #   而我们自己的 `提交 {...}` 日志排在它们**后面**）。
+                #   代价：soak3 十五轮 954 次"中局代打"（11%）里绝大多数是这种**假阳性**，
+                #   还连带触发了一批没必要的全量重同步。
+                #   失败时由下面两个 except 分支还原（网络/429 那条路确定没落地）。
+                self._await_self_discard = True
                 if self._lat_draw_ts is None:
                     # 本次出牌没有自家摸牌事件（局初庄家 / 吞牌兜底）⇒ 出牌窗效率**量不了**。
                     # 显式计数（收桌时可见），**绝不**拿上一轮的 ts 硬算 —— 那是假超窗的来源。
@@ -2809,6 +2827,7 @@ class GamePlayer:
                             "网络中断" if e.status == 0 else "429 退避耗尽")
                 if action.get("action") == "discard":
                     self._rearm_after_failed_discard()     # 这一枪确定没落地 → 补兜底
+                    self._await_self_discard = False       # R16：开火前置位了，没落地要还原
                 return False
             # 其余错误（5xx / 载荷异常…）**一律不抛**：上面的注释写着"绝不 raise"，但旧代码
             # 在这里 raise 了 —— 抛出会穿过 main_free 的 gather 干掉整张桌（实测 2026-09-12
@@ -2825,6 +2844,7 @@ class GamePlayer:
                       _SUBMIT_FAIL_LIMIT, e)
             if action.get("action") == "discard":
                 self._rearm_after_failed_discard()
+                self._await_self_discard = False           # R16：同上
             self._note_submit_fail()
             return False
 
