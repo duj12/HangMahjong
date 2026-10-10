@@ -83,6 +83,16 @@ def _round_endeds(doc: dict) -> dict:
     return out
 
 
+def _fan_of(rec, baotou: bool) -> int:
+    """这手「照胡」能拿几番（本地算，含爆头/动作链/七对/4白）。"""
+    try:
+        return _fan_tally(parse(list(rec["hand"])), rec.get("melds") or [],
+                          seat_baotou=baotou, seat_chain=int(rec.get("chain") or 0),
+                          seat_is_dealer=False).fan
+    except Exception:                                                # noqa: BLE001
+        return 0
+
+
 def _recs(doc: dict, seat: int, room: str, game: str):
     byround = collections.defaultdict(list)
     for b in doc.get("blocks") or []:
@@ -135,6 +145,10 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
     dis = collections.Counter()                      # 分歧类型（在玄武的判胡点）
     dis_bucket = collections.Counter()
     dis_mine = collections.Counter()                 # 当前代码 vs 我方当时的实际动作（自己判胡点）
+    # 当前策略 vs 玄武在【同一手】上的对比：交叉表 + 用该局**实际结局**折算的损益
+    xtab = collections.Counter()                     # (桶, 我们动作, 他动作)
+    val = collections.Counter()                      # (桶, "theirs"/"ours") → 折算分
+    fan_gap = collections.Counter()                  # 本地算番 vs 服务端番（他照胡的手）
     from hzbot.strategy.smart import SmartV8Policy
     pol = SmartV8Policy()
     for fn in files:
@@ -162,7 +176,11 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
                 st.net += (meta.get("scores") or [0, 0, 0, 0])[seat]
                 re_ev = re_map.get(rn) or {}
                 data = re_ev.get("data") or {}
-                if data.get("draw") is False and re_ev.get("seat") == seat:
+                _won = data.get("draw") is False and re_ev.get("seat") == seat
+                # 本局「照胡」的番：他胡了就是他的番；没胡就是 0（同一小局内所有判胡点共用）
+                back = int(data.get("fan") or 0) if _won else 0
+                mult = 24 if meta.get("dealer") == seat else 10
+                if _won:
                     st.wins += 1
                     f = int(data.get("fan") or 0)
                     st.fan += f
@@ -182,6 +200,23 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
                     b = "A_爆头态" if a else "B_未爆头"
                     st.points_bucket[b] += 1
                     act = _norm(_actual_act(rec))
+                    _drop = _fan_of(rec, a)
+                    if who == "theirs":
+                        # ---- 同一手：我们的策略会怎么打，用该局实际结局折算 ----
+                        try:
+                            va, _ = v3_decide(rec, pol)
+                            vn = _norm(va)
+                        except Exception:                                # noqa: BLE001
+                            vn = "?"
+                        xtab[(b, vn, act)] += 1
+                        if act == "胡" and _won:
+                            fan_gap["本地"] += _drop
+                            fan_gap["服务端"] += back
+                            fan_gap["手数"] += 1
+                        if act == "弃胡":
+                            val[(b, "theirs")] += (back - _drop) * mult
+                        if vn == "弃胡":
+                            val[(b, "ours")] += (back - _drop) * mult
                     # 当前代码在我们自己的判胡点上会怎么打（vs 当时的实际动作）
                     if who == "mine":
                         try:
@@ -209,24 +244,12 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
                     st.bucket_disc[(b, "摸切(=刚摸的牌)" if d == rec.get("drawn")
                                     else ("切白" if d == "白" else "切其它"))] += 1
                     # 本局庄闲倍率：庄胡 = 三家各付 → 24；闲胡 = 庄付 8 + 两闲各 1 → 10。
-                    mult = 24 if meta.get("dealer") == seat else 10
-                    _drop = 0
-                    # 若照胡能拿几番（本地算，含爆头/链/七对/4白）
-                    try:
-                        tal = _fan_tally(
-                            parse(list(rec["hand"])), rec.get("melds") or [],
-                            seat_baotou=a, seat_chain=int(rec.get("chain") or 0),
-                            seat_is_dealer=False)
-                        st.drop_fan[b] += tal.fan
-                        _drop = tal.fan
-                    except Exception:                                # noqa: BLE001
-                        pass
+                    st.drop_fan[b] += _drop
                     deltas = meta.get("scores") or [0, 0, 0, 0]
-                    if data.get("draw") is False and re_ev.get("seat") == seat:
+                    if _won:
                         st.outcome[b]["自己胡回"] += 1
-                        _back = int(data.get("fan") or 0)
-                        st.back_fan[b] += _back
-                        st.net_pt[b] += (_back - _drop) * mult
+                        st.back_fan[b] += back
+                        st.net_pt[b] += (back - _drop) * mult
                     elif data.get("draw"):
                         st.outcome[b]["流局"] += 1
                         st.net_pt[b] += -_drop * mult
@@ -250,14 +273,14 @@ def scan(limit: int, mine: str, theirs: str, since: float = 0.0):
                             dis["他弃·我们胡"] += 1
                         else:
                             dis["双方弃(切张不同)"] += 1
-    return mine_s, their_s, dis, dis_bucket, dis_mine, n_done
+    return (mine_s, their_s, dis, dis_bucket, dis_mine, xtab, val, fan_gap, n_done)
 
 
 def _pct(a, b):
     return f"{a}/{b} = {100.0*a/b:.1f}%" if b else f"{a}/0"
 
 
-def render(mine_s, their_s, dis, dis_bucket, dis_mine, n_tables) -> str:
+def render(mine_s, their_s, dis, dis_bucket, dis_mine, xtab, val, fan_gap, n_tables) -> str:
     L = ["# 弃胡对比：我方 vs 玄武-2346（同一批牌局）\n",
          "\n同桌 %d 桌。\n" % n_tables,
          "\n## 实战画像\n",
@@ -344,6 +367,37 @@ def render(mine_s, their_s, dis, dis_bucket, dis_mine, n_tables) -> str:
         L.append("| %s | %d | %d | %s |" % (
             b, dis_mine["点_" + b], dis_mine["弃_" + b],
             _pct(dis_mine["弃_" + b], dis_mine["点_" + b]).split("= ")[-1]))
+    # ---- 同一手：当前策略 vs 玄武，用该局实际结局折算 ----
+    L.append("\n## 同一手：当前策略会怎么打（在玄武的判胡点上），用**该局实际结局**折算\n")
+    L.append("\n分母 = 玄武自己的判胡点。损益口径 = Σ(该局实际到手番 − 照胡番) × 该局倍率"
+             "（庄 24 / 闲 10）；**照胡就打住** ⇒ 玄武取胡、我们取弃时各自只算自己那一支。\n")
+    L.append("\n| 桶 | 玄武的判胡点 | 他也弃·我们也弃 | 他弃·我们照胡 | 他胡·我们也照胡 | 他胡·我们会弃 |")
+    L.append("|---|---|---|---|---|---|")
+    tot_pts = {}
+    for b in ("A_爆头态", "B_未爆头"):
+        n = sum(v for k, v in xtab.items() if k[0] == b)
+        dd = xtab[(b, "弃胡", "弃胡")]
+        dh = xtab[(b, "胡", "弃胡")]
+        hh = xtab[(b, "胡", "胡")]
+        hd = xtab[(b, "弃胡", "胡")]
+        tot_pts[b] = n
+        L.append("| %s | %d | %d | %d | %d | %d |" % (b, n, dd, dh, hh, hd))
+    L.append("\n| 桶 | 判胡点数 | 玄武实际折算 ≥ 0 | 当前策略折算 | 差 |")
+    L.append("|---|---|---|---|---|")
+    for b in ("A_爆头态", "B_未爆头"):
+        L.append("| %s | %d | %+d | %+d | %+d |" % (
+            b, tot_pts[b], val[(b, "theirs")], val[(b, "ours")],
+            val[(b, "ours")] - val[(b, "theirs")]))
+    L.append("| **合计** | %d | **%+d** | **%+d** | **%+d** |" % (
+        sum(tot_pts.values()),
+        val[("A_爆头态", "theirs")] + val[("B_未爆头", "theirs")],
+        val[("A_爆头态", "ours")] + val[("B_未爆头", "ours")],
+        val[("A_爆头态", "ours")] + val[("B_未爆头", "ours")]
+        - val[("A_爆头态", "theirs")] - val[("B_未爆头", "theirs")]))
+    if fan_gap["手数"]:
+        L.append("\n> 自检：他照胡的 %d 手里，本地算番 %d vs 服务端 %d（一致率 %.2f）。\n" % (
+            fan_gap["手数"], fan_gap["本地"], fan_gap["服务端"],
+            fan_gap["本地"] / fan_gap["服务端"] if fan_gap["服务端"] else 0))
     return "\n".join(L) + "\n"
 
 
@@ -355,8 +409,8 @@ def main(argv=None) -> int:
     ap.add_argument("--since", default="", help="只看牌谱缓存 mtime ≥ 该日期（YYYY-MM-DD）")
     ap.add_argument("--md", default=None)
     a = ap.parse_args(argv)
-    mine_s, their_s, dis, db, dm, n = scan(a.limit, a.mine, a.theirs, a.since)
-    text = render(mine_s, their_s, dis, db, dm, n)
+    res = scan(a.limit, a.mine, a.theirs, a.since)
+    text = render(*res)
     if a.md:
         open(a.md, "w").write(text)
         print("已写出", a.md)
