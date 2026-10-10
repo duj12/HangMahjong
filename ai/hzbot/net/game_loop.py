@@ -1152,7 +1152,7 @@ class GamePlayer:
         await self._advance_cursor(res.get("seq"), "全量快照")
         return Board(res.get("snapshot") or {})
 
-    async def _resync_board(self) -> Board:
+    async def _resync_board(self) -> Board | None:
         """重同步取快照：**先用当前 cursor 拉**，拿不到再退回 `seq=0`。
 
         门户 §2.1/v10 原文：poll 的 `seq` **落后当前局**（客户端还停在上一局）时
@@ -1163,6 +1163,14 @@ class GamePlayer:
         为什么在意：这一步在主循环上是**阻塞**的（`await` 一轮往返），而实测
         **88% 的中局摸切前面 4 秒内都有一次 `seq=0` 全量重同步** —— 阻塞的那一轮
         正好把 3s 出牌窗吃掉。全量 `seq=0` 只在真正需要"从头重建"时用（局初、重连）。
+
+        ★★ 2026-10-10 R17：**两条路都失败时返回 `None`，绝不抛异常**。
+        现场（`logs/free_prod_1010_r16_verify` 11:59:59 / 12:00:09，两张桌）：
+            run → _apply_events → _decide → _resync_board → _full_snapshot(seq=0)
+                → `ApiError: 429 RATE_LIMITED … exhausted retries` → **抛穿 → 整张桌被打死**
+        一次 `seq=0` 快照撞上 429 风暴，代价是**这桌剩下几局全由服务端代打** ——
+        远大于"这一手先不打、下一圈再重同步"。调用方拿到 `None` 时应**置
+        `_needs_resync` 让主循环下一圈再试**，而不是崩。
         """
         try:
             res = await self.client.get(f"/api/games/{self.gid}/state?seq={self.cursor}",
@@ -1174,7 +1182,12 @@ class GamePlayer:
                 return Board(snap)
         except Exception:                       # noqa: BLE001 退回全量，绝不把异常抛进主循环
             pass
-        return await self._full_snapshot()
+        try:
+            return await self._full_snapshot()
+        except Exception as e:                  # noqa: BLE001 同上：失败就交回调用方择机重试
+            log.warning("[%s] %s ⚠重同步两条路都失败（%r）→ 本轮不重同步，下一圈再试",
+                        self.cfg.role, self.gid, e)
+            return None
 
     async def _peek_snapshot(self) -> Board:
         """只读快照：不推进轮询 cursor。辅助查窗等探针专用——推进 cursor 会把
@@ -1264,8 +1277,11 @@ class GamePlayer:
                     try:
                         # ★ R10：重同步**用当前 cursor**，不用 seq=0（见 `_resync_board`）。
                         b = await self._resync_board()
-                        self._sync(b)
-                        await self._decide_snapshot_turn(b, "重同步后")   # 重同步后若正轮到我 → 补决策
+                        if b is not None:      # ★ R17：失败（None）就留着 `_needs_resync` 下一圈再试
+                            self._sync(b)
+                            await self._decide_snapshot_turn(b, "重同步后")   # 若正轮到我 → 补决策
+                        else:
+                            self._needs_resync = True
                     except Exception:  # noqa: BLE001
                         pass
                 # 摄入：SSE notify 驱动（不挂长轮询）——等 notify 唤醒或兜底超时，再短拉增量。
@@ -2649,6 +2665,9 @@ class GamePlayer:
                     return
                 # 拒胡的弃张也被 409 → 快照兜底按权威手出牌，不反悔回头胡
                 b = await self._resync_board()          # ★ R10：cursor 拉，不归零
+                if b is None:                            # ★ R17：重同步失败 → 择机重试，别崩
+                    self._needs_resync = True
+                    return
                 self._sync(b)
                 if b.phase == "draw" and b.turn == self.seat and self.seat >= 0:
                     catch = bool((b.god or {}).get("catch_play"))
@@ -2663,6 +2682,9 @@ class GamePlayer:
         # ★ R10：409 后的重同步用**当前 cursor**（v10：落后当前局会立即返回全量快照，
         #   语义等价但不把游标归零、不卷走本局已消费的事件），且比 seq=0 小得多。
         b = await self._resync_board()
+        if b is None:                                # ★ R17：重同步失败 → 择机重试，别崩
+            self._needs_resync = True
+            return
         was_new = self._sync(b)
         if was_new:
             if self._is_dealer_turn(b):

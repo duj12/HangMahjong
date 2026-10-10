@@ -20,7 +20,7 @@ import time
 import unittest
 from types import SimpleNamespace
 
-from hzbot.net.game_loop import GamePlayer
+from hzbot.net.game_loop import GamePlayer, _Turn
 from hzbot.net.http import ApiError
 from hzbot.strategy.hz import HzPolicy
 
@@ -186,3 +186,38 @@ class ChiDuplicateGuardTest(unittest.IsolatedAsyncioTestCase):
             await p._try_claim({"seq": 100, "type": "tile_discarded",
                                 "seat": 3, "tile": "8w"})
         self.assertIsNotNone(p._want_chi, "换了牌还挡 —— 守卫误伤")
+class ResyncMustNotKillTableTest(unittest.IsolatedAsyncioTestCase):
+    """R17（2026-10-10）：**重同步两条路都失败时必须返回 None，绝不许把异常抛穿**。
+
+    现场（`logs/free_prod_1010_r16_verify` 11:59:59 / 12:00:09，两张桌）：
+        run → _apply_events → _decide → _resync_board → _full_snapshot(seq=0)
+            → `ApiError: 429 RATE_LIMITED … exhausted retries` → **抛穿 → 整张桌被打死**
+    一次 `seq=0` 快照撞上 429 风暴，代价是**这桌剩下几局全由服务端代打** ——
+    比"这一手先不打、下一圈再重同步"贵得多。
+    """
+
+    class _Always429:
+        async def get(self, path, **kw):
+            raise ApiError(429, {"error": "RATE_LIMITED", "message": "exhausted retries"})
+
+        async def post(self, path, body, **kw):
+            return {}
+
+    async def test_returns_none_instead_of_raising(self):
+        p = _mk(ResyncMustNotKillTableTest._Always429())
+        p.cursor = 42
+        b = await p._resync_board()          # 不许抛
+        self.assertIsNone(b, "重同步失败必须返回 None，交给调用方择机重试")
+
+    async def test_decide_marks_resync_and_returns(self):
+        """`_decide` 拿到 None 时应置 `_needs_resync` 并优雅返回（而不是崩）。"""
+        from unittest import mock
+        p = _mk(ResyncMustNotKillTableTest._Always429())
+        p.cursor = 42
+        with mock.patch.object(p, "_submit", new=mock.AsyncMock(return_value=False)), \
+             mock.patch.object(p, "_plan_action",
+                               return_value={"action": "discard", "tile": "1w"}):
+            p.hand = ["1w", "2w", "3w", "4w", "5w", "6w", "7w", "8w",
+                      "9w", "1b", "2b", "3b", "东", "白"]
+            await p._decide(_Turn(list(p.hand), "白", False, []))
+        self.assertTrue(p._needs_resync, "重同步失败后必须留下重试标记")
